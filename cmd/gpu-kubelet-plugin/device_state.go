@@ -1163,7 +1163,7 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 			switch allocatableDevice.Type() {
 			case GpuDeviceType:
 				preparedDevice.Gpu = &PreparedGpu{
-					Info:   allocatableDevice.Gpu,
+					Info:   allocatableDevice.Gpu.LiveTuple(),
 					Device: device,
 				}
 			case MigStaticDeviceType:
@@ -1195,7 +1195,7 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 				}
 			case VfioDeviceType:
 				preparedDevice.Vfio = &PreparedVfioDevice{
-					Info:   allocatableDevice.Vfio,
+					Info:   allocatableDevice.Vfio.LiveTuple(),
 					Device: device,
 				}
 			}
@@ -1231,15 +1231,15 @@ func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, dev
 		for _, device := range group.Devices {
 			switch device.Type() {
 			case GpuDeviceType:
-				klog.V(4).Infof("Unprepare: regular GPU: noop (GPU %s)", device.Gpu.Info.String())
+				klog.V(4).Infof("Unprepare: regular GPU: noop (GPU %s)", device.Gpu.Device.DeviceName)
 			case PreparedMigDeviceType:
 				if featuregates.Enabled(featuregates.DynamicMIG) {
 					mig := device.Mig.Concrete
 					if isConsumableSharesEnabled(s.config) && isMigDeviceInUseByOtherClaims(checkpoint, claimUID, mig.MigUUID, device.Mig.Device.DeviceName) {
-						klog.V(4).Infof("Unprepare: dynamic MIG device '%s' still in use by other claims, skipping deletion", mig.MigUUID)
+						klog.V(4).Infof("Unprepare: dynamic MIG device %q still in use by other claims, skipping deletion", mig.MigUUID)
 						continue
 					}
-					klog.V(4).Infof("Unprepare: tear down MIG device '%s' for claim '%s'", mig.MigUUID, claimUID)
+					klog.V(4).Infof("Unprepare: tear down MIG device %q for claim '%s'", mig.MigUUID, claimUID)
 					// Errors during MIG device deletion are generally rare but
 					// have to be expected, and should fail the
 					// NodeUnprepareResources() operation. This may for example
