@@ -646,7 +646,7 @@ func TestSharingReferenceCountingHelpers(t *testing.T) {
 							Devices: PreparedDeviceList{
 								{
 									Gpu: &PreparedGpu{
-										Info: &GpuInfo{UUID: "GPU-1111"},
+										Info: &GpuLiveTuple{UUID: "GPU-1111"},
 										Device: &CheckpointedDevice{
 											DeviceName: "gpu-0",
 										},
@@ -681,7 +681,7 @@ func TestSharingReferenceCountingHelpers(t *testing.T) {
 							Devices: PreparedDeviceList{
 								{
 									Gpu: &PreparedGpu{
-										Info: &GpuInfo{UUID: "GPU-ADMIN"},
+										Info: &GpuLiveTuple{UUID: "GPU-ADMIN"},
 										Device: &CheckpointedDevice{
 											DeviceName: "gpu-admin",
 										},
@@ -689,7 +689,7 @@ func TestSharingReferenceCountingHelpers(t *testing.T) {
 								},
 								{
 									Gpu: &PreparedGpu{
-										Info: &GpuInfo{UUID: "GPU-NON-ADMIN"},
+										Info: &GpuLiveTuple{UUID: "GPU-NON-ADMIN"},
 										Device: &CheckpointedDevice{
 											DeviceName: "gpu-non-admin",
 										},
@@ -781,7 +781,7 @@ func TestDeactivateFabricPartitionRefCounting(t *testing.T) {
 							Devices: PreparedDeviceList{
 								{
 									Gpu: &PreparedGpu{
-										Info: &GpuInfo{UUID: "GPU-0000", gpuModuleID: 1},
+										Info: &GpuLiveTuple{UUID: "GPU-0000"},
 										Device: &CheckpointedDevice{
 											DeviceName: "gpu-0",
 										},
@@ -807,7 +807,7 @@ func TestDeactivateFabricPartitionRefCounting(t *testing.T) {
 							Devices: PreparedDeviceList{
 								{
 									Gpu: &PreparedGpu{
-										Info: &GpuInfo{UUID: "GPU-0000", gpuModuleID: 1},
+										Info: &GpuLiveTuple{UUID: "GPU-0000"},
 										Device: &CheckpointedDevice{
 											DeviceName: "gpu-0",
 										},

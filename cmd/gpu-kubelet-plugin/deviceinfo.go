@@ -67,6 +67,11 @@ type GpuInfo struct {
 	partitionsBySize map[int]int
 }
 
+type GpuLiveTuple struct {
+	UUID  string `json:"uuid"`
+	Minor *int   `json:"minor,omitempty"`
+}
+
 // Represents a specific (concrete, incarnated, created) MIG device. Annotated
 // properties are stored in the checkpoint JSON upon prepare.
 type MigDeviceInfo struct {
@@ -114,6 +119,11 @@ type VfioDeviceInfo struct {
 	vfioModule             string
 }
 
+type VfioLiveTuple struct {
+	UUID     string `json:"uuid"`
+	PciBusID string `json:"pciBusID,omitempty"`
+}
+
 // CanonicalName returns the nameused for device announcement (in ResourceSlice
 // objects). There is quite a bit of history to using the minor number for
 // device announcement. Some context can be found at
@@ -126,6 +136,13 @@ func (d *GpuInfo) CanonicalName() DeviceName {
 // UUID for precision. It is intended for usage in log messages.
 func (d *GpuInfo) String() string {
 	return fmt.Sprintf("%s-%s", d.CanonicalName(), d.UUID)
+}
+
+func (d *GpuInfo) LiveTuple() *GpuLiveTuple {
+	return &GpuLiveTuple{
+		UUID:  d.UUID,
+		Minor: &d.minor,
+	}
 }
 
 func (m *MigDeviceInfo) SpecTuple() *MigSpecTuple {
@@ -155,6 +172,13 @@ func (d *MigDeviceInfo) CanonicalName() string {
 
 func (d *VfioDeviceInfo) CanonicalName() string {
 	return fmt.Sprintf("gpu-vfio-%d", d.index)
+}
+
+func (d *VfioDeviceInfo) LiveTuple() *VfioLiveTuple {
+	return &VfioLiveTuple{
+		UUID:     d.UUID,
+		PciBusID: d.PciBusID,
+	}
 }
 
 // Populate internal data structures -- detail that is only known after
