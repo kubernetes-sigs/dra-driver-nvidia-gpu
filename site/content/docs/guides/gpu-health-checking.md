@@ -3,8 +3,9 @@ title: GPU health checking
 linkTitle: GPU health checking
 weight: 60
 description: >
-  Monitor GPU health using NVML and apply device taints to prevent new workloads
-  from scheduling on unhealthy GPUs.
+  Monitor GPU health using NVML, apply device taints to prevent new workloads
+  from scheduling on unhealthy GPUs, and report the health of allocated GPUs
+  in the pod status.
 ---
 
 The `NVMLDeviceHealthCheck` feature gate enables continuous GPU health monitoring
@@ -16,7 +17,9 @@ signaling the Kubernetes scheduler to avoid placing new workloads on the affecte
 device.
 
 With this feature enabled, unhealthy devices are tainted in the
-`ResourceSlice` so the scheduler stops placing new workloads on them.
+`ResourceSlice` so the scheduler stops placing new workloads on them, and the
+health of every GPU allocated to a pod is reported to the kubelet, which
+surfaces it in the pod status.
 
 ## Feature status
 
@@ -26,8 +29,8 @@ With this feature enabled, unhealthy devices are tainted in the
 |---|---|---|---|
 | `NVMLDeviceHealthCheck` | `false` | Alpha | v0.4.0 |
 
-`NVMLDeviceHealthCheck` is mutually exclusive with the `DynamicMIG`,
-`PassthroughSupport`, and `MPSSupport` feature gates.
+`NVMLDeviceHealthCheck` is mutually exclusive with the `PassthroughSupport`
+feature gate.
 Refer to the [feature gate constraints](../reference/feature-gates/#constraints) documentation for more details.
 
 ## Prerequisites
@@ -37,6 +40,12 @@ Refer to the [feature gate constraints](../reference/feature-gates/#constraints)
   `kube-controller-manager`, and `kube-scheduler`.
   In Kubernetes v1.34 and 1.35, `DRADeviceTaints` is disabled by default and must be explicitly enabled.
   In Kubernetes v1.36, the feature gate is enabled by default.
+- For device health in the pod status, the
+  [`ResourceHealthStatus`](https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/)
+  Kubernetes feature gate must be enabled on the kubelet. In Kubernetes v1.35
+  and earlier, it is disabled by default and must be explicitly enabled. In
+  Kubernetes v1.36, it is enabled by default. Without it, the driver still
+  taints unhealthy devices, but the pod status does not report device health.
 - NVIDIA DRA driver v0.4.0 or later installed via Helm.
 
 ## How it works
@@ -104,6 +113,81 @@ The driver still queries the recovery action and records it in the log.
 > as non-fatal from a built-in list, and `--additional-xids-to-ignore` added to
 > that list. The built-in list is removed and the argument is now an
 > override.
+
+## Device health in the pod status
+
+The GPU kubelet plugin also reports the health of its devices to the kubelet
+through the DRA device health API
+([KEP-4680](https://github.com/kubernetes/enhancements/tree/master/keps/sig-node/4680-dra-resource-health)).
+The kubelet shows the health of every device allocated to a container in
+`pod.status.containerStatuses[].allocatedResourcesStatus`, so a workload owner
+can see that the GPU their pod runs on has failed without access to the
+`ResourceSlice`.
+
+The reported health reflects only the faults that the driver's NVML health
+monitor detects. It is derived from the in-memory device taints that the driver
+itself publishes in the `ResourceSlice`. Taints added by a `DeviceTaintRule`,
+for example from a remediation controller based on DCGM, are not part of it: a
+pod that such a rule evicts with `NoExecute` can still report its devices as
+`Healthy`. Rows are listed in order of precedence: when a device carries
+several taints, the first matching row determines the health and message.
+
+| Device taints | Reported health | Message |
+|---|---|---|
+| `gpu.nvidia.com/gpu-lost` | `Unhealthy` | `GPU is lost` |
+| `gpu.nvidia.com/xid` with effect `NoSchedule` | `Unhealthy` | `fatal XID <code> reported by NVML` |
+| Any other key with effect `NoSchedule` or `NoExecute` | `Unhealthy` | `device is tainted with <key>` |
+| `gpu.nvidia.com/unmonitored` | `Unknown` | `device health is not monitored by NVML` |
+| `gpu.nvidia.com/xid` with effect `None` | `Healthy` | `non-fatal XID <code> reported by NVML` |
+| No taints | `Healthy` | |
+
+Because a `NoSchedule` taint is never replaced by a later non-fatal event, a
+device that is `Unhealthy` stays `Unhealthy` until the taint is cleared
+(see [Recovering from an unhealthy device](#recovering-from-an-unhealthy-device)).
+
+The driver sends the health of all devices when the kubelet subscribes,
+whenever a device taint changes, and every 10 seconds otherwise. The kubelet
+treats health that is not refreshed within 30 seconds as `Unknown`, so if the
+driver stops responding the pod status shows `Unknown` rather than stale data.
+
+The pod status and the `ResourceSlice` can briefly differ. The pod status is
+updated from the driver's memory as soon as a taint changes, while the
+`ResourceSlice` update is a separate API server write that is not retried on
+failure (see [Limitations and considerations](#limitations-and-considerations)).
+A slow or stuck claim preparation, for example a hung `nvidia-smi` call while
+applying time-slicing settings, does not affect the reported health: faults are
+still recorded and reported, for every device, while it runs. If the NVML
+health monitor has not heard from NVML for 30 seconds, devices without a
+recorded fault are reported as `Unknown` rather than `Healthy`; devices that
+are already `Unhealthy` stay `Unhealthy`.
+
+To view the health of the GPUs allocated to a pod:
+
+```bash
+kubectl get pod <pod> -o jsonpath='{.status.containerStatuses[*].allocatedResourcesStatus}' | jq
+```
+
+The following output shows a pod whose GPU reported a fatal XID:
+
+```json
+[
+  {
+    "name": "claim:gpu",
+    "resources": [
+      {
+        "health": "Unhealthy",
+        "message": "fatal XID 79 reported by NVML",
+        "resourceID": "k8s.gpu.nvidia.com/claim=a85e5873-fc49-4554-a151-de159f528a04-gpu-0"
+      }
+    ]
+  }
+]
+```
+
+The `name` field identifies the pod's resource claim and the `resourceID`
+field identifies the allocated device. The `message` field is only populated
+when the `ResourceHealthStatusMessage` kubelet feature gate is enabled, which
+it is by default in Kubernetes v1.36 and later.
 
 ## Enabling the feature
 
@@ -176,15 +260,21 @@ To clear taints after a hardware issue is resolved:
 kubectl rollout restart daemonset/dra-driver-nvidia-gpu-kubelet-plugin -n dra-driver-nvidia-gpu
 ```
 
-On restart, the GPU kubelet plugin re-evaluates device health. Devices with no active NVML health events will not receive taints.
+On restart, the GPU kubelet plugin starts without taints, and the pod status
+reports the devices as `Healthy` again.
 
 > [!NOTE]
 >
-> If the underlying hardware issue persists, the taint is reapplied after restart.
+> The driver does not persist taints or re-check the hardware on restart, and
+> NVML does not replay XID events that occurred before the restart. A device
+> that is still faulty is tainted again only when it reports a new XID event,
+> so confirm the hardware is healthy before you restart.
 
 Kubernetes administrators can use
 [`DeviceTaintRule`](https://kubernetes.io/docs/concepts/scheduling-eviction/dynamic-resource-allocation/#taints-set-by-an-admin)
-objects to manually remove or override device taints without restarting the driver.
+objects to add taints to devices, for example to evict workloads with
+`NoExecute`. A `DeviceTaintRule` cannot remove or override a taint that the
+driver set, and it does not change the health that the driver reports.
 
 > [!NOTE]
 >
@@ -194,16 +284,21 @@ objects to manually remove or override device taints without restarting the driv
 
 ## Limitations and considerations
 
-- **No automated recovery**: Taint removal requires a driver restart or a manual
-  `DeviceTaintRule` override. The driver does not clear taints when hardware
-  recovers.
+- **No automated recovery**: Taint removal requires a driver restart. The
+  driver does not clear taints when hardware recovers.
 - **One taint per key per device**: Each device holds at most one taint per taint
   key. Once a device carries a `NoSchedule` taint for a key, later events on that
   key do not change it; the taint remains until recovery removes it, so a
   subsequent non-fatal XID cannot downgrade it to `None`. For a key that holds a
   `None` taint, a later event replaces the value and effect.
-- **Mutually exclusive feature gates**: Cannot be used with `DynamicMIG`,
-  `PassthroughSupport`, or `MPSSupport`.
+- **Mutually exclusive feature gates**: Cannot be used with
+  `PassthroughSupport`.
+- **GPU-wide faults with MIG**: An XID that NVML reports for a whole GPU, rather
+  than for one MIG instance, taints only the full-GPU device (for example,
+  `gpu-0`). MIG devices on that GPU are not tainted, so they stay schedulable
+  and pods using them report `Healthy`. If the full GPU is not advertised as a
+  device, as with static MIG or a GPU with MIG mode enabled that cannot toggle
+  it, such an XID is ignored.
 - **Publish failure handling**: If the driver fails to update the `ResourceSlice`
   after a health event (for example, due to a transient API server error), the
   failure is logged but not retried. The `ResourceSlice` may remain stale until

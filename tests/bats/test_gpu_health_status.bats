@@ -1,0 +1,200 @@
+# shellcheck disable=SC2148
+# shellcheck disable=SC2329
+
+# Tests for KEP-4680 device health reporting: the GPU kubelet plugin reports
+# the health of allocated devices to the kubelet, which surfaces it in
+# pod.status.containerStatuses[].allocatedResourcesStatus.
+#
+# XIDs are injected through the mock NVML health-control file (see
+# hack/ci/mock-nvml/healthcontrol), which also sets the recovery action NVML
+# reports for the GPU, so the XID classification does not depend on mock
+# defaults. These tests only run against mock NVML. Taints only live in the
+# plugin process: every test clears the health-control file and restarts the
+# kubelet plugin on teardown.
+
+# Full-GPU events use NVML's 0xFFFFFFFF GI/CI sentinel.
+_FULL_GPU_INSTANCE_ID=4294967295
+
+_gpu_plugin_pod() {
+  kubectl get pod -n dra-driver-nvidia-gpu \
+    -l dra-driver-nvidia-gpu-component=kubelet-plugin \
+    -o jsonpath='{.items[0].metadata.name}'
+}
+
+_write_health_control() {
+  local _json="$1"
+  printf '%s\n' "${_json}" | kubectl exec -i -n dra-driver-nvidia-gpu "$(_gpu_plugin_pod)" -c gpus -- \
+    sh -c 'cat > /driver-root/health-control.json.tmp && mv /driver-root/health-control.json.tmp /driver-root/health-control.json'
+}
+
+_clear_health_control() {
+  _write_health_control '{"events":[],"recoveryActions":[]}'
+}
+
+# Queue one full-GPU XID event for the GPU with the given index and set the
+# recovery action NVML reports for that GPU, which decides whether the XID is
+# fatal.
+_inject_xid() {
+  local _gpu="$1"
+  local _xid="$2"
+  local _action="$3"
+  _write_health_control "$(printf '{"events":[{"id":"bats-%s-%s","gpu":%s,"xid":%s,"gpuInstanceId":%s,"computeInstanceId":%s}],"recoveryActions":[{"gpu":%s,"action":"%s"}]}' \
+    "${_xid}" "${_action}" "${_gpu}" "${_xid}" "${_FULL_GPU_INSTANCE_ID}" "${_FULL_GPU_INSTANCE_ID}" "${_gpu}" "${_action}")"
+}
+
+# Taints only live in the plugin process: a restart starts over with an
+# untainted device set.
+_restart_kubelet_plugin() {
+  kubectl delete pod -n dra-driver-nvidia-gpu -l dra-driver-nvidia-gpu-component=kubelet-plugin --wait=true
+  sleep 1
+  kubectl wait --for=condition=READY pods -n dra-driver-nvidia-gpu -l dra-driver-nvidia-gpu-component=kubelet-plugin --timeout=60s
+}
+
+_allocated_device_name() {
+  kubectl get resourceclaims -o jsonpath='{.items[0].status.allocation.devices.results[0].device}'
+}
+
+# Wait for the health the kubelet reports for the pod's (single) allocated
+# device. The kubelet updates the pod status on its own sync loop.
+_wait_for_allocated_health() {
+  local _podname="$1"
+  local _health="$2"
+  kubectl wait "pod/${_podname}" --timeout=120s \
+    --for=jsonpath='{.status.containerStatuses[0].allocatedResourcesStatus[0].resources[0].health}'="${_health}"
+}
+
+_allocated_health_message() {
+  local _podname="$1"
+  kubectl get "pod/${_podname}" -o jsonpath='{.status.containerStatuses[0].allocatedResourcesStatus[0].resources[0].message}'
+}
+
+_device_taint() {
+  local _device="$1"
+  local _key="$2"
+  kubectl get resourceslices -o json | jq -r --arg d "${_device}" --arg k "${_key}" \
+    '.items[] | select(.spec.driver == "gpu.nvidia.com") | .spec.devices[]? | select(.name == $d) | .taints[]? | select(.key == $k) | "\(.value):\(.effect)"'
+}
+
+_wait_for_device_taint() {
+  local _device="$1"
+  local _key="$2"
+  local _expected="$3"
+  local _start=$SECONDS
+  while (( SECONDS - _start < 90 )); do
+    if [ "$(_device_taint "${_device}" "${_key}")" = "${_expected}" ]; then
+      return 0
+    fi
+    sleep 2
+  done
+  log "device ${_device} does not carry taint ${_key}=${_expected}; has: '$(_device_taint "${_device}" "${_key}")'"
+  return 1
+}
+
+_install_with_health_check() {
+  local _iargs=(
+    "--set" "logVerbosity=6"
+    "--set" "featureGates.NVMLDeviceHealthCheck=true"
+    # env[0] is taken by the mock NVML sysfs root, see iupgrade_wait.
+    "--set" "kubeletPlugin.containers.gpus.env[1].name=MOCK_NVML_HEALTH_CONTROL"
+    "--set" "kubeletPlugin.containers.gpus.env[1].value=/driver-root/health-control.json"
+  )
+  if [ "${DISABLE_COMPUTE_DOMAINS:-}" = "true" ]; then
+    _iargs+=("--set" "resources.computeDomains.enabled=false")
+  fi
+  iupgrade_wait "${TEST_CHART_REPO}" "${TEST_CHART_VERSION}" _iargs
+}
+
+setup_file() {
+  load 'helpers.sh'
+  _common_setup
+  if [ "${MOCK_NVML:-}" != "true" ]; then
+    return 0
+  fi
+  _install_with_health_check
+}
+
+setup() {
+  load 'helpers.sh'
+  _common_setup
+  if [ "${MOCK_NVML:-}" != "true" ]; then
+    skip "XID injection requires mock NVML"
+  fi
+  _clear_health_control
+  log_objects
+}
+
+teardown() {
+  if [ "${MOCK_NVML:-}" != "true" ]; then
+    return 0
+  fi
+  kubectl delete -f tests/bats/specs/gpu-simple-full.yaml --ignore-not-found --wait=true --timeout=60s
+  # Clear before restarting, so that the new plugin process does not replay
+  # the injected event.
+  _clear_health_control
+  _restart_kubelet_plugin
+}
+
+bats::on_failure() {
+  echo -e "\n\nFAILURE HOOK START"
+  log_objects
+  kubectl get pod pod-full-gpu -o jsonpath='{.status.containerStatuses[0].allocatedResourcesStatus}' || true
+  kubectl get resourceslices -o yaml || true
+  show_kubelet_plugin_error_logs
+  show_gpu_plugin_log_tails
+  echo -e "FAILURE HOOK END\n\n"
+}
+
+
+# bats test_tags=fastfeedback,gpu-health
+@test "GPUs: device health: allocated GPU is reported Healthy" {
+  kubectl apply -f tests/bats/specs/gpu-simple-full.yaml
+  kubectl wait --for=condition=READY pods pod-full-gpu --timeout=60s
+
+  _wait_for_allocated_health pod-full-gpu Healthy
+}
+
+
+# bats test_tags=gpu-health
+@test "GPUs: device health: fatal XID marks allocated GPU Unhealthy" {
+  kubectl apply -f tests/bats/specs/gpu-simple-full.yaml
+  kubectl wait --for=condition=READY pods pod-full-gpu --timeout=60s
+  _wait_for_allocated_health pod-full-gpu Healthy
+  local _device
+  _device="$(_allocated_device_name)"
+  [ -n "${_device}" ]
+
+  # A GPU reset recovery action makes the XID fatal.
+  _inject_xid "${_device#gpu-}" 79 GPU_RECOVERY_ACTION_GPU_RESET
+
+  _wait_for_device_taint "${_device}" gpu.nvidia.com/xid "79:NoSchedule"
+  _wait_for_allocated_health pod-full-gpu Unhealthy
+  [ "$(_allocated_health_message pod-full-gpu)" = "fatal XID 79 reported by NVML" ]
+  # The workload keeps running: health is reported, not enforced.
+  kubectl wait --for=condition=READY pods pod-full-gpu --timeout=10s
+}
+
+
+# bats test_tags=gpu-health
+@test "GPUs: device health: non-fatal XID keeps allocated GPU Healthy" {
+  kubectl apply -f tests/bats/specs/gpu-simple-full.yaml
+  kubectl wait --for=condition=READY pods pod-full-gpu --timeout=60s
+  _wait_for_allocated_health pod-full-gpu Healthy
+  local _device
+  _device="$(_allocated_device_name)"
+  [ -n "${_device}" ]
+
+  # No recovery action makes the XID non-fatal: informational taint, and the
+  # device stays Healthy with the event in the message.
+  _inject_xid "${_device#gpu-}" 79 GPU_RECOVERY_ACTION_NONE
+
+  _wait_for_device_taint "${_device}" gpu.nvidia.com/xid "79:None"
+  _wait_for_allocated_health pod-full-gpu Healthy
+  local _message _start=$SECONDS
+  while (( SECONDS - _start < 60 )); do
+    _message="$(_allocated_health_message pod-full-gpu)"
+    [ "${_message}" = "non-fatal XID 79 reported by NVML" ] && return 0
+    sleep 2
+  done
+  log "allocated health message is '${_message}'"
+  return 1
+}

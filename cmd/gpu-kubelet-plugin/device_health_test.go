@@ -19,7 +19,9 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	nvdev "github.com/NVIDIA/go-nvlib/pkg/nvlib/device"
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -66,11 +68,23 @@ func (m *mockNVMLLibrary) SystemGetCudaDriverVersion() (int, nvml.Return) { retu
 // mockHealthMonitor implements deviceHealthMonitor for testing healthEventToTaint.
 type mockHealthMonitor struct {
 	nonFatalXids map[uint64]bool
+	// heartbeat is returned by LastHeartbeat, in Unix nanoseconds; zero
+	// means the monitor is working. Atomic because a health watcher reads it
+	// while a test changes it.
+	heartbeat atomic.Int64
 }
+
+func (m *mockHealthMonitor) setHeartbeat(t time.Time) { m.heartbeat.Store(t.UnixNano()) }
 
 func (m *mockHealthMonitor) Start(context.Context) error          { return nil }
 func (m *mockHealthMonitor) Stop()                                {}
 func (m *mockHealthMonitor) Unhealthy() <-chan *DeviceHealthEvent { return nil }
+func (m *mockHealthMonitor) LastHeartbeat() time.Time {
+	if ns := m.heartbeat.Load(); ns != 0 {
+		return time.Unix(0, ns)
+	}
+	return time.Now()
+}
 func (m *mockHealthMonitor) IsEventNonFatal(e *DeviceHealthEvent) bool {
 	if e.EventType == HealthEventXID {
 		return m.nonFatalXids[e.EventData]
@@ -835,4 +849,46 @@ func TestResolveDeviceByEventAddressUnknownPCIBus(t *testing.T) {
 
 	_, err := monitor.resolveDeviceByEventAddress(parent.UUID, nil, FullGPUInstanceID, FullGPUInstanceID)
 	require.ErrorContains(t, err, "failed to find PCI Bus ID")
+}
+
+// fakeEventSet returns whatever the test's wait function returns.
+type fakeEventSet struct {
+	nvml.EventSet
+	wait func() (nvml.EventData, nvml.Return)
+}
+
+func (f *fakeEventSet) Wait(uint32) (nvml.EventData, nvml.Return) { return f.wait() }
+
+// TestNvmlDeviceHealthMonitor_Heartbeat checks that the heartbeat advances
+// only while NVML actually answers the event wait, so that a monitor whose
+// wait keeps failing stops vouching for healthy devices.
+func TestNvmlDeviceHealthMonitor_Heartbeat(t *testing.T) {
+	var waitRet atomic.Int32
+	waitRet.Store(int32(nvml.ERROR_UNKNOWN))
+	var waits atomic.Int64
+	m := &nvmlDeviceHealthMonitor{
+		eventSet: &fakeEventSet{wait: func() (nvml.EventData, nvml.Return) {
+			waits.Add(1)
+			time.Sleep(time.Millisecond)
+			return nvml.EventData{}, nvml.Return(waitRet.Load())
+		}},
+		unhealthy: make(chan *DeviceHealthEvent, 1),
+	}
+	stale := time.Now().Add(-time.Hour)
+	m.heartbeat.Store(stale.UnixNano())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	require.NoError(t, m.Start(ctx))
+	t.Cleanup(func() {
+		cancel()
+		m.wg.Wait()
+	})
+
+	require.Eventually(t, func() bool { return waits.Load() >= 3 }, 5*time.Second, time.Millisecond)
+	assert.True(t, m.LastHeartbeat().Equal(stale), "failing waits must not advance the heartbeat")
+
+	waitRet.Store(int32(nvml.ERROR_TIMEOUT))
+	require.Eventually(t, func() bool {
+		return time.Since(m.LastHeartbeat()) < time.Minute
+	}, 5*time.Second, time.Millisecond, "a wait that times out normally advances the heartbeat")
 }
