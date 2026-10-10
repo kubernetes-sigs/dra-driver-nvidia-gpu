@@ -77,7 +77,7 @@ func checkpointTestState() *CheckpointV3 {
 	state := &CheckpointV3{NodeBootID: "boot", PreparedClaims: PreparedClaimsByUID{
 		"completed": {CheckpointState: ClaimCheckpointStatePrepareCompleted, Name: "claim", Namespace: "ns", Status: status,
 			PreparedDevices: PreparedDevices{{Devices: PreparedDeviceList{{Gpu: &PreparedGpu{Info: &GpuLiveTuple{UUID: "gpu"}, Device: device}},
-				{Mig: &PreparedMigDevice{Concrete: &MigLiveTuple{ParentMinor: 0, GIID: 1, CIID: 2, MigUUID: "mig", ParentUUID: "gpu", ParentPCIBusID: "0000:01:00.0"}, Device: device}},
+				{Mig: &PreparedMigDevice{Concrete: &MigLiveTuple{ParentMinor: 1, GIID: 1, CIID: 2, MigUUID: "mig", ParentUUID: "gpu", ParentPCIBusID: "0000:01:00.0"}, Device: device}},
 				{Vfio: &PreparedVfioDevice{Info: &VfioLiveTuple{UUID: "gpu-vfio", PciBusID: "0000:02:00.0"}, Device: device}}}, ConfigState: DeviceConfigState{MpsControlDaemonID: "mps", MpsApplied: new(true), TimeSliceApplied: new(false)}}}},
 		"started": {CheckpointState: ClaimCheckpointStatePrepareStarted, Name: "pending", Namespace: "ns", Status: status},
 	}}

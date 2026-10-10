@@ -67,7 +67,7 @@ func TestPreparePreservesClaimIdentity(t *testing.T) {
 	for range 2 {
 		_, err := state.Prepare(t.Context(), claim)
 		require.NoError(t, err)
-		cp, err := state.getCheckpoint(t.Context())
+		cp, err := state.getDeviceCheckpoint(t.Context())
 		require.NoError(t, err)
 		prepared := cp.V3.PreparedClaims[string(claim.UID)]
 		require.Equal(t, ClaimCheckpointStatePrepareCompleted, prepared.CheckpointState)

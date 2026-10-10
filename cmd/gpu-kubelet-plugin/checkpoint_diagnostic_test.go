@@ -46,7 +46,7 @@ func TestCheckpointChecksumDiagnostics(t *testing.T) {
 	manager, err := checkpointmanager.NewCheckpointManager(dir)
 	require.NoError(t, err)
 	state := &DeviceState{config: config, checkpointManager: manager}
-	state.cplock = flock.NewFlock(filepath.Join(dir, "cp.lock"))
+	state.deviceCpLock = flock.NewFlock(filepath.Join(dir, "cp.lock"))
 
 	v3, err := (&Checkpoint{V3: checkpointTestState()}).MarshalCheckpoint()
 	require.NoError(t, err)
@@ -76,7 +76,7 @@ func TestCheckpointChecksumDiagnostics(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			logs.Reset()
 			require.NoError(t, os.WriteFile(filepath.Join(dir, DriverPluginCheckpointFileBasename), tc.data, 0600))
-			cp, err := state.getCheckpoint(context.Background())
+			cp, err := state.getDeviceCheckpoint(context.Background())
 			require.Nil(t, cp)
 			require.ErrorIs(t, err, cperrors.CorruptCheckpointError{})
 			klog.Flush()

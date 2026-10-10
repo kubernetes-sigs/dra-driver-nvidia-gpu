@@ -61,7 +61,7 @@ func TestCheckpointBootIDBeforeRecoveryValidation(t *testing.T) {
 			manager, err := checkpointmanager.NewCheckpointManager(dir)
 			require.NoError(t, err)
 			state := &DeviceState{config: config, checkpointManager: manager}
-			state.cplock = flock.NewFlock(filepath.Join(dir, "cp.lock"))
+			state.deviceCpLock = flock.NewFlock(filepath.Join(dir, "cp.lock"))
 
 			v3 := CheckpointV3{Data: tc.payload, Checksum: checksum.New([]byte(tc.payload))}
 			if tc.corrupt {
@@ -79,7 +79,7 @@ func TestCheckpointBootIDBeforeRecoveryValidation(t *testing.T) {
 			path := filepath.Join(dir, DriverPluginCheckpointFileBasename)
 			require.NoError(t, os.WriteFile(path, data, 0600))
 
-			cp, err := state.getCheckpointForBoot(context.Background(), currentBootID)
+			cp, err := state.getDeviceCheckpointForBoot(context.Background(), currentBootID)
 			if tc.wantError {
 				require.Error(t, err)
 				require.Nil(t, cp)
@@ -92,7 +92,7 @@ func TestCheckpointBootIDBeforeRecoveryValidation(t *testing.T) {
 					require.Equal(t, "previous-boot", cp.GetNodeBootID())
 					require.Empty(t, cp.V3.PreparedClaims)
 					// Ordinary reads must still reject the unsupported recovery state.
-					_, err := state.getCheckpoint(context.Background())
+					_, err := state.getDeviceCheckpoint(context.Background())
 					require.Error(t, err)
 				} else {
 					require.Contains(t, cp.V3.PreparedClaims, "uid")
@@ -105,8 +105,8 @@ func TestCheckpointBootIDBeforeRecoveryValidation(t *testing.T) {
 			if tc.wantDiscard {
 				// Startup follows a boot mismatch by writing a fresh checkpoint.
 				fresh := &Checkpoint{V3: &CheckpointV3{NodeBootID: currentBootID}}
-				require.NoError(t, state.createCheckpoint(context.Background(), fresh))
-				cp, err := state.getCheckpoint(context.Background())
+				require.NoError(t, state.createDeviceCheckpoint(context.Background(), fresh))
+				cp, err := state.getDeviceCheckpoint(context.Background())
 				require.NoError(t, err)
 				require.Equal(t, currentBootID, cp.GetNodeBootID())
 				require.Empty(t, cp.V3.PreparedClaims)
