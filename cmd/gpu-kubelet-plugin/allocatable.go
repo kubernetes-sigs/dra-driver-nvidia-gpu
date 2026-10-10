@@ -294,10 +294,18 @@ func (d *PerGPUAllocatableDevices) GetAllocatableDevice(deviceName DeviceName) *
 	return nil
 }
 
-func (d *PerGPUAllocatableDevices) GetAllDevices() AllocatableDevices {
+func (d *PerGPUAllocatableDevices) GetAllDevices(pciBusIDs ...string) AllocatableDevices {
 	all := make(AllocatableDevices)
-	for _, devices := range d.allocatablesMap {
-		maps.Copy(all, devices)
+	if len(pciBusIDs) == 0 {
+		for _, devices := range d.allocatablesMap {
+			maps.Copy(all, devices)
+		}
+		return all
+	}
+	for _, pciBusID := range pciBusIDs {
+		if devices, ok := d.allocatablesMap[pciBusID]; ok {
+			maps.Copy(all, devices)
+		}
 	}
 	return all
 }

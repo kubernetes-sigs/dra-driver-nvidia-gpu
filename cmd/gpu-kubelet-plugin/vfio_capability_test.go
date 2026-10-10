@@ -29,10 +29,13 @@ import (
 	"github.com/stretchr/testify/require"
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/component-base/featuregate"
+	"k8s.io/dynamic-resource-allocation/resourceslice"
+	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 
 	configapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/lookup/root"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flock"
 )
 
 func TestNewDeviceLibVfioCapability(t *testing.T) {
@@ -91,7 +94,7 @@ func TestDeviceStateVfioCapability(t *testing.T) {
 				setVfioTestFeatureGate(t, featuregates.DynamicMIG, false)
 				pci := &nvpci.InterfaceMock{GetGPUsFunc: func() ([]*nvpci.NvidiaPCIDevice, error) { return nil, nil }}
 				lib := &deviceLib{vfioEnabled: capable, nvmllib: emptyVfioTestNVML{}, Interface: emptyVfioTestDevices{}, nvpci: pci}
-				perGPUAllocatable, err := lib.enumerateAllPossibleDevices()
+				perGPUAllocatable, err := lib.enumerateAllPossibleDevices(nil)
 				require.NoError(t, err)
 				require.Equal(t, capable, lib.IsVfioEnabled())
 				if gate && capable {
@@ -120,11 +123,23 @@ func TestVfioUnavailableResourceGeneration(t *testing.T) {
 					setVfioTestFeatureGate(t, featuregates.PassthroughSupport, gate)
 					setVfioTestFeatureGate(t, featuregates.DynamicMIG, true)
 					gpu := &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000", productName: "NVIDIA Test GPU", brand: "Test", architecture: "Test", cudaComputeCapability: "8.0", driverVersion: "550.0", cudaDriverVersion: "12.0", pciBusID: "0000:00:00.0", vfioEnabled: true}}
-					state := &DeviceState{nvdevlib: &deviceLib{vfioEnabled: capable}, perGPUAllocatable: &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{gpu.Gpu.pciBusID: {gpu.CanonicalName(): gpu}}}}
+					checkpointDir := t.TempDir()
+					cpManager, err := checkpointmanager.NewCheckpointManager(checkpointDir)
+					require.NoError(t, err)
+					require.NoError(t, cpManager.CreateCheckpoint(
+						DriverPluginSliceCheckpointFileBasename,
+						&SliceCheckpoint{V1: &SliceCheckpointV1{SliceByPCIBusID: make(map[string]resourceslice.Slice)}},
+					))
+					state := &DeviceState{
+						nvdevlib:          &deviceLib{vfioEnabled: capable},
+						perGPUAllocatable: &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{gpu.Gpu.pciBusID: {gpu.CanonicalName(): gpu}}},
+						sliceCpLock:       flock.NewFlock(filepath.Join(checkpointDir, "slice-cp.lock")),
+						checkpointManager: cpManager,
+					}
 					// GPU-local eligibility must not override the feature gate or node capability.
 					require.NoError(t, state.discoverSiblingAllocatables(gpu))
 					require.Empty(t, state.perGPUAllocatable.GetAllDevices().GetVfioDevices())
-					resources := (&driver{state: state, useSplitResourceSlices: split}).GenerateDriverResources("test-node")
+					resources := (&driver{state: state, useSplitResourceSlices: split}).GenerateDriverResources(context.Background(), "test-node")
 					slices := resources.Pools["test-node"].Slices
 					expectedSlices := 1
 					if split {

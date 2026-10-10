@@ -108,7 +108,7 @@ func (m *CheckpointCleanupManager) Stop() error {
 //  4. Holding DeviceState lock during the entire cleanup (which could take seconds with
 //     multiple API calls) would unnecessarily block normal Prepare/Unprepare operations.
 func (m *CheckpointCleanupManager) cleanup(ctx context.Context) {
-	cp, err := m.devicestate.getCheckpoint(ctx)
+	cp, err := m.devicestate.getDeviceCheckpoint(ctx)
 	if err != nil {
 		klog.Errorf("Checkpointed RC cleanup: unable to get checkpoint: %s", err)
 		return

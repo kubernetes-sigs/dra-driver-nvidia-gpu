@@ -118,16 +118,17 @@ func TestGenerateDriverResources(t *testing.T) {
 	// Both GPUs need valid semver fields; Attributes() calls semver.MustParse
 	// on the CUDA/driver version strings. newTestGpuInfo provides them.
 	gpu1 := newTestGpuInfo(nil)
-	gpu1.minor = 1 // -> "gpu-1"
+	gpu1.index = 1 // -> "gpu-1"
+	gpu1.minor = 1
 	gpu1.UUID = "GPU-test-1"
 	gpus := map[PCIBusID]*GpuInfo{
-		"0000:01:00.0": newTestGpuInfo(nil), // minor 0 -> "gpu-0"
+		"0000:01:00.0": newTestGpuInfo(nil), // index 0 -> "gpu-0"
 		"0000:02:00.0": gpu1,
 	}
 
 	t.Run("split emits shared-counters slice plus one slice per GPU", func(t *testing.T) {
 		d := newTestDriverWithGPUs(true, gpus)
-		res := d.GenerateDriverResources("node-a")
+		res := d.GenerateDriverResources(context.Background(), "node-a")
 
 		pool, ok := res.Pools["node-a"]
 		require.True(t, ok, "expected pool keyed by node name")
@@ -146,7 +147,7 @@ func TestGenerateDriverResources(t *testing.T) {
 
 	t.Run("combined emits one slice per GPU", func(t *testing.T) {
 		d := newTestDriverWithGPUs(false, gpus)
-		res := d.GenerateDriverResources("node-a")
+		res := d.GenerateDriverResources(context.Background(), "node-a")
 
 		pool, ok := res.Pools["node-a"]
 		require.True(t, ok)
