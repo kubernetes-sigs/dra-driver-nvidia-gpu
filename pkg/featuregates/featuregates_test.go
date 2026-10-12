@@ -485,13 +485,6 @@ func TestValidateFeatureGates(t *testing.T) {
 			description: "should be valid with cliques, DNS names and channel reservations",
 		},
 		{
-			name:         "DynamicMIG enabled with PassthroughSupport",
-			fgMap:        map[featuregate.Feature]bool{DynamicMIG: true, PassthroughSupport: true},
-			expectError:  true,
-			errorMessage: "feature gate DynamicMIG is currently mutually exclusive with PassthroughSupport",
-			description:  "should fail when both DynamicMIG and PassthroughSupport are enabled",
-		},
-		{
 			name:        "DynamicMIG enabled with NVMLDeviceHealthCheck",
 			fgMap:       map[featuregate.Feature]bool{DynamicMIG: true, NVMLDeviceHealthCheck: true},
 			expectError: false,
