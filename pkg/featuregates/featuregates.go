@@ -317,10 +317,6 @@ func ValidateFeatureGates() error {
 		}
 	}
 
-	if Enabled(DynamicMIG) && Enabled(PassthroughSupport) {
-		return fmt.Errorf("feature gate %s is currently mutually exclusive with %s", DynamicMIG, PassthroughSupport)
-	}
-
 	if Enabled(PassthroughSupport) && Enabled(NVMLDeviceHealthCheck) {
 		return fmt.Errorf("feature gate %s is currently mutually exclusive with %s", PassthroughSupport, NVMLDeviceHealthCheck)
 	}
