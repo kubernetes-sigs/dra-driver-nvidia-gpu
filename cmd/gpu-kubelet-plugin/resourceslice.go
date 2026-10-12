@@ -25,6 +25,7 @@ import (
 func (s *DeviceState) generateSliceForGPU(checkpointedSlices map[string]resourceslice.Slice, pciBusID string) resourceslice.Slice {
 	var slice resourceslice.Slice
 	var gpuInfo *GpuInfo
+	var vfioDeviceInfo *VfioDeviceInfo
 
 	if featuregates.Enabled(featuregates.PassthroughSupport) {
 		cs, ok := checkpointedSlices[pciBusID]
@@ -53,6 +54,9 @@ func (s *DeviceState) generateSliceForGPU(checkpointedSlices map[string]resource
 				gpuInfo = device.Gpu
 			case device.MigDynamic != nil:
 				gpuInfo = device.MigDynamic.Parent
+			case device.Vfio != nil:
+				vfioDeviceInfo = device.Vfio
+				gpuInfo = vfioDeviceInfo.parent
 			}
 		}
 
@@ -65,6 +69,11 @@ func (s *DeviceState) generateSliceForGPU(checkpointedSlices map[string]resource
 	if gpuInfo != nil {
 		klog.V(4).Infof("Adding shared counter sets for GPU %s", gpuInfo.CanonicalName())
 		slice.SharedCounters = gpuInfo.PartSharedCounterSets()
+	} else if vfioDeviceInfo != nil {
+		// If we didnt get GPUInfo but we have VfioDeviceInfo, then it means the GPU is used
+		// in passthrough mode and we don't have its parent GPU snapshot.
+		klog.V(4).Infof("Adding shared counter sets for Vfio device %s", vfioDeviceInfo.CanonicalName())
+		slice.SharedCounters = vfioDeviceInfo.PartSharedCounterSets()
 	}
 	return slice
 }

@@ -38,6 +38,48 @@ func newTestGpuInfo(numaNodeAttr *deviceattribute.DeviceAttribute) *GpuInfo {
 		driverVersion:         "580.0.0",
 		cudaDriverVersion:     "13.0",
 		numaNodeAttr:          numaNodeAttr,
+		pciBusID:              "0000:01:00.0",
+		pciBusIDAttr: &deviceattribute.DeviceAttribute{
+			Name: deviceattribute.StandardDeviceAttributePCIBusID,
+			Value: resourceapi.DeviceAttribute{
+				StringValue: ptr.To("0000:01:00.0"),
+			},
+		},
+	}
+}
+
+func newTestVfioDeviceInfo(parent *GpuInfo, numaNodeAttr *deviceattribute.DeviceAttribute) *VfioDeviceInfo {
+	if parent == nil {
+		return &VfioDeviceInfo{
+			UUID:                   "VFIO-test",
+			deviceID:               "0x1234",
+			vendorID:               "0x10de",
+			index:                  0,
+			productName:            "NVIDIA Test GPU",
+			addressableMemoryBytes: 1024,
+			numaNodeAttr:           numaNodeAttr,
+			PciBusID:               "0000:01:00.0",
+			pciBusIDAttr: &deviceattribute.DeviceAttribute{
+				Name: deviceattribute.StandardDeviceAttributePCIBusID,
+				Value: resourceapi.DeviceAttribute{
+					StringValue: ptr.To("0000:01:00.0"),
+				},
+			},
+		}
+	}
+
+	return &VfioDeviceInfo{
+		parent:                 parent,
+		UUID:                   "VFIO-test",
+		deviceID:               "0x1234",
+		vendorID:               "0x10de",
+		index:                  parent.index,
+		productName:            "NVIDIA Test GPU",
+		addressableMemoryBytes: 1024,
+		numaNodeAttr:           parent.numaNodeAttr,
+		PciBusID:               parent.pciBusID,
+		pciBusIDAttr:           parent.pciBusIDAttr,
+		pcieRootAttr:           parent.pcieRootAttr,
 	}
 }
 
@@ -96,17 +138,9 @@ func TestCommonMigAttributesIncludeStandardNumaNode(t *testing.T) {
 }
 
 func TestVfioDeviceIncludesStandardNumaNode(t *testing.T) {
-	vfio := &VfioDeviceInfo{
-		UUID:                   "vfio-test",
-		deviceID:               "0x1234",
-		vendorID:               "0x10de",
-		index:                  0,
-		productName:            "NVIDIA Test GPU",
-		numaNodeAttr:           newScalarNumaNodeAttribute(3),
-		addressableMemoryBytes: 1024,
-	}
+	vfio := newTestVfioDeviceInfo(nil, newScalarNumaNodeAttribute(3))
 
-	requireNumaNodeAttribute(t, vfio.GetDevice().Attributes, 3)
+	requireNumaNodeAttribute(t, vfio.Attributes(), 3)
 }
 
 func TestGpuInfoCanonicalName(t *testing.T) {

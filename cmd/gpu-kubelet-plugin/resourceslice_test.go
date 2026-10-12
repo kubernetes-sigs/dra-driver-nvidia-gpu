@@ -36,7 +36,10 @@ import (
 
 func TestGenerateSliceForGPU(t *testing.T) {
 	const pci = "0000:01:00.0"
-	gpu := &AllocatableDevice{Gpu: newPartTestGpu(PartCapacityMap{"multiprocessors": intcap(28)}, 2)}
+	gpu := &AllocatableDevice{Gpu: newPartTestGpu(PartCapacityMap{
+		"memory":          intcap(int64(20) << 30),
+		"multiprocessors": intcap(56),
+	}, 2)}
 	mig := &AllocatableDevice{MigDynamic: newPartTestMigSpec(gpu.Gpu, 0, 1)}
 	gpuName, migName := gpu.CanonicalName(), mig.CanonicalName()
 	live := AllocatableDevices{migName: mig, gpuName: gpu}
@@ -46,10 +49,17 @@ func TestGenerateSliceForGPU(t *testing.T) {
 	}
 	stored := map[string]resourceslice.Slice{pci: checkpointed}
 	otherGPU := map[string]resourceslice.Slice{"0000:02:00.0": checkpointed}
+	setVfioTestFeatureGate(t, featuregates.PassthroughSupport, false)
 	wantLive := resourceslice.Slice{
 		Devices:        []resourceapi.Device{gpu.PartGetDevice(nil), mig.PartGetDevice(nil)},
 		SharedCounters: gpu.Gpu.PartSharedCounterSets(),
 	}
+	wantPassthroughLive := wantLive.DeepCopy()
+	fullShare := resourceapi.Counter{Value: intcap(100).Value}
+	wantPassthroughLive.SharedCounters[0].Counters["gpu-share"] = fullShare
+	wantPassthroughLive.Devices[0].ConsumesCounters[0].Counters["gpu-share"] = fullShare
+	// The 10 GiB MIG partition consumes half of its parent's 20 GiB.
+	wantPassthroughLive.Devices[1].ConsumesCounters[0].Counters["gpu-share"] = resourceapi.Counter{Value: intcap(50).Value}
 
 	for name, tc := range map[string]struct {
 		passthrough bool
@@ -60,7 +70,7 @@ func TestGenerateSliceForGPU(t *testing.T) {
 		"passthrough prefers the stored slice":                       {true, stored, live, checkpointed},
 		"stored slice without live devices":                          {true, stored, nil, checkpointed},
 		"disabled passthrough ignores the stored slice":              {false, stored, live, wantLive},
-		"another GPU's checkpoint leaves live devices in name order": {true, otherGPU, live, wantLive},
+		"another GPU's checkpoint leaves live devices in name order": {true, otherGPU, live, *wantPassthroughLive},
 		"unknown PCI bus ID":                                         {true, otherGPU, nil, resourceslice.Slice{}},
 		"MIG-only GPU publishes its parent's counters": {
 			devices: AllocatableDevices{migName: mig},
