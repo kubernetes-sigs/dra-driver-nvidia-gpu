@@ -85,6 +85,14 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 	}
 
 	useSplitSlices := false
+	if featuregates.Enabled(featuregates.DynamicMIG) || featuregates.Enabled(featuregates.PassthroughSupport) {
+		// Read Kubernetes API server version to determine which ResourceSlice
+		// model to use.
+		useSplitSlices, err = shouldUseSplitResourceSlices(config.clientsets.Core)
+		if err != nil {
+			return nil, fmt.Errorf("failed to determine ResourceSlice model: %w", err)
+		}
+	}
 
 	if featuregates.Enabled(featuregates.DynamicMIG) {
 		if !state.IsMigCapable() {
@@ -119,14 +127,6 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 			// scheduler state is equivalent. TODO: review if this logic is correct;
 			// or if it potentially is too invasive for certain edge cases.
 			state.DestroyUnknownMIGDevices(ctx)
-
-			// Read Kubernetes API server version to determine which ResourceSlice
-			// model to use.
-			var err error
-			useSplitSlices, err = shouldUseSplitResourceSlices(config.clientsets.Core)
-			if err != nil {
-				return nil, fmt.Errorf("failed to determine ResourceSlice model: %w", err)
-			}
 		}
 	}
 
@@ -455,7 +455,7 @@ func (d *driver) nodeUnprepareResource(ctx context.Context, claimRef kubeletplug
 
 func (d *driver) publishResources(ctx context.Context, config *Config) error {
 
-	if featuregates.Enabled(featuregates.DynamicMIG) {
+	if featuregates.Enabled(featuregates.DynamicMIG) || featuregates.Enabled(featuregates.PassthroughSupport) {
 		// From KEP 4815: "we will add client-side validation in the
 		// ResourceSlice controller helper, so that any errors in the
 		// ResourceSlices will be caught before they even are applied to the
@@ -463,7 +463,7 @@ func (d *driver) publishResources(ctx context.Context, config *Config) error {
 		//
 		// TODO: implement error handler for bad slices:
 		// https://github.com/kubernetes/kubernetes/commit/a171795e313ee9f407fef4897c1a1e2052120991
-		klog.V(4).Infof("featuregates.DynamicMIG enabled: construct ResourceSlice objects according to KEP 4815 (partitionable devices)")
+		klog.V(4).Infof("construct ResourceSlice objects according to KEP 4815 (partitionable devices)")
 		d.state.RLockTaints()
 		resources := d.GenerateDriverResources(ctx, config.flags.nodeName)
 		d.state.RUnlockTaints()

@@ -348,49 +348,55 @@ func (d *MigDeviceInfo) GetDevice() resourceapi.Device {
 	return device
 }
 
-func (d *VfioDeviceInfo) GetDevice() resourceapi.Device {
-	device := resourceapi.Device{
-		Name: d.CanonicalName(),
-		Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-			"type": {
-				StringValue: ptr.To(VfioDeviceType),
-			},
-			"uuid": {
-				StringValue: &d.UUID,
-			},
-			"deviceID": {
-				StringValue: &d.deviceID,
-			},
-			"vendorID": {
-				StringValue: &d.vendorID,
-			},
-			"productName": {
-				StringValue: &d.productName,
-			},
-			"iommuFDEnabled": {
-				BoolValue: ptr.To(d.iommuFDEnabled),
-			},
+func (d *VfioDeviceInfo) Attributes() map[resourceapi.QualifiedName]resourceapi.DeviceAttribute {
+	attrs := map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+		"type": {
+			StringValue: ptr.To(VfioDeviceType),
 		},
-		Capacity: map[resourceapi.QualifiedName]resourceapi.DeviceCapacity{
-			"addressableMemory": {
-				Value: *resource.NewQuantity(int64(d.addressableMemoryBytes), resource.BinarySI),
-			},
+		"uuid": {
+			StringValue: &d.UUID,
+		},
+		"deviceID": {
+			StringValue: &d.deviceID,
+		},
+		"vendorID": {
+			StringValue: &d.vendorID,
+		},
+		"productName": {
+			StringValue: &d.productName,
+		},
+		"iommuFDEnabled": {
+			BoolValue: ptr.To(d.iommuFDEnabled),
 		},
 	}
-
-	addDeviceAttribute(device.Attributes, d.pciBusIDAttr)
-	addDeviceAttribute(device.Attributes, d.pcieRootAttr)
+	addDeviceAttribute(attrs, d.pciBusIDAttr)
+	addDeviceAttribute(attrs, d.pcieRootAttr)
+	addDeviceAttribute(attrs, d.numaNodeAttr)
 
 	if featuregates.Enabled(featuregates.FabricManagerPartitioning) {
 		if d.parent == nil {
 			klog.V(4).Infof("No parent GPU for %s; skipping Fabric Manager attributes", d.CanonicalName())
 		} else {
-			d.parent.addFabricManagerAttributes(device.Attributes)
+			d.parent.addFabricManagerAttributes(attrs)
 		}
 	}
-	addDeviceAttribute(device.Attributes, d.numaNodeAttr)
+	return attrs
+}
 
-	return device
+func (d *VfioDeviceInfo) Capacities() map[resourceapi.QualifiedName]resourceapi.DeviceCapacity {
+	return map[resourceapi.QualifiedName]resourceapi.DeviceCapacity{
+		"addressableMemory": {
+			Value: *resource.NewQuantity(int64(d.addressableMemoryBytes), resource.BinarySI),
+		},
+	}
+}
+
+func (d *VfioDeviceInfo) GetDevice() resourceapi.Device {
+	return resourceapi.Device{
+		Name:       d.CanonicalName(),
+		Attributes: d.Attributes(),
+		Capacity:   d.Capacities(),
+	}
 }
 
 func addDeviceAttribute(attrs map[resourceapi.QualifiedName]resourceapi.DeviceAttribute, attr *deviceattribute.DeviceAttribute) {
