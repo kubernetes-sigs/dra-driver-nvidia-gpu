@@ -305,11 +305,6 @@ func (d *driver) Shutdown() error {
 		d.healthcheck.Stop()
 	}
 
-	// Shut down long-lived NVML session.
-	if featuregates.Enabled(featuregates.DynamicMIG) {
-		d.state.nvdevlib.alwaysShutdown()
-	}
-
 	// Tear down the Fabric Manager connection, if one was opened.
 	if d.state.fmManager != nil {
 		if err := d.state.fmManager.Close(); err != nil {
