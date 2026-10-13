@@ -1163,14 +1163,11 @@ func TestRollbackPartiallyPreparedMIGDevicesIgnoresOtherDrivers(t *testing.T) {
 			migDevice: &fakeNVMLMigDevice{giID: 3},
 			gi:        &fakeNVMLGpuInstance{info: nvml.GpuInstanceInfo{Id: 3, ProfileId: 9, Placement: nvml.GpuInstancePlacement{Start: 4, Size: 3}}},
 		}
-		nvmllib := &mockNVMLLibrary{
-			deviceGetHandleByUUIDFunc: func(string) (nvml.Device, nvml.Return) { return gpu, nvml.SUCCESS },
-		}
+		nvmllib := &mockNVMLLibrary{devices: map[string]nvml.Device{parent.UUID: gpu}}
 		state := &DeviceState{nvdevlib: &deviceLib{
 			nvmllib:           nvmllib,
 			gpuInfosByUUID:    map[string]*GpuInfo{parent.UUID: parent},
 			gpuUUIDbyPCIBusID: map[PCIBusID]string{parent.pciBusID: parent.UUID},
-			devhandleByUUID:   map[string]nvml.Device{},
 		}}
 		return state, nvmllib
 	}
@@ -1250,7 +1247,7 @@ func TestRollbackPartiallyPreparedMIGDevicesIgnoresOtherDrivers(t *testing.T) {
 func TestDestroyUnknownMIGDevicesIgnoresOtherDrivers(t *testing.T) {
 	enableDynamicMIGForTest(t)
 
-	const live = "gpu-0-mig-1g5gb-19-2"
+	const live = "gpu-2-mig-1g5gb-19-2"
 
 	tests := map[string]struct {
 		driver       string
@@ -1293,11 +1290,17 @@ func TestDestroyUnknownMIGDevicesIgnoresOtherDrivers(t *testing.T) {
 					}},
 				},
 			}}})
+			device := fakeNVDevice{uuid: parent.UUID, migEnabled: true}
+			pciBusID, err := device.GetPCIBusID()
+			require.NoError(t, err)
+			indexer := NewGPUIndexer(maxIndices)
+			// The checkpoint uses the reserved index even when NVML visits this GPU first.
+			require.Equal(t, 2, indexer.Reserve(2, pciBusID))
 			state.nvdevlib = &deviceLib{
-				Interface:       fakeNVMLDeviceLib{device: fakeNVDevice{uuid: parent.UUID, migEnabled: true}},
-				nvmllib:         &mockNVMLLibrary{},
-				gpuInfosByUUID:  map[string]*GpuInfo{parent.UUID: parent},
-				devhandleByUUID: map[string]nvml.Device{parent.UUID: gpu},
+				Interface:      fakeNVMLDeviceLib{device: device},
+				nvmllib:        &mockNVMLLibrary{devices: map[string]nvml.Device{parent.UUID: gpu}},
+				gpuInfosByUUID: map[string]*GpuInfo{parent.UUID: parent},
+				gpuIndexer:     indexer,
 			}
 
 			state.DestroyUnknownMIGDevices(t.Context())
@@ -1367,17 +1370,23 @@ func TestDestroyUnknownMIGDevicesGPUInstanceWithoutComputeInstance(t *testing.T)
 			parent := &GpuInfo{UUID: "GPU-0", migEnabled: true, migProfiles: []*MigProfileInfo{{profile: testMigProfile()}}}
 
 			state := newCleanupTestDeviceState(t, tc.checkpoint)
+			device := fakeNVDevice{uuid: parent.UUID, migEnabled: true}
+			pciBusID, err := device.GetPCIBusID()
+			require.NoError(t, err)
+			indexer := NewGPUIndexer(maxIndices)
+			require.Equal(t, 0, indexer.Reserve(0, pciBusID))
 			state.nvdevlib = &deviceLib{
-				Interface:       fakeNVMLDeviceLib{device: fakeNVDevice{uuid: parent.UUID, migEnabled: true}},
-				nvmllib:         &mockNVMLLibrary{},
-				gpuInfosByUUID:  map[string]*GpuInfo{parent.UUID: parent},
-				devhandleByUUID: map[string]nvml.Device{parent.UUID: gpu},
+				Interface:      fakeNVMLDeviceLib{device: device},
+				nvmllib:        &mockNVMLLibrary{devices: map[string]nvml.Device{parent.UUID: gpu}},
+				gpuInfosByUUID: map[string]*GpuInfo{parent.UUID: parent},
+				gpuIndexer:     indexer,
 			}
 
 			state.DestroyUnknownMIGDevices(t.Context())
 
+			require.NotEmpty(t, gi.ciProfileCalls, "cleanup must inspect the GPU instance even when it is kept")
 			if tc.wantDestroy {
-				require.Contains(t, events, "destroy-gi")
+				require.Equal(t, []string{"destroy-gi"}, events)
 			} else {
 				require.Empty(t, events)
 			}
@@ -1415,7 +1424,6 @@ func TestCheckpointedClaimThatCannotBeAccountedFor(t *testing.T) {
 				"GPU-1": {UUID: "GPU-1", minor: 1, pciBusID: "0000:02:00.0"},
 			},
 			gpuUUIDbyPCIBusID: map[PCIBusID]string{"0000:01:00.0": "GPU-0", "0000:02:00.0": "GPU-1"},
-			devhandleByUUID:   map[string]nvml.Device{},
 		}}, nvmllib
 	}
 
@@ -1484,7 +1492,10 @@ func TestCheckpointedClaimThatCannotBeAccountedFor(t *testing.T) {
 		state := newCleanupTestDeviceState(t, &Checkpoint{V2: &CheckpointV2{
 			PreparedClaims: completed(PreparedClaim{PreparedDevices: preparedWith(owned)}),
 		}})
-		state.nvdevlib = &deviceLib{Interface: fakeNVMLDeviceLib{visited: &visited}}
+		state.nvdevlib = &deviceLib{
+			Interface: fakeNVMLDeviceLib{visited: &visited},
+			nvmllib:   &mockNVMLLibrary{},
+		}
 
 		state.DestroyUnknownMIGDevices(t.Context())
 

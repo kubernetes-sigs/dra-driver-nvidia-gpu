@@ -58,7 +58,6 @@ type deviceLib struct {
 	vfioEnabled       bool
 	gpuInfosByUUID    map[string]*GpuInfo
 	gpuUUIDbyPCIBusID map[PCIBusID]string
-	devhandleByUUID   map[string]nvml.Device
 }
 
 func newDeviceLib(driver *root.Driver, hostRoot string) (*deviceLib, error) {
@@ -110,16 +109,6 @@ func newDeviceLib(driver *root.Driver, hostRoot string) (*deviceLib, error) {
 		nvpasst:           nvpassthrough,
 		gpuInfosByUUID:    make(map[string]*GpuInfo),
 		gpuUUIDbyPCIBusID: make(map[PCIBusID]string),
-		devhandleByUUID:   make(map[string]nvml.Device),
-	}
-
-	// Current design: when DynamicMIG is enabled, use one long-lived NVML
-	// session.
-	if featuregates.Enabled(featuregates.DynamicMIG) {
-		klog.V(1).Infof("DynamicMIG enabled: initialize long-lived NVML session")
-		if err := d.Init(); err != nil {
-			return nil, fmt.Errorf("failed to initialize NVML: %w", err)
-		}
 	}
 
 	return &d, nil
@@ -180,16 +169,8 @@ func (l deviceLib) alwaysShutdown() {
 
 // ensureNVML() calls NVML Init() and returns an NVML shutdown function and an
 // error (nvml.Return). The caller is responsible for calling the shutdown
-// function (via defer). This is a noop when DynamicMIG is enabled.
+// function (via defer).
 func (l deviceLib) ensureNVML() (func(), nvml.Return) {
-	// Long-lived NVML: no init needed, return no-op shutdown func. We could
-	// achieve the same by just calling init() once more than shutdown because
-	// NVML keeps an internal reference count. I however find it more readable
-	// to explicitly initialize NVML only once when DynamicMIG is enabled.
-	if featuregates.Enabled(featuregates.DynamicMIG) {
-		return func() {}, nvml.SUCCESS
-	}
-
 	klog.V(6).Infof("Initializing NVML")
 	t0 := time.Now()
 	// Its possible there are no GPUs available in NVML.
@@ -332,12 +313,6 @@ func (l deviceLib) GetPerGpuAllocatableDevices(knownPerGPUAllocatable *PerGPUAll
 			// moves the migEnabled read past enumeration (or starts
 			// re-reading it) must reconsider these branches.
 			if dynamicMIGCapable {
-				// Best-effort handle cache warmup: store mapping between full-GPU
-				// UUID and NVML device handle in a map. Ignore failures.
-				if _, ret := l.DeviceGetHandleByUUID(gpuInfo.UUID); ret != nvml.SUCCESS {
-					klog.Warningf("DeviceGetHandleByUUID failed: %s", ret)
-				}
-
 				// For this full device, inspect all MIG profiles and their possible
 				// placements. Side effect: this enriches `gpuInfo` with additional
 				// properties (such as the memory slice count, and the maximum
@@ -447,11 +422,12 @@ func (l deviceLib) discoverMigDevicesByGPU(gpuInfo *GpuInfo) ([]*AllocatableDevi
 }
 
 // TODO: Need go-nvlib util for this.
-func (l deviceLib) discoverGPUByPCIBusID(pciBusID string) (*AllocatableDevice, []*AllocatableDevice, error) {
-	if err := l.Init(); err != nil {
-		return nil, nil, err
+func (l deviceLib) DiscoverGPUByPCIBusID(pciBusID string) (*AllocatableDevice, []*AllocatableDevice, error) {
+	shutdown, ret := l.ensureNVML()
+	if ret != nvml.SUCCESS {
+		return nil, nil, fmt.Errorf("ensureNVML failed: %w", ret)
 	}
-	defer l.alwaysShutdown()
+	defer shutdown()
 
 	var gpu *AllocatableDevice
 	var migs []*AllocatableDevice
@@ -489,12 +465,6 @@ func (l deviceLib) discoverGPUByPCIBusID(pciBusID string) (*AllocatableDevice, [
 			// moves the migEnabled read past enumeration (or starts
 			// re-reading it) must reconsider these branches.
 			if dynamicMIGCapable {
-				// Best-effort handle cache warmup: store mapping between full-GPU
-				// UUID and NVML device handle in a map. Ignore failures.
-				if _, ret := l.DeviceGetHandleByUUID(gpuInfo.UUID); ret != nvml.SUCCESS {
-					klog.Warningf("DeviceGetHandleByUUID failed: %s", ret)
-				}
-
 				// For this full device, inspect all MIG profiles and their possible
 				// placements. Side effect: this enriches `gpuInfo` with additional
 				// properties (such as the memory slice count, and the maximum
@@ -548,11 +518,12 @@ func (l deviceLib) discoverGPUByPCIBusID(pciBusID string) (*AllocatableDevice, [
 	return gpu, migs, nil
 }
 
-func (l deviceLib) discoverGpuDeviceByUUID(index int, uuid string) (*AllocatableDevice, error) {
-	if err := l.Init(); err != nil {
-		return nil, err
+func (l deviceLib) DiscoverGpuDeviceByUUID(index int, uuid string) (*AllocatableDevice, error) {
+	shutdown, ret := l.ensureNVML()
+	if ret != nvml.SUCCESS {
+		return nil, fmt.Errorf("ensureNVML failed: %w", ret)
 	}
-	defer l.alwaysShutdown()
+	defer shutdown()
 
 	gpuDev, err := l.NewDeviceByUUID(uuid)
 	if err != nil {
@@ -624,16 +595,37 @@ func (l deviceLib) discoverVfioDevice(gpuInfo *GpuInfo) (*AllocatableDevice, err
 
 // Tear down any MIG devices that are present and don't belong to completed
 // claims, and any GPU instance left without a compute instance.
-func (l deviceLib) obliterateStaleMIGDevices(expectedDeviceNames []DeviceName) error {
+func (l deviceLib) ObliterateStaleMIGDevices(expectedDeviceNames []DeviceName) error {
+	shutdown, ret := l.ensureNVML()
+	if ret != nvml.SUCCESS {
+		return fmt.Errorf("ensureNVML failed: %w", ret)
+	}
+	defer shutdown()
 	err := l.VisitDevices(func(i int, d nvdev.Device) error {
-		ginfo, err := l.getGpuInfo(i, d)
+		pciBusID, err := d.GetPCIBusID()
+		if err != nil {
+			return fmt.Errorf("error getting PCI bus ID for device %d: %w", i, err)
+		}
+		// Check if given GPU already has a reserved index in the indexer.
+		// The index is used to name the allocatable devices so preserve
+		// it for any further references to the GPU. Its also used to
+		// compare against expected device names (checkpointed mig devices),
+		// so its important to maintain an accurate index for the GPU.
+		// During plugin startup, we would've already reserved the index for the GPU
+		// (either during checkpoint restore or during device enumeration),
+		// so we don't expect to receive a -1 index here.
+		gpuIndex := i
+		if idx := l.gpuIndexer.Get(pciBusID); idx != -1 {
+			gpuIndex = idx
+		}
+		ginfo, err := l.getGpuInfo(gpuIndex, d)
 		if err != nil {
 			return fmt.Errorf("error getting info for GPU %d: %w", i, err)
 		}
 
 		migs, err := l.getMigDevices(ginfo)
 		if err != nil {
-			return fmt.Errorf("error getting MIG devices for GPU %d: %w", i, err)
+			return fmt.Errorf("error getting MIG devices for GPU %d: %w", gpuIndex, err)
 		}
 
 		for _, mdi := range migs {
@@ -641,7 +633,7 @@ func (l deviceLib) obliterateStaleMIGDevices(expectedDeviceNames []DeviceName) e
 			expected := slices.Contains(expectedDeviceNames, name)
 			if !expected {
 				klog.Warningf("Found unexpected MIG device (%s), attempt to tear down", name)
-				if err := l.deleteMigDevice(mdi.LiveTuple()); err != nil {
+				if err := l.DeleteMigDevice(mdi.LiveTuple()); err != nil {
 					return fmt.Errorf("could not delete unexpected MIG device (%s): %w", name, err)
 				}
 			}
@@ -682,7 +674,7 @@ func (l deviceLib) destroyGpuInstancesWithoutComputeInstance(gpuInfo *GpuInfo) e
 	}
 	defer shutdown()
 
-	device, ret := l.DeviceGetHandleByUUID(gpuInfo.UUID)
+	device, ret := l.deviceGetHandleByUUID(gpuInfo.UUID)
 	if ret != nvml.SUCCESS {
 		return fmt.Errorf("error getting GPU device handle: %w", ret)
 	}
@@ -1010,13 +1002,7 @@ func (l deviceLib) getMigDevices(gpuInfo *GpuInfo) (map[string]*MigDeviceInfo, e
 		return nil, nil
 	}
 
-	shutdown, ret := l.ensureNVML()
-	if ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("ensureNVML failed: %w", ret)
-	}
-	defer shutdown()
-
-	device, ret := l.DeviceGetHandleByUUID(gpuInfo.UUID)
+	device, ret := l.deviceGetHandleByUUID(gpuInfo.UUID)
 	if ret != nvml.SUCCESS {
 		return nil, fmt.Errorf("error getting GPU device handle: %w", ret)
 	}
@@ -1197,25 +1183,7 @@ func (l deviceLib) setComputeMode(uuids []string, mode string) error {
 // DynamicMIG mode, this function maintains an NVML handle cache and hence
 // guarantees fast lookups. This is meant to only be called for physical, full
 // GPUs (not MIG devices).
-func (l deviceLib) DeviceGetHandleByUUID(uuid string) (nvml.Device, nvml.Return) {
-	shutdown, ret := l.ensureNVML()
-	if ret != nvml.SUCCESS {
-		return nil, ret
-	}
-	defer shutdown()
-
-	// For now, only use long-lived NVML with cached handles when DynamicMIG is
-	// enabled. In all other cases, do not cache handles (this is something we
-	// may want to do in the future).
-	if !featuregates.Enabled(featuregates.DynamicMIG) {
-		return l.nvmllib.DeviceGetHandleByUUID(uuid)
-	}
-
-	dev, exists := l.devhandleByUUID[uuid]
-	if exists {
-		return dev, nvml.SUCCESS
-	}
-
+func (l deviceLib) deviceGetHandleByUUID(uuid string) (nvml.Device, nvml.Return) {
 	klog.V(6).Infof("DeviceGetHandleByUUID called for %s, cache miss", uuid)
 	// Note(JP): This call can be slow. Hence, the decision to use long-lived
 	// handles (at least for DynamicMIG). In theory here we need a request
@@ -1228,20 +1196,24 @@ func (l deviceLib) DeviceGetHandleByUUID(uuid string) (nvml.Device, nvml.Return)
 	// and that we currently have no expiry (but a long-lived map), that will
 	// work.
 	t0 := time.Now()
-	dev, ret = l.nvmllib.DeviceGetHandleByUUID(uuid)
+	dev, ret := l.nvmllib.DeviceGetHandleByUUID(uuid)
 	klog.V(7).Infof("t_device_get_handle_by_uuid %.3f s", time.Since(t0).Seconds())
 
 	if ret != nvml.SUCCESS {
 		return nil, ret
 	}
 
-	// Populate `devhandleByUUID` for fast lookup.
-	l.devhandleByUUID[uuid] = dev
 	return dev, ret
 }
 
 // Assume long-lived NVML session.
-func (l deviceLib) createMigDevice(migspec *MigSpec) (*MigDeviceInfo, error) {
+func (l deviceLib) CreateMigDevice(migspec *MigSpec) (*MigDeviceInfo, error) {
+	shutdown, ret := l.ensureNVML()
+	if ret != nvml.SUCCESS {
+		return nil, fmt.Errorf("ensureNVML failed: %w", ret)
+	}
+	defer shutdown()
+
 	gpu := migspec.Parent
 	err := migspec.validateMigProfiles()
 	if err != nil {
@@ -1251,7 +1223,7 @@ func (l deviceLib) createMigDevice(migspec *MigSpec) (*MigDeviceInfo, error) {
 
 	tdhbu0 := time.Now()
 	// Without handle caching, I've seen this to take up O(10 s).
-	device, ret := l.DeviceGetHandleByUUID(gpu.UUID)
+	device, ret := l.deviceGetHandleByUUID(gpu.UUID)
 	if ret != nvml.SUCCESS {
 		return nil, fmt.Errorf("error getting GPU device handle: %w", ret)
 	}
@@ -1453,8 +1425,13 @@ func (l deviceLib) selectCIProfile(gi nvml.GpuInstance, profiles []nvdev.MigProf
 	return validCIProfiles[0], nil
 }
 
-// Assume long-lived NVML session.
-func (l deviceLib) deleteMigDevice(miglt *MigLiveTuple) error {
+func (l deviceLib) DeleteMigDevice(miglt *MigLiveTuple) error {
+	shutdown, ret := l.ensureNVML()
+	if ret != nvml.SUCCESS {
+		return fmt.Errorf("ensureNVML failed: %w", ret)
+	}
+	defer shutdown()
+
 	parentUUID := miglt.ParentUUID
 	giId := miglt.GIID
 	ciId := miglt.CIID
@@ -1463,7 +1440,7 @@ func (l deviceLib) deleteMigDevice(miglt *MigLiveTuple) error {
 	migStr := fmt.Sprintf("MIG(parent: %s, %+v)", parentUUID, miglt)
 	klog.V(6).Infof("Delete %s", migStr)
 
-	parentNvmlDev, ret := l.DeviceGetHandleByUUID(parentUUID)
+	parentNvmlDev, ret := l.deviceGetHandleByUUID(parentUUID)
 	if ret != nvml.SUCCESS {
 		return fmt.Errorf("error getting device from UUID '%v': %w", parentUUID, ret)
 	}
@@ -1691,6 +1668,12 @@ func (l deviceLib) inspectMigProfilesAndPlacements(gpuInfo *GpuInfo, device nvde
 // returned. A GPU instance without a compute instance also counts as a match;
 // its `MigLiveTuple` then has an empty MigUUID.
 func (l deviceLib) FindMigDevBySpec(ms *MigSpecTuple) (*MigLiveTuple, error) {
+	shutdown, ret := l.ensureNVML()
+	if ret != nvml.SUCCESS {
+		return nil, fmt.Errorf("ensureNVML failed: %w", ret)
+	}
+	defer shutdown()
+
 	var parentUUID string
 	parentPCIBusID := ms.ParentPCIBusID
 	// This may be unset if the mig spec was constructed from the
@@ -1706,7 +1689,7 @@ func (l deviceLib) FindMigDevBySpec(ms *MigSpecTuple) (*MigLiveTuple, error) {
 		parentUUID = l.gpuUUIDbyPCIBusID[parentPCIBusID]
 	}
 
-	parent, ret := l.DeviceGetHandleByUUID(parentUUID)
+	parent, ret := l.deviceGetHandleByUUID(parentUUID)
 	if ret != nvml.SUCCESS {
 		return nil, fmt.Errorf("error getting device handle by UUID for %s: %w", parentUUID, ret)
 	}
@@ -1903,7 +1886,7 @@ func setMax(m map[resourceapi.QualifiedName]resourceapi.DeviceCapacity, k resour
 // is successful.
 //
 // Note: we `chroot` into the device root to properly run nvidia-smi.
-func (l deviceLib) disableGPUPersistenceMode(pciAddress string) error {
+func (l deviceLib) DisableGPUPersistenceMode(pciAddress string) error {
 	cmd := exec.Command(
 		"chroot",
 		l.devRoot,
@@ -1914,7 +1897,7 @@ func (l deviceLib) disableGPUPersistenceMode(pciAddress string) error {
 		"0")
 
 	output, err := cmd.CombinedOutput()
-	klog.V(4).Infof("disableGPUPersistenceMode command: %s, output: \n%s", cmd.String(), string(output))
+	klog.V(4).Infof("DisableGPUPersistenceMode command: %s, output: \n%s", cmd.String(), string(output))
 	if err != nil {
 		return fmt.Errorf("error running nvidia-smi: %w", err)
 	}
@@ -1933,11 +1916,11 @@ func (l deviceLib) disableGPUPersistenceMode(pciAddress string) error {
 // Hence, we only support the Legacy GPU persistence mode when the
 // `PassthroughSupport` feature gate is enabled and we're switching between the
 // nvidia driver and the vfio-pci driver to manage the GPU.
-func (l deviceLib) enableGPUPersistenceMode(pciAddress string) error {
+func (l deviceLib) EnableGPUPersistenceMode(pciAddress string) error {
 	shutdown, ret := l.ensureNVML()
 	defer shutdown()
 	if ret != nvml.SUCCESS {
-		return fmt.Errorf("error ensuring NVML: %w", ret)
+		return fmt.Errorf("ensureNVML failed: %w", ret)
 	}
 
 	device, ret := l.nvmllib.DeviceGetHandleByPciBusId(pciAddress)
