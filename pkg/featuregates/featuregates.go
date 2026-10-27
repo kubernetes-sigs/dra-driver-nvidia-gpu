@@ -126,6 +126,14 @@ const (
 	// IMEX daemon per node, managed through the ComputeDomainDaemonSet object,
 	// is shared by all ComputeDomains, each with its own IMEX channels.
 	ComputeDomainDaemonSet featuregate.Feature = "ComputeDomainDaemonSet"
+
+	// VGPUSupport enables advertising NVIDIA vGPU partition devices
+	// (type=vgpu) as partitionable devices in ResourceSlices:
+	// a per-GPU CounterSet plus abstract per-profile slot partitions.
+	// Requires cluster-side DRAPartitionableDevices and
+	// DRADeviceCompatibilityGroups; the driver publishes KEP-5963
+	// compatibility groups unconditionally on this path.
+	VGPUSupport featuregate.Feature = "VGPUSupport"
 )
 
 // Feature gate Version fields use driver SemVer major.minor.
@@ -277,6 +285,13 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
 		},
 	},
 	ComputeDomainDaemonSet: {
+		{
+			Default:    false,
+			PreRelease: featuregate.Alpha,
+			Version:    version.MajorMinor(0, 6),
+		},
+	},
+	VGPUSupport: {
 		{
 			Default:    false,
 			PreRelease: featuregate.Alpha,

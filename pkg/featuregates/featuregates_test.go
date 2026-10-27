@@ -554,6 +554,12 @@ func TestValidateFeatureGates(t *testing.T) {
 			description: "should be valid when both DeviceMetadata and PassthroughSupport are enabled",
 		},
 		{
+			name:        "DeviceMetadata enabled with VGPUSupport",
+			fgMap:       map[featuregate.Feature]bool{DeviceMetadata: true, VGPUSupport: true, PassthroughSupport: false},
+			expectError: false,
+			description: "should be valid when DeviceMetadata is enabled with VGPUSupport (vGPU devices for KubeVirt need metadata)",
+		},
+		{
 			name:        "FabricManagerPartitioning enabled with PassthroughSupport",
 			fgMap:       map[featuregate.Feature]bool{FabricManagerPartitioning: true, PassthroughSupport: true},
 			expectError: false,
