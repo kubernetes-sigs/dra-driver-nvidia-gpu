@@ -1,9 +1,50 @@
-{{/* Gate both creation and consumption so disabled installations remain unchanged. */}}
-{{- if and .Values.resources.gpus.enabled (and .Values.featureGates (and (hasKey .Values.featureGates "PerNodeGPUConfig") .Values.featureGates.PerNodeGPUConfig)) }}
-{{- $defaultProfile := .Values.gpuDriverConfig.default }}
-{{- if and $defaultProfile (not (hasKey .Values.gpuDriverConfig.map $defaultProfile)) }}
-{{- fail (printf "gpuDriverConfig default profile %q is not present in gpuDriverConfig.map" $defaultProfile) }}
+{{- if .Values.resources.gpus.enabled }}
+{{- $config := .Values.gpuDriverConfig }}
+{{- if and $config.map $config.existingConfigMap }}
+{{- fail "gpuDriverConfig.map and gpuDriverConfig.existingConfigMap are mutually exclusive" }}
 {{- end }}
+{{- if and $config.default (not (or $config.map $config.existingConfigMap)) }}
+{{- fail "gpuDriverConfig.default requires gpuDriverConfig.map or gpuDriverConfig.existingConfigMap" }}
+{{- end }}
+{{- if and $config.default $config.map (not (hasKey $config.map $config.default)) }}
+{{- fail (printf "gpuDriverConfig default profile %q is not present in gpuDriverConfig.map" $config.default) }}
+{{- end }}
+{{- /* Live checks run only on upgrade or with an existingConfigMap, so that a
+fresh install needs no read access. lookup returns nothing without a live
+cluster (helm template, client-side dry-run, Argo CD). kube-root-ca.crt exists
+in every namespace, so its absence means lookup is unavailable and the live
+checks are skipped. */}}
+{{- if and (or .Release.IsUpgrade $config.existingConfigMap) (lookup "v1" "ConfigMap" .Release.Namespace "kube-root-ca.crt") }}
+{{- if $config.existingConfigMap }}
+{{- $namespace := include "dra-driver-nvidia-gpu.namespace" . }}
+{{- $existing := lookup "v1" "ConfigMap" $namespace $config.existingConfigMap }}
+{{- if not $existing }}
+{{- fail (printf "gpuDriverConfig.existingConfigMap %q does not exist in namespace %q" $config.existingConfigMap $namespace) }}
+{{- end }}
+{{- $profiles := merge (dict) ($existing.data | default dict) ($existing.binaryData | default dict) }}
+{{- $profileCount := 0 }}
+{{- range $name, $_ := $profiles }}
+{{- if not (hasPrefix ".." $name) }}
+{{- $profileCount = add1 $profileCount }}
+{{- end }}
+{{- end }}
+{{- if eq $profileCount 0 }}
+{{- fail (printf "gpuDriverConfig.existingConfigMap %q in namespace %q has no profiles" $config.existingConfigMap $namespace) }}
+{{- end }}
+{{- if and $config.default (not (hasKey $profiles $config.default)) }}
+{{- fail (printf "gpuDriverConfig default profile %q is not present in gpuDriverConfig.existingConfigMap %q" $config.default $config.existingConfigMap) }}
+{{- end }}
+{{- end }}
+{{- if and .Release.IsUpgrade (not (or $config.map $config.existingConfigMap)) (not (lookup "v1" "ConfigMap" .Release.Namespace (include "dra-driver-nvidia-gpu.releaseMarkerName" .))) }}
+{{- $error := "" }}
+{{- $error = printf "%s\nRelease %q was not installed fresh by chart 0.6.0 or later (its release marker ConfigMap %q is missing)." $error .Release.Name (include "dra-driver-nvidia-gpu.releaseMarkerName" .) }}
+{{- $error = printf "%s\nA release upgraded from chart 0.5 or older always requires gpuDriverConfig.map or gpuDriverConfig.existingConfigMap, so that the published GPU device types and MIG mode are chosen explicitly instead of being derived from feature-gate defaults." $error }}
+{{- $error = printf "%s\nresources.gpus.advertisement does not satisfy this requirement." $error }}
+{{- $error = printf "%s\nSee the upgrade guide: https://dra-driver-nvidia-gpu.sigs.k8s.io/docs/upgrade/" $error }}
+{{- fail $error }}
+{{- end }}
+{{- end }}
+{{- if $config.map }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -12,8 +53,9 @@ metadata:
   labels:
     {{- include "dra-driver-nvidia-gpu.labels" . | nindent 4 }}
 data:
-{{- range $name, $contents := .Values.gpuDriverConfig.map }}
+{{- range $name, $contents := $config.map }}
   {{ $name | quote }}: |-
 {{ $contents | indent 4 }}
+{{- end }}
 {{- end }}
 {{- end }}

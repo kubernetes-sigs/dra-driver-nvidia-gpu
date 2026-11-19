@@ -146,7 +146,6 @@ func TestDefaultFeatureGates(t *testing.T) {
 		// Test that real features have expected defaults
 		require.False(t, fg.Enabled(TimeSlicingSettings), "TimeSlicingSettings should be disabled by default (alpha)")
 		require.False(t, fg.Enabled(HostManagedIMEXDaemon), "HostManagedIMEXDaemon should be disabled by default (alpha)")
-		require.False(t, fg.Enabled(PerNodeGPUConfig), "PerNodeGPUConfig should be disabled by default (alpha)")
 	})
 }
 
@@ -465,11 +464,10 @@ func TestValidateFeatureGates(t *testing.T) {
 			description: "should be valid when IMEXDaemonsWithDNSNames is enabled but ComputeDomainCliques is not",
 		},
 		{
-			name:         "DynamicMIG enabled with PassthroughSupport",
-			fgMap:        map[featuregate.Feature]bool{DynamicMIG: true, PassthroughSupport: true},
-			expectError:  true,
-			errorMessage: "feature gate DynamicMIG is currently mutually exclusive with PassthroughSupport",
-			description:  "should fail when both DynamicMIG and PassthroughSupport are enabled",
+			name:        "DynamicMIG enabled with PassthroughSupport",
+			fgMap:       map[featuregate.Feature]bool{DynamicMIG: true, PassthroughSupport: true},
+			expectError: false,
+			description: "should be valid because the GPU plugin rejects dynamic MIG with VFIO per node",
 		},
 		{
 			name:        "DynamicMIG enabled with NVMLDeviceHealthCheck",
@@ -478,11 +476,10 @@ func TestValidateFeatureGates(t *testing.T) {
 			description: "should allow DynamicMIG health monitoring",
 		},
 		{
-			name:         "DynamicMIG enabled with MPSSupport",
-			fgMap:        map[featuregate.Feature]bool{DynamicMIG: true, MPSSupport: true},
-			expectError:  true,
-			errorMessage: "feature gate DynamicMIG is currently mutually exclusive with MPSSupport",
-			description:  "should fail when both DynamicMIG and MPSSupport are enabled",
+			name:        "DynamicMIG enabled with MPSSupport",
+			fgMap:       map[featuregate.Feature]bool{DynamicMIG: true, MPSSupport: true},
+			expectError: false,
+			description: "should be valid because the GPU plugin rejects MPS on dynamic MIG nodes at Prepare",
 		},
 		{
 			name:        "Only DynamicMIG enabled",

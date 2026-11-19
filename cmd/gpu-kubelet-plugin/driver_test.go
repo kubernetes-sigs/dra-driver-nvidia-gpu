@@ -28,7 +28,7 @@ import (
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 
-	configapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
+	pluginconfigapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/config/v1alpha1"
 )
 
 // fakeClientWithVersion returns a fake core clientset whose discovery endpoint
@@ -171,18 +171,18 @@ func TestGenerateDriverResourcesAppliesDriverConfig(t *testing.T) {
 	}
 	tests := map[string]struct {
 		useSplit       bool
-		advertisement  configapi.GpuAdvertisement
+		advertisement  pluginconfigapi.GpuResourceConfig
 		want           []wantSlice
 		wantAdvertised int
 	}{
 		"combined, MIG only keeps the parent counter set": {
-			advertisement:  configapi.GpuAdvertisement{Mig: true},
+			advertisement:  pluginconfigapi.GpuResourceConfig{Mig: dynamicMigAdvertised},
 			want:           []wantSlice{{counterSets: []string{counterSet}, devices: []string{mig.CanonicalName()}}},
 			wantAdvertised: 1,
 		},
 		"split, MIG only keeps the parent counter set": {
 			useSplit:      true,
-			advertisement: configapi.GpuAdvertisement{Mig: true},
+			advertisement: pluginconfigapi.GpuResourceConfig{Mig: dynamicMigAdvertised},
 			want: []wantSlice{
 				{counterSets: []string{counterSet}},
 				{devices: []string{mig.CanonicalName()}},
@@ -190,11 +190,11 @@ func TestGenerateDriverResourcesAppliesDriverConfig(t *testing.T) {
 			wantAdvertised: 1,
 		},
 		"combined, every device excluded publishes no slice": {
-			advertisement: configapi.GpuAdvertisement{Vfio: true},
+			advertisement: pluginconfigapi.GpuResourceConfig{Vfio: vfioAdvertised},
 		},
 		"split, every device excluded publishes only an empty counters slice": {
 			useSplit:      true,
-			advertisement: configapi.GpuAdvertisement{Vfio: true},
+			advertisement: pluginconfigapi.GpuResourceConfig{Vfio: vfioAdvertised},
 			want:          []wantSlice{{}},
 		},
 	}
@@ -203,7 +203,7 @@ func TestGenerateDriverResourcesAppliesDriverConfig(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			config := &Config{
 				flags:        &Flags{},
-				driverConfig: &DriverConfig{Advertisement: tc.advertisement},
+				driverConfig: &DriverConfig{Resources: tc.advertisement},
 			}
 			perGPUAllocatable := &PerGPUAllocatableDevices{
 				allocatablesMap: map[PCIBusID]AllocatableDevices{pciBusID: {

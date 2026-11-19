@@ -287,10 +287,15 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.namespace
-        {{- /* Keep the default pod environment unchanged until the Alpha feature is enabled. */}}
-        {{- if and .Values.featureGates (and (hasKey .Values.featureGates "PerNodeGPUConfig") .Values.featureGates.PerNodeGPUConfig) }}
         - name: DEFAULT_CONFIG
           value: {{ .Values.gpuDriverConfig.default | quote }}
+        {{- with .Values.resources.gpus.advertisement }}
+        - name: FULL_GPU
+          value: {{ dig "gpu" "enabled" false . | quote }}
+        - name: MIG_MODE
+          value: {{ dig "mig" "mode" "none" . | quote }}
+        - name: VFIO
+          value: {{ dig "vfio" "enabled" false . | quote }}
         {{- end }}
         - name: SERVICE_ACCOUNT_NAME
           valueFrom:
@@ -340,7 +345,7 @@ spec:
         - name: driver-root
           mountPath: /driver-root
           mountPropagation: HostToContainer
-        {{- if and .Values.featureGates (and (hasKey .Values.featureGates "PerNodeGPUConfig") .Values.featureGates.PerNodeGPUConfig) }}
+        {{- if or .Values.gpuDriverConfig.map .Values.gpuDriverConfig.existingConfigMap }}
         - name: gpu-driver-config
           mountPath: /available-configs
           readOnly: true
@@ -373,10 +378,11 @@ spec:
         hostPath:
           path: /var/run/cdi
       {{- /* Avoid an unused ConfigMap dependency when no GPU container consumes it. */}}
-      {{- if and .Values.resources.gpus.enabled (and .Values.featureGates (and (hasKey .Values.featureGates "PerNodeGPUConfig") .Values.featureGates.PerNodeGPUConfig)) }}
+      {{- /* Not optional: a configured ConfigMap that is missing must not fall back to the release-wide advertisement. */}}
+      {{- if and .Values.resources.gpus.enabled (or .Values.gpuDriverConfig.map .Values.gpuDriverConfig.existingConfigMap) }}
       - name: gpu-driver-config
         configMap:
-          name: {{ include "dra-driver-nvidia-gpu.gpuDriverConfigMapName" . }}
+          name: {{ .Values.gpuDriverConfig.existingConfigMap | default (include "dra-driver-nvidia-gpu.gpuDriverConfigMapName" .) }}
       {{- end }}
       - name: driver-root-parent
         hostPath:

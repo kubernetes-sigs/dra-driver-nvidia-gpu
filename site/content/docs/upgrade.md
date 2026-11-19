@@ -9,6 +9,65 @@ This page covers upgrading the DRA Driver for NVIDIA GPUs between releases.
 
 ---
 
+## Upgrade from v0.5.x to v0.6.0
+
+Starting with v0.6.0, the GPU kubelet plugin can be told which GPU device types to publish: full GPUs, MIG devices (static or dynamic), and VFIO passthrough devices.
+In v0.5.x and earlier, this was derived only from feature gates.
+To keep a later change of a feature-gate default, such as `DynamicMIG`, from silently changing what an upgraded cluster publishes, the chart requires an explicit per-node profile on every upgrade of a release that was installed by v0.5.x or earlier.
+The chart itself does not change any feature-gate default; such changes are made separately and are announced in their release notes.
+
+Before upgrading, configure `gpuDriverConfig.map` or `gpuDriverConfig.existingConfigMap` with a profile that matches what the cluster publishes today, and make it the default.
+With the default feature gates of v0.5.x (`DynamicMIG` and `PassthroughSupport` disabled), the plugin publishes full GPUs and static MIG devices:
+
+```yaml
+gpuDriverConfig:
+  default: legacy
+  map:
+    legacy: |-
+      apiVersion: config.resource.nvidia.com/v1alpha1
+      kind: KubeletPluginConfig
+      gpu:
+        resources:
+          fullGpu:
+            enabled: true
+          mig:
+            mode: static
+```
+
+If you enabled `DynamicMIG`, use `mode: dynamic` instead.
+If you enabled `PassthroughSupport`, also add `vfio: {enabled: true}` under `resources`; VFIO cannot be combined with `mode: dynamic`.
+The profile's `mig.mode` selects the MIG implementation regardless of the `DynamicMIG` feature gate, so a `mode: static` profile stays static even if a later release enables `DynamicMIG` by default.
+Keep `PassthroughSupport` enabled if the profile publishes VFIO devices.
+Drain a node before changing its MIG mode: the plugin tears down MIG devices with the node's current mode.
+Pass the values to the upgrade, for example with `--values profiles.yaml --reuse-values`.
+See [Helm values](reference/helm-values.md) for per-node selection with the `resource.nvidia.com/kubelet-plugin.config` node label.
+
+An upgrade fails before anything is applied if neither `gpuDriverConfig.map` nor `gpuDriverConfig.existingConfigMap` is set.
+This applies to the first upgrade to v0.6.0 and to every later upgrade of the same release, so keep the profiles configured.
+Setting only `resources.gpus.advertisement` does not satisfy this requirement.
+When Helm can read the cluster, the chart also rejects an `existingConfigMap` that does not exist, holds no profiles, or lacks `gpuDriverConfig.default`.
+
+Fresh v0.6.0 installs, and upgrades of releases that were installed fresh by v0.6.0 or later, do not require profiles.
+The chart recognizes such a release by its release marker ConfigMap, `<release-name>-dra-driver-nvidia-gpu-release` in the release namespace.
+It creates the marker only on install and keeps it on upgrades only if it already exists, so a release upgraded from v0.5.x never gets one, even if an upgrade fails partway.
+Do not delete the marker manually; every later upgrade would then require profiles.
+The marker follows the release lifecycle:
+
+- Rolling back a release installed fresh by v0.6.0 or later keeps the marker.
+- Uninstalling the release removes the marker, so a reinstall is treated as a fresh install. Uninstalling and reinstalling a release upgraded from v0.5.x is the only way to stop requiring profiles for it.
+- A rejected upgrade leaves the release and its revision unchanged.
+
+{{% alert color="warning" title="Warning" %}}
+The chart enforces this requirement only when Helm reads live cluster state: `helm install`, `helm upgrade`, `helm upgrade --dry-run=server`, and Flux.
+It is not enforced by `helm template` (including `--is-upgrade`), `helm lint`, client-side `--dry-run`, `helm diff`, or Argo CD, which render without cluster access.
+An offline render with `--is-upgrade` also omits the marker, because it cannot see whether the marker exists.
+If you deploy the chart that way, configure the profiles yourself before upgrading from v0.5.x.
+{{% /alert %}}
+
+Drain GPU workloads before the upgrade, as described in [Helm values](reference/helm-values.md), because a change in the published device types changes the node ResourceSlices.
+
+---
+
 ## Upgrade from v0.4.1 to v0.5.0
 
 For the full release summary, see the [{{< param driver_release_tag >}} release notes](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/releases/tag/{{< param driver_release_tag >}}).

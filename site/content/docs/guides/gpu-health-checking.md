@@ -26,8 +26,11 @@ With this feature enabled, unhealthy devices are tainted in the
 |---|---|---|---|
 | `NVMLDeviceHealthCheck` | `false` | Alpha | v0.4.0 |
 
-`NVMLDeviceHealthCheck` is mutually exclusive with the `DynamicMIG`,
-`PassthroughSupport`, and `MPSSupport` feature gates.
+`NVMLDeviceHealthCheck` is mutually exclusive with the `PassthroughSupport`
+feature gate. It works with static and dynamic MIG: the driver maps each MIG
+health event to a device using the node's effective MIG mode, which is the
+`mig.mode` of the node's profile or `resources.gpus.advertisement`, or the
+`DynamicMIG` default when neither is set.
 Refer to the [feature gate constraints](../reference/feature-gates/#constraints) documentation for more details.
 
 ## Prerequisites
@@ -188,8 +191,8 @@ objects to manually remove or override device taints without restarting the driv
 - **One taint per key per device**: Each device holds at most one taint per taint
   key. If multiple XID events occur on the same device, only the most recent value
   is retained.
-- **Mutually exclusive feature gates**: Cannot be used with `DynamicMIG`,
-  `PassthroughSupport`, or `MPSSupport`.
+- **Mutually exclusive feature gates**: Cannot be used with
+  `PassthroughSupport`.
 - **Publish failure handling**: If the driver fails to update the `ResourceSlice`
   after a health event (for example, due to a transient API server error), the
   failure is logged but not retried. The `ResourceSlice` may remain stale until

@@ -69,6 +69,10 @@ type Flags struct {
 	additionalXidsToIgnore        string
 	consumableShares              string
 	defaultConfig                 string
+	advertisementSet              bool
+	fullGPU                       bool
+	migMode                       string
+	vfio                          bool
 }
 
 type Config struct {
@@ -224,9 +228,29 @@ func newApp() *cli.App {
 		},
 		&cli.StringFlag{
 			Name:        "default-config",
-			Usage:       "The default config to use if no label is set. Empty leaves device availability unchanged.",
+			Usage:       "The profile to use if no node label is set. Without profiles, empty applies the release-wide advertisement; with profiles, an unlabeled node then fails startup.",
 			Destination: &flags.defaultConfig,
 			EnvVars:     []string{"DEFAULT_CONFIG"},
+		},
+		// Setting any of full-gpu, mig-mode, or vfio selects the release-wide
+		// advertisement; the unset ones then disable their device type.
+		&cli.BoolFlag{
+			Name:        "full-gpu",
+			Usage:       "Release-wide advertisement of full GPUs.",
+			Destination: &flags.fullGPU,
+			EnvVars:     []string{"FULL_GPU"},
+		},
+		&cli.StringFlag{
+			Name:        "mig-mode",
+			Usage:       "Release-wide MIG mode ('none', 'static', or 'dynamic'). It selects the MIG implementation regardless of the DynamicMIG feature gate.",
+			Destination: &flags.migMode,
+			EnvVars:     []string{"MIG_MODE"},
+		},
+		&cli.BoolFlag{
+			Name:        "vfio",
+			Usage:       "Release-wide advertisement of VFIO passthrough devices.",
+			Destination: &flags.vfio,
+			EnvVars:     []string{"VFIO"},
 		},
 	}
 	cliFlags = append(cliFlags, flags.kubeClientConfig.Flags()...)
@@ -250,6 +274,7 @@ func newApp() *cli.App {
 			// later runtime inspection (it's otherwise not accessible anymore
 			// because we do not expose the raw `cliFlags`.
 			flags.klogVerbosity = int(loggingConfig.Config.Verbosity)
+			flags.advertisementSet = c.IsSet("full-gpu") || c.IsSet("mig-mode") || c.IsSet("vfio")
 			pkgflags.LogStartupConfig(flags, loggingConfig)
 			return err
 		},
@@ -272,7 +297,6 @@ func newApp() *cli.App {
 				flags,
 				clientSets,
 				driverConfigDirectory,
-				featuregates.Enabled(featuregates.PerNodeGPUConfig),
 			)
 			if err != nil {
 				return err
@@ -308,30 +332,35 @@ func newRuntimeConfig(
 	flags *Flags,
 	clientSets pkgflags.ClientSets,
 	configDirectory string,
-	perNodeGPUConfigEnabled bool,
 ) (*Config, error) {
-	var driverConfig *DriverConfig
-	if perNodeGPUConfigEnabled {
-		resolvedConfig, profile, err := resolveDriverConfigFromDirectory(
-			ctx,
-			clientSets.Core,
-			flags.nodeName,
-			configDirectory,
-			flags.defaultConfig,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("resolve driver config: %w", err)
-		}
-		driverConfig = resolvedConfig
-		if driverConfig != nil {
-			klog.Infof("Using DriverConfig profile %q", profile)
-			if driverConfig.advertises(VfioDeviceType) && !featuregates.Enabled(featuregates.PassthroughSupport) {
-				klog.Warningf("DriverConfig profile %q advertises %q but feature gate %s is disabled", profile, VfioDeviceType, featuregates.PassthroughSupport)
-			}
-		}
-	} else if flags.defaultConfig != "" {
-		klog.Warningf("--default-config is ignored because feature gate %s is disabled", featuregates.PerNodeGPUConfig)
+	driverConfig := newReleaseDriverConfig(flags)
+	profileConfig, profile, err := resolveDriverConfigFromDirectory(
+		ctx,
+		clientSets.Core,
+		flags.nodeName,
+		configDirectory,
+		flags.defaultConfig,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("resolve kubelet plugin config: %w", err)
 	}
+	source := "release-wide advertisement"
+	if profileConfig != nil {
+		source = fmt.Sprintf("kubelet plugin config profile %q", profile)
+		driverConfig = profileConfig
+	}
+	if driverConfig != nil {
+		if err := driverConfig.validate(); err != nil {
+			return nil, fmt.Errorf("validate %s: %w", source, err)
+		}
+		klog.Infof("Using %s", source)
+	} else {
+		if err := validateDefaultDriverConfig(); err != nil {
+			return nil, fmt.Errorf("validate feature-gate defaults: %w", err)
+		}
+		source = fmt.Sprintf("feature gate %s default", featuregates.DynamicMIG)
+	}
+	klog.Infof("Using MIG mode %q from %s", driverConfig.migMode(), source)
 
 	return &Config{
 		flags:                flags,

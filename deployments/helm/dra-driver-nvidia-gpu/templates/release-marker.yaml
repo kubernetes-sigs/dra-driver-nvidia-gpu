@@ -1,0 +1,30 @@
+# Copyright The Kubernetes Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- /* Rendered on install, and on upgrade only while it already exists, so a
+release upgraded from chart 0.5 or older never gets it, even after an upgrade
+that failed partway. It is a regular resource, not a hook and not kept on
+uninstall, so an uninstall removes it and a reinstall is a fresh install. */}}
+{{- $marker := include "dra-driver-nvidia-gpu.releaseMarkerName" . }}
+{{- if or (not .Release.IsUpgrade) (lookup "v1" "ConfigMap" .Release.Namespace $marker) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $marker }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "dra-driver-nvidia-gpu.labels" . | nindent 4 }}
+data:
+  purpose: "Marks a release installed fresh by chart 0.6.0 or later; read by upgrade validation."
+{{- end }}

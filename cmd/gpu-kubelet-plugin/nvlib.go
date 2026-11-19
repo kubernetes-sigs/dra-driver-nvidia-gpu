@@ -53,13 +53,16 @@ type deviceLib struct {
 	sysfsRoot         string
 	nvidiaSMIPath     string
 	// vfioEnabled records node-local IOMMU capability.
-	vfioEnabled       bool
+	vfioEnabled bool
+	// dynamicMIG selects the dynamic MIG implementation from the node's
+	// effective MIG mode, not from the DynamicMIG gate.
+	dynamicMIG        bool
 	gpuInfosByUUID    map[string]*GpuInfo
 	gpuUUIDbyPCIBusID map[PCIBusID]string
 	devhandleByUUID   map[string]nvml.Device
 }
 
-func newDeviceLib(driver *root.Driver, hostRoot string) (*deviceLib, error) {
+func newDeviceLib(driver *root.Driver, hostRoot string, dynamicMIG bool) (*deviceLib, error) {
 	vfioEnabled := false
 	if featuregates.Enabled(featuregates.PassthroughSupport) {
 		var err error
@@ -108,12 +111,12 @@ func newDeviceLib(driver *root.Driver, hostRoot string) (*deviceLib, error) {
 		gpuInfosByUUID:    make(map[string]*GpuInfo),
 		gpuUUIDbyPCIBusID: make(map[PCIBusID]string),
 		devhandleByUUID:   make(map[string]nvml.Device),
+		dynamicMIG:        dynamicMIG,
 	}
 
-	// Current design: when DynamicMIG is enabled, use one long-lived NVML
-	// session.
-	if featuregates.Enabled(featuregates.DynamicMIG) {
-		klog.V(1).Infof("DynamicMIG enabled: initialize long-lived NVML session")
+	// Current design: in dynamic MIG mode, use one long-lived NVML session.
+	if d.dynamicMIG {
+		klog.V(1).Infof("Dynamic MIG mode: initialize long-lived NVML session")
 		if err := d.Init(); err != nil {
 			return nil, fmt.Errorf("failed to initialize NVML: %w", err)
 		}
@@ -153,8 +156,8 @@ func setOrOverrideEnvvar(envvars []string, key, value string) []string {
 // startup, cache handles, serialize NVML calls. TODO: implement a re-init path
 // on NVML errors; this hopefully balances performance and robustness for this
 // long-running process. Downside: out-of-band NVML clients (e.g., mig-parted)
-// may see "in use by another client" errors (they are forbidden by design when
-// DynamicMIG is enabled).
+// may see "in use by another client" errors (they are forbidden by design in
+// dynamic MIG mode).
 func (l deviceLib) Init() error {
 	klog.V(6).Infof("Call NVML Init")
 	// Its possible there are no GPUs available in NVML.
@@ -177,13 +180,13 @@ func (l deviceLib) alwaysShutdown() {
 
 // ensureNVML() calls NVML Init() and returns an NVML shutdown function and an
 // error (nvml.Return). The caller is responsible for calling the shutdown
-// function (via defer). This is a noop when DynamicMIG is enabled.
+// function (via defer). This is a noop in dynamic MIG mode.
 func (l deviceLib) ensureNVML() (func(), nvml.Return) {
 	// Long-lived NVML: no init needed, return no-op shutdown func. We could
 	// achieve the same by just calling init() once more than shutdown because
 	// NVML keeps an internal reference count. I however find it more readable
-	// to explicitly initialize NVML only once when DynamicMIG is enabled.
-	if featuregates.Enabled(featuregates.DynamicMIG) {
+	// to explicitly initialize NVML only once in dynamic MIG mode.
+	if l.dynamicMIG {
 		return func() {}, nvml.SUCCESS
 	}
 
@@ -263,7 +266,7 @@ func (l deviceLib) GetPerGpuAllocatableDevices(driverConfig *DriverConfig, indic
 		l.gpuInfosByUUID[gpuInfo.UUID] = gpuInfo
 		l.gpuUUIDbyPCIBusID[gpuInfo.pciBusID] = gpuInfo.UUID
 
-		if featuregates.Enabled(featuregates.DynamicMIG) {
+		if l.dynamicMIG {
 			dynamicMIGCapable, err := isDynamicMIGCapable(gpuInfo, d)
 			if err != nil {
 				return fmt.Errorf("error determining DynamicMIG support for GPU %v: %w", i, err)
@@ -328,15 +331,23 @@ func (l deviceLib) GetPerGpuAllocatableDevices(driverConfig *DriverConfig, indic
 			}
 		}
 
-		migdevs, err := l.discoverMigDevicesByGPU(gpuInfo)
-		if err != nil {
-			return fmt.Errorf("error discovering MIG devices for GPU %q: %w", gpuInfo.CanonicalName(), err)
-		}
+		// Static MIG devices are needed only to publish them or to decide
+		// whether this GPU may be passed through. Otherwise skip their
+		// discovery, so that its failures cannot block a config that publishes
+		// only full GPUs. MIG mode alone still keeps the full GPU unpublished.
+		discoverStaticMig := driverConfig.advertises(MigStaticDeviceType) || driverConfig.advertises(VfioDeviceType)
+		var migdevs []*AllocatableDevice
+		if discoverStaticMig {
+			migdevs, err = l.discoverMigDevicesByGPU(gpuInfo)
+			if err != nil {
+				return fmt.Errorf("error discovering MIG devices for GPU %q: %w", gpuInfo.CanonicalName(), err)
+			}
 
-		if featuregates.Enabled(featuregates.PassthroughSupport) && l.IsVfioEnabled() {
-			// Only if no MIG devices are found, allow VFIO devices.
-			klog.Infof("PassthroughSupport enabled, and %d MIG devices found", len(migdevs))
-			gpuInfo.vfioEnabled = len(migdevs) == 0
+			if featuregates.Enabled(featuregates.PassthroughSupport) && l.IsVfioEnabled() {
+				// Only if no MIG devices are found, allow VFIO devices.
+				klog.Infof("PassthroughSupport enabled, and %d MIG devices found", len(migdevs))
+				gpuInfo.vfioEnabled = len(migdevs) == 0
+			}
 		}
 
 		if !gpuInfo.migEnabled {
@@ -349,6 +360,11 @@ func (l deviceLib) GetPerGpuAllocatableDevices(driverConfig *DriverConfig, indic
 			if err != nil {
 				return fmt.Errorf("error adding allocatables for PCI bus ID %q: %w", gpuInfo.pciBusID, err)
 			}
+			return nil
+		}
+
+		if !discoverStaticMig {
+			klog.Infof("Not publishing GPU %s: MIG mode is enabled, and the selected config publishes neither static MIG nor VFIO devices", gpuInfo.CanonicalName())
 			return nil
 		}
 
@@ -937,9 +953,9 @@ func (l deviceLib) setComputeMode(uuids []string, mode string) error {
 	return nil
 }
 
-// Get an NVML device handle for a physical GPU. When not in DynamicMIG mode,
+// Get an NVML device handle for a physical GPU. When not in dynamic MIG mode,
 // this currently always calls out to NVML's DeviceGetHandleByUUID(). In
-// DynamicMIG mode, this function maintains an NVML handle cache and hence
+// dynamic MIG mode, this function maintains an NVML handle cache and hence
 // guarantees fast lookups. This is meant to only be called for physical, full
 // GPUs (not MIG devices).
 func (l deviceLib) DeviceGetHandleByUUID(uuid string) (nvml.Device, nvml.Return) {
@@ -949,10 +965,10 @@ func (l deviceLib) DeviceGetHandleByUUID(uuid string) (nvml.Device, nvml.Return)
 	}
 	defer shutdown()
 
-	// For now, only use long-lived NVML with cached handles when DynamicMIG is
-	// enabled. In all other cases, do not cache handles (this is something we
+	// For now, only use long-lived NVML with cached handles in dynamic MIG
+	// mode. In all other cases, do not cache handles (this is something we
 	// may want to do in the future).
-	if !featuregates.Enabled(featuregates.DynamicMIG) {
+	if !l.dynamicMIG {
 		return l.nvmllib.DeviceGetHandleByUUID(uuid)
 	}
 

@@ -23,8 +23,6 @@ import (
 
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/klog/v2"
-
-	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 )
 
 // The device name is the canonical device name announced by us a DRA
@@ -134,8 +132,8 @@ func (d AllocatableDevice) UUID() string {
 	}
 	if d.MigDynamic != nil {
 		// For now, the caller must sure to never call UUID() on such a device.
-		// This method for now exists because when the DynamicMIG feature gate
-		// is disabled, `AllocatableDevices` _can_ implement UUIDProvider; and
+		// This method for now exists because outside of dynamic MIG mode,
+		// `AllocatableDevices` _can_ implement UUIDProvider; and
 		// that feature is used throughout the code base. This needs
 		// restructuring and cleanup.
 		panic("unexpected UUID() call for AllocatableDevice of type MigDynamic")
@@ -213,13 +211,14 @@ func (d AllocatableDevices) GpuUUIDs() []string {
 }
 
 // Required for implementing UUIDProvider. Meant to return MIG device UUIDs.
-// Must not be called when the DynamicMIG featuregate is enabled.
+// Must not be called for dynamic MIG devices, which have no UUID before they
+// are created.
 func (d AllocatableDevices) MigDeviceUUIDs() []string {
-	if featuregates.Enabled(featuregates.DynamicMIG) {
-		panic("MigDeviceUUIDs() unexpectedly called (DynamicMIG is enabled)")
-	}
 	var uuids []string
 	for _, dev := range d {
+		if dev.Type() == MigDynamicDeviceType {
+			panic("MigDeviceUUIDs() unexpectedly called for a dynamic MIG device")
+		}
 		if dev.Type() == MigStaticDeviceType {
 			uuids = append(uuids, dev.UUID())
 		}
@@ -240,8 +239,7 @@ func (d AllocatableDevices) VfioDeviceUUIDs() []string {
 }
 
 // Required for implementing UUIDProvider. Meant to return full GPU UUIDs and
-// MIG device UUIDs. Must not be used when the DynamicMIG featuregate is
-// enabled. Unsure what it's supposed to return for VFIO devices.
+// MIG device UUIDs. Must not be used in dynamic MIG mode. Unsure what it's supposed to return for VFIO devices.
 func (d AllocatableDevices) UUIDs() []string {
 	var uuids []string
 	for _, dev := range d {
@@ -349,8 +347,8 @@ func (d *PerGPUAllocatableDevices) GetAllDevices() AllocatableDevices {
 }
 
 // TODO: This needs a code comment, clarifying the complexity across device
-// types. This function is tied to PassthroughSuppert and hence for now
-// guaranteed to not be exercised when DynamicMIG is enabled.
+// types. This function is tied to VFIO devices, which a node in dynamic MIG
+// mode never publishes, and hence for now not exercised in that mode.
 func (d *PerGPUAllocatableDevices) RemoveSiblingDevices(device *AllocatableDevice) {
 	var pciBusID string
 	switch device.Type() {
