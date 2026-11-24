@@ -49,6 +49,10 @@ type fakeCheckpointManager struct {
 	list       []string
 	// creates counts writes; an entry written and then deleted leaves no trace.
 	creates int
+	// getDelay is how long each GetCheckpoint call takes.
+	getDelay time.Duration
+	// getErr, if set, is what each GetCheckpoint call returns.
+	getErr error
 }
 
 func (m *fakeCheckpointManager) CreateCheckpoint(_ string, checkpoint checkpointmanager.Checkpoint) error {
@@ -61,6 +65,10 @@ func (m *fakeCheckpointManager) CreateCheckpoint(_ string, checkpoint checkpoint
 }
 
 func (m *fakeCheckpointManager) GetCheckpoint(_ string, checkpoint checkpointmanager.Checkpoint) error {
+	time.Sleep(m.getDelay)
+	if m.getErr != nil {
+		return m.getErr
+	}
 	cp, ok := checkpoint.(*Checkpoint)
 	if !ok {
 		return nil
