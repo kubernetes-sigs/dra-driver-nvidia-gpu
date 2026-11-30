@@ -403,7 +403,7 @@ func TestDeviceStateRollbackAfterComputeInstanceCreationFailure(t *testing.T) {
 			},
 		},
 	}
-	checkpoint := &Checkpoint{V2: &CheckpointV2{PreparedClaims: PreparedClaimsByUID{
+	checkpoint := &Checkpoint{V3: &CheckpointV3{PreparedClaims: PreparedClaimsByUID{
 		"claim-uid": preparedClaim,
 	}}}
 	state := &DeviceState{
