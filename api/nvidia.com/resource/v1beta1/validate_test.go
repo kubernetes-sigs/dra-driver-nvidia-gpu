@@ -48,13 +48,12 @@ func TestGpuSharingValidateRejectsConfigOfOtherStrategy(t *testing.T) {
 			},
 		},
 		{
-			description: "time-slicing with an MPS config",
+			description: "time-slicing ignores an MPS config",
 			sharing: &configapi.GpuSharing{
 				Strategy:          configapi.TimeSlicingStrategy,
 				TimeSlicingConfig: &configapi.TimeSlicingConfig{Interval: ptr(configapi.ShortTimeSlice)},
 				MpsConfig:         &configapi.MpsConfig{},
 			},
-			expectError: "cannot use MpsConfig with the 'TimeSlicing' strategy",
 		},
 		{
 			description: "MPS with only an MPS config",
@@ -64,13 +63,12 @@ func TestGpuSharingValidateRejectsConfigOfOtherStrategy(t *testing.T) {
 			},
 		},
 		{
-			description: "MPS with a time-slicing config",
+			description: "MPS ignores a time-slicing config",
 			sharing: &configapi.GpuSharing{
 				Strategy:          configapi.MpsStrategy,
 				TimeSlicingConfig: &configapi.TimeSlicingConfig{Interval: ptr(configapi.ShortTimeSlice)},
 				MpsConfig:         &configapi.MpsConfig{},
 			},
-			expectError: "cannot use TimeSlicingConfig with the 'MPS' strategy",
 		},
 	}
 

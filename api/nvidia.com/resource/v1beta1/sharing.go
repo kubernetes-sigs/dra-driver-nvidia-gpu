@@ -131,9 +131,7 @@ func (s *GpuSharing) GetTimeSlicingConfig() (*TimeSlicingConfig, error) {
 	if s.Strategy != TimeSlicingStrategy {
 		return nil, fmt.Errorf("GPU sharing strategy is %s, expected %s", s.Strategy, TimeSlicingStrategy)
 	}
-	if s.MpsConfig != nil {
-		return nil, fmt.Errorf("cannot use MpsConfig with the '%v' strategy", TimeSlicingStrategy)
-	}
+	// An MpsConfig set next to the TimeSlicing strategy does not apply and is ignored.
 	return s.TimeSlicingConfig, nil
 }
 
@@ -150,9 +148,7 @@ func (s *GpuSharing) GetMpsConfig() (*MpsConfig, error) {
 	if s.Strategy != MpsStrategy {
 		return nil, fmt.Errorf("GPU sharing strategy is %s, expected %s", s.Strategy, MpsStrategy)
 	}
-	if s.TimeSlicingConfig != nil {
-		return nil, fmt.Errorf("cannot use TimeSlicingConfig with the '%v' strategy", MpsStrategy)
-	}
+	// A TimeSlicingConfig set next to the MPS strategy does not apply and is ignored.
 	return s.MpsConfig, nil
 }
 

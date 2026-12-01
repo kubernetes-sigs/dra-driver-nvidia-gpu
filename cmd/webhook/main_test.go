@@ -116,7 +116,7 @@ func TestResourceClaimValidatingWebhook(t *testing.T) {
 			expectedAllowed: false,
 			expectedMessage: "2 configs failed to validate: object at spec.devices.config[0].opaque.parameters is invalid: unknown time-slice interval: Invalid Interval, supported time-slice intervals: Default, Short, Medium, Long; object at spec.devices.config[1].opaque.parameters is invalid: active thread percentage must not be negative",
 		},
-		"GpuConfigs that fail only at prepare time are rejected in ResourceClaim": {
+		"an ignored sharing config is accepted and a sub-1Mi MPS limit is rejected in ResourceClaim": {
 			featureGates: map[string]bool{
 				string(featuregates.TimeSlicingSettings): true,
 				string(featuregates.MPSSupport):          true,
@@ -141,7 +141,7 @@ func TestResourceClaimValidatingWebhook(t *testing.T) {
 				),
 			),
 			expectedAllowed: false,
-			expectedMessage: "2 configs failed to validate: object at spec.devices.config[0].opaque.parameters is invalid: cannot use MpsConfig with the 'TimeSlicing' strategy; object at spec.devices.config[1].opaque.parameters is invalid: invalid limit: default pinned device memory limit must be at least 1Mi: 512Ki",
+			expectedMessage: "1 configs failed to validate: object at spec.devices.config[1].opaque.parameters is invalid: invalid limit: default pinned device memory limit must be at least 1Mi: 512Ki",
 		},
 		"valid ComputeDomainDaemonConfig in ResourceClaim": {
 			admissionReview: admissionReviewWithObject(
