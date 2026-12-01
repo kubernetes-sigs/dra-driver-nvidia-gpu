@@ -114,18 +114,10 @@ func (s *GpuSharing) Validate() error {
 	}
 	switch {
 	case featuregates.Enabled(featuregates.TimeSlicingSettings) && s.IsTimeSlicing():
-		// GetTimeSlicingConfig refuses an MpsConfig next to the TimeSlicing
-		// strategy when the claim is prepared; refuse it at admission too.
-		if s.MpsConfig != nil {
-			return fmt.Errorf("cannot use MpsConfig with the '%v' strategy", TimeSlicingStrategy)
-		}
+		// An MpsConfig next to the TimeSlicing strategy is ignored, as when the claim is prepared.
 		return s.TimeSlicingConfig.Validate()
 	case featuregates.Enabled(featuregates.MPSSupport) && s.IsMps():
-		// GetMpsConfig refuses a TimeSlicingConfig next to the MPS strategy
-		// when the claim is prepared; refuse it at admission too.
-		if s.TimeSlicingConfig != nil {
-			return fmt.Errorf("cannot use TimeSlicingConfig with the '%v' strategy", MpsStrategy)
-		}
+		// A TimeSlicingConfig next to the MPS strategy is ignored, as when the claim is prepared.
 		return s.MpsConfig.Validate()
 	}
 	return fmt.Errorf("invalid GPU sharing settings: %v", s)
