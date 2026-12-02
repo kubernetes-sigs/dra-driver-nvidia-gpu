@@ -5,13 +5,14 @@ weight: 20
 description: How the gpu.nvidia.com driver allocates whole GPUs, MIG slices, and VFIO passthrough.
 ---
 
-The DRA Driver for NVIDIA GPUs exposes three types of GPU resources, each suited to different workload requirements. This page explains what they are, how they differ, and how Kubernetes schedules them.
+The DRA Driver for NVIDIA GPUs exposes three types of GPU resources, each suited to different workload requirements, and one admin device for monitoring and management components. This page explains what they are, how they differ, and how Kubernetes schedules them.
 
 | DeviceClass | Resource type | Use case |
 |---|---|---|
 | `gpu.nvidia.com` | Full GPU | Exclusive or shared access to a single physical GPU |
 | `mig.nvidia.com` | MIG slice | Hardware-isolated partition of a supported GPU |
 | `vfio.gpu.nvidia.com` | VFIO passthrough | Raw GPU access for workloads that manage the driver themselves |
+| `admin.gpu.nvidia.com` | Admin device | Admin access to all GPUs on a node, for monitoring and management components |
 
 ---
 
@@ -128,6 +129,43 @@ Requires the `PassthroughSupport` feature gate (Alpha, default: false). See [Fea
 
 ---
 
+### Admin access
+
+Monitoring and management components, such as DCGM Exporter, need access to all GPUs on a node, also while workloads use them.
+For this purpose, each node advertises one admin device, `gpu-admin`.
+A claim gets the admin device through the `admin.gpu.nvidia.com` DeviceClass, with `adminAccess: true` in the device request.
+The container then gets the driver libraries and a device node for each GPU on the node.
+It also gets the device nodes of GPUs that are bound to `vfio-pci`, so it can use such a GPU after the GPU is bound to the NVIDIA driver again.
+
+The admin device has no counters, so allocated MIG slices and GPUs bound to `vfio-pci` do not block it.
+The driver rejects a claim that uses the admin device without admin access.
+If the validating webhook is enabled, it also rejects such a claim when you create it.
+Kubernetes allows `adminAccess` only in a namespace with the label `resource.kubernetes.io/admin-access: "true"`.
+
+The following `ResourceClaimTemplate` requests the admin device:
+
+```yaml
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: gpu-admin
+spec:
+  spec:
+    devices:
+      requests:
+      - name: admin
+        exactly:
+          deviceClassName: admin.gpu.nvidia.com
+          adminAccess: true
+```
+
+For admin access to one full GPU, use the `gpu.nvidia.com` DeviceClass with `adminAccess: true`.
+This works only when the GPU is advertised as a full GPU.
+
+Target DeviceClass: `admin.gpu.nvidia.com`
+
+---
+
 ## Choosing a resource type
 
 | | Full GPU | MIG slice | VFIO passthrough |
@@ -201,6 +239,7 @@ The GPU kubelet plugin discovers the GPUs on each node and publishes them as `Re
 - A GPU available as a full device is published with device `type: gpu` and you can request it through the `gpu.nvidia.com` DeviceClass.
 - A GPU with MIG mode enabled is published as its MIG slices instead of a full GPU. Each MIG slice is assigned `type: mig` and you can request it through the `mig.nvidia.com` DeviceClass. With dynamic MIG, the driver also advertises every possible MIG partition plus per-GPU shared counters. See [How dynamic MIG works](#how-dynamic-mig-works) above.
 - A GPU prepared for VFIO passthrough is published with device `type: vfio` and you can request it through the `vfio.gpu.nvidia.com` DeviceClass.
+- Each node also publishes one admin device, `gpu-admin`, with `type: admin`. You can request it through the `admin.gpu.nvidia.com` DeviceClass. See [Admin access](#admin-access).
 
 The driver discovers the node's GPUs once, when the GPU kubelet plugin starts, and that inventory stays fixed while the plugin runs. It republishes `ResourceSlices` at runtime to reflect allocation, as devices are claimed and released, and, if `NVMLDeviceHealthCheck` is enabled, device health changes. The GPU kubelet plugin does not re-scan hardware. If you make a manual change to a node's GPU or MIG configuration, for example, reconfiguring MIG with `nvidia-smi`, you must restart the GPU kubelet plugin for the changes to take effect in the resource pool.
 

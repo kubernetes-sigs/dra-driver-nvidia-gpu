@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 
 	nvapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flags"
@@ -39,6 +40,9 @@ import (
 const (
 	DriverName              = "gpu.nvidia.com"
 	ComputeDomainDriverName = "compute-domain.nvidia.com"
+	// AdminDeviceClassName is the DeviceClass of the admin device that the GPU
+	// kubelet plugin advertises on each node.
+	AdminDeviceClassName = "admin.gpu.nvidia.com"
 )
 
 type Flags struct {
@@ -201,6 +205,7 @@ func readAdmissionReview(data []byte) (*admissionv1.AdmissionReview, error) {
 func admitResourceClaimParameters(ar admissionv1.AdmissionReview) *admissionv1.AdmissionResponse {
 	klog.V(6).Info("admitting resource claim parameters")
 
+	var deviceRequests []resourceapi.DeviceRequest
 	var deviceConfigs []resourceapi.DeviceClaimConfiguration
 	var specPath string
 
@@ -216,6 +221,7 @@ func admitResourceClaimParameters(ar admissionv1.AdmissionReview) *admissionv1.A
 				},
 			}
 		}
+		deviceRequests = claim.Spec.Devices.Requests
 		deviceConfigs = claim.Spec.Devices.Config
 		specPath = "spec"
 	case resourceClaimTemplateResourceV1, resourceClaimTemplateResourceV1Beta1, resourceClaimTemplateResourceV1Beta2:
@@ -229,6 +235,7 @@ func admitResourceClaimParameters(ar admissionv1.AdmissionReview) *admissionv1.A
 				},
 			}
 		}
+		deviceRequests = claimTemplate.Spec.Spec.Devices.Requests
 		deviceConfigs = claimTemplate.Spec.Spec.Devices.Config
 		specPath = "spec.spec"
 	default:
@@ -238,6 +245,21 @@ func admitResourceClaimParameters(ar admissionv1.AdmissionReview) *admissionv1.A
 			Result: &metav1.Status{
 				Message: msg,
 				Reason:  metav1.StatusReasonBadRequest,
+			},
+		}
+	}
+
+	if errs := validateAdminDeviceClassRequests(deviceRequests, specPath); len(errs) > 0 {
+		var errMsgs []string
+		for _, err := range errs {
+			errMsgs = append(errMsgs, err.Error())
+		}
+		msg := fmt.Sprintf("%d requests failed to validate: %s", len(errs), strings.Join(errMsgs, "; "))
+		klog.Error(msg)
+		return &admissionv1.AdmissionResponse{
+			Result: &metav1.Status{
+				Message: msg,
+				Reason:  metav1.StatusReasonInvalid,
 			},
 		}
 	}
@@ -315,4 +337,25 @@ func admitResourceClaimParameters(ar admissionv1.AdmissionReview) *admissionv1.A
 	return &admissionv1.AdmissionResponse{
 		Allowed: true,
 	}
+}
+
+// validateAdminDeviceClassRequests rejects requests for the admin DeviceClass
+// without admin access, because a DeviceClass cannot require admin access. The
+// GPU kubelet plugin also rejects such a claim, but only when a pod that uses
+// the claim starts. Subrequests cannot set admin access, so they cannot use the
+// admin DeviceClass.
+func validateAdminDeviceClassRequests(requests []resourceapi.DeviceRequest, specPath string) []error {
+	var errs []error
+	for i, request := range requests {
+		requestPath := fmt.Sprintf("%s.devices.requests[%d]", specPath, i)
+		if request.Exactly != nil && request.Exactly.DeviceClassName == AdminDeviceClassName && !ptr.Deref(request.Exactly.AdminAccess, false) {
+			errs = append(errs, fmt.Errorf("request %q at %s uses DeviceClass %s without adminAccess", request.Name, requestPath, AdminDeviceClassName))
+		}
+		for j, subRequest := range request.FirstAvailable {
+			if subRequest.DeviceClassName == AdminDeviceClassName {
+				errs = append(errs, fmt.Errorf("subrequest %q at %s.firstAvailable[%d] uses DeviceClass %s, but subrequests cannot set adminAccess", subRequest.Name, requestPath, j, AdminDeviceClassName))
+			}
+		}
+	}
+	return errs
 }

@@ -125,6 +125,8 @@ no action is required.
   - If MIG mode is off, the driver falls back to full-GPU allocation and advertises no MIG partitions.
   - if MIG mode is on and you enable `DynamicMIG`, the driver advertises the MIG partitions only and does not advertise the full GPU.
     The scheduler cannot allocate a claim that requests a full GPU on that GPU, including management claims from monitoring or validation components.
+    For admin access to the GPUs, monitoring and validation components use the admin device.
+    Refer to [Admin access](../../concepts/gpu-allocation.md#admin-access).
 
   Hopper and later architectures enable MIG mode on demand.
 - Dynamic MIG is not supported on vGPU guests.

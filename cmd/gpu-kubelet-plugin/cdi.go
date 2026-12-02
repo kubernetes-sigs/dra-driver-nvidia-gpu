@@ -28,6 +28,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	nvdevice "github.com/NVIDIA/go-nvlib/pkg/nvlib/device"
+	"github.com/NVIDIA/go-nvlib/pkg/nvpci"
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"github.com/NVIDIA/nvidia-container-toolkit/pkg/nvcdi"
 	"github.com/NVIDIA/nvidia-container-toolkit/pkg/nvcdi/spec"
@@ -55,6 +56,7 @@ type CDIHandler struct {
 	logger            *logrus.Logger
 	nvml              nvml.Interface
 	nvdevice          nvdevice.Interface
+	nvpci             nvpci.Interface
 	nvcdiClaim        nvcdi.Interface
 	vfiocdi           *vfioCDIHandler
 	driverRoot        string
@@ -85,6 +87,9 @@ func NewCDIHandler(opts ...cdiOption) (*CDIHandler, error) {
 	}
 	if h.nvdevice == nil {
 		h.nvdevice = nvdevice.New(h.nvml)
+	}
+	if h.nvpci == nil {
+		h.nvpci = nvpci.New()
 	}
 
 	if h.nvcdiClaim == nil {
@@ -272,9 +277,10 @@ func validateGPUDeviceMinor(uuid string, minor int, devices []cdispec.Device) er
 // with that name. That is an argument for always dynamically generating also
 // full-GPU CDI spec during prepare() (or: to cache it, and re-generate it every
 // now and then during this program's lifetime).
-func (cdi *CDIHandler) CreateClaimSpecFile(claimUID string, preparedDevices PreparedDevices, claimContainerEdits *cdiapi.ContainerEdits) error {
+func (cdi *CDIHandler) CreateClaimSpecFile(claimUID string, preparedDevices PreparedDevices, claimContainerEdits *cdiapi.ContainerEdits, withAdminDevice bool) error {
 	commonEdits := &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{}}
-	if requiresNVIDIADeviceNodes(preparedDevices) {
+	nvidiaDeviceNodesRequired := requiresNVIDIADeviceNodes(preparedDevices)
+	if nvidiaDeviceNodesRequired {
 		// Generate those parts of the container spec that are not device-specific
 		// (to inject e.g. driver library mounts and meta devices). Note that
 		// `nvcdiDevice.GetCommonEdits()` may usually initialize nvsandboxutilslib
@@ -379,6 +385,16 @@ func (cdi *CDIHandler) CreateClaimSpecFile(claimUID string, preparedDevices Prep
 			klog.V(7).Infof("Number of device nodes about to inject for device %s: %d", dname, len(dspec.ContainerEdits.DeviceNodes))
 			deviceSpecs = append(deviceSpecs, dspec)
 		}
+	}
+
+	if withAdminDevice {
+		// Add the common edits only if the claim spec does not have them.
+		dspec, err := cdi.getAdminDeviceSpec(!nvidiaDeviceNodesRequired)
+		if err != nil {
+			return fmt.Errorf("unable to get device spec for %s: %w", AdminDeviceName, err)
+		}
+		dspec.Name = fmt.Sprintf("%s-%s", claimUID, AdminDeviceName)
+		deviceSpecs = append(deviceSpecs, dspec)
 	}
 
 	if claimContainerEdits != nil {
