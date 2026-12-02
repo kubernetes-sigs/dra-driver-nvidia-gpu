@@ -32,7 +32,7 @@ remove_mock_nvml_gds_files() {
   fi
 
   kubectl exec -n dra-driver-nvidia-gpu "${plugin_pod}" -c gpus -- \
-    rm -rf /driver-root/dev/nvidia-fs0 /driver-root/etc/cufile.json /driver-root/run/udev
+    rm -rf /driver-root/dev/nvidia-fs0 /driver-root/etc/cufile.json /driver-root/run/udev || return
   MOCK_NVML_GDS_CREATED=false
 }
 
@@ -44,7 +44,7 @@ remove_mock_nvml_gdrdrv_node() {
   fi
 
   kubectl exec -n dra-driver-nvidia-gpu "${plugin_pod}" -c gpus -- \
-    rm -f /driver-root/dev/gdrdrv
+    rm -f /driver-root/dev/gdrdrv || return
   MOCK_NVML_GDRDRV_CREATED=false
 }
 
