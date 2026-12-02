@@ -35,6 +35,7 @@ const (
 	// Abstract allocatable MIG device is manged by us (DynamicMIG).
 	MigDynamicDeviceType = "migdyn"
 	VfioDeviceType       = "vfio"
+	AdminDeviceType      = "admin"
 	UnknownDeviceType    = "unknown"
 )
 

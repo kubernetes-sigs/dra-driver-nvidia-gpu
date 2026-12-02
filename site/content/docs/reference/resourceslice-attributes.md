@@ -6,7 +6,7 @@ description: NVIDIA GPU, MIG, and VFIO device attributes and capacity published 
 ---
 
 The DRA Driver for NVIDIA GPUs publishes each allocatable device — full GPUs, MIG
-slices, and VFIO passthrough devices — as an entry under `spec.devices` in a
+slices, VFIO passthrough devices, and the admin device — as an entry under `spec.devices` in a
 node's `ResourceSlice`. This page is a reference for the NVIDIA-specific
 attributes and capacity on those entries: what each field means and the exact
 names you reference in CEL selectors.
@@ -31,6 +31,7 @@ on it:
 | `gpu` | `gpu.nvidia.com` | Full physical GPU |
 | `mig` | `mig.nvidia.com` | MIG slice |
 | `vfio` | `vfio.gpu.nvidia.com` | VFIO passthrough device |
+| `admin` | `admin.gpu.nvidia.com` | Admin device for admin-access claims, one for each node |
 
 The sections below show a representative `spec.devices[]` entry for each type.
 `kubectl` prints map keys alphabetically (so `type` and `uuid` appear last), the
@@ -166,6 +167,19 @@ are illustrative — confirm them on your own cluster.
     addressableMemory:
       value: 40Gi                   # addressable device memory
   name: gpu-vfio-0
+```
+
+## Admin device (type: admin)
+
+Each node publishes one admin device.
+It has only the `type` attribute, and no capacity or counters.
+For how to use it, see [Admin access](../concepts/gpu-allocation.md#admin-access).
+
+```yaml
+- attributes:
+    type:
+      string: admin                 # device kind
+  name: gpu-admin
 ```
 
 ## NUMA locality

@@ -28,6 +28,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	nvdevice "github.com/NVIDIA/go-nvlib/pkg/nvlib/device"
+	"github.com/NVIDIA/go-nvlib/pkg/nvpci"
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"github.com/NVIDIA/nvidia-container-toolkit/pkg/nvcdi"
 	"github.com/NVIDIA/nvidia-container-toolkit/pkg/nvcdi/spec"
@@ -35,6 +36,7 @@ import (
 	"k8s.io/klog/v2"
 
 	utilcache "k8s.io/apimachinery/pkg/util/cache"
+	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
 	cdiparser "tags.cncf.io/container-device-interface/pkg/parser"
 	cdispec "tags.cncf.io/container-device-interface/specs-go"
@@ -55,6 +57,7 @@ type CDIHandler struct {
 	logger            *logrus.Logger
 	nvml              nvml.Interface
 	nvdevice          nvdevice.Interface
+	nvpci             nvpci.Interface
 	nvcdiClaim        nvcdi.Interface
 	vfiocdi           *vfioCDIHandler
 	driverRoot        string
@@ -85,6 +88,9 @@ func NewCDIHandler(opts ...cdiOption) (*CDIHandler, error) {
 	}
 	if h.nvdevice == nil {
 		h.nvdevice = nvdevice.New(h.nvml)
+	}
+	if h.nvpci == nil {
+		h.nvpci = nvpci.New()
 	}
 
 	if h.nvcdiClaim == nil {
@@ -272,9 +278,10 @@ func validateGPUDeviceMinor(uuid string, minor int, devices []cdispec.Device) er
 // with that name. That is an argument for always dynamically generating also
 // full-GPU CDI spec during prepare() (or: to cache it, and re-generate it every
 // now and then during this program's lifetime).
-func (cdi *CDIHandler) CreateClaimSpecFile(claimUID string, preparedDevices PreparedDevices, claimContainerEdits *cdiapi.ContainerEdits) error {
+func (cdi *CDIHandler) CreateClaimSpecFile(claimUID string, preparedDevices PreparedDevices, claimContainerEdits *cdiapi.ContainerEdits, adminDevices []kubeletplugin.Device) error {
 	commonEdits := &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{}}
-	if requiresNVIDIADeviceNodes(preparedDevices) {
+	specHasCommonEdits := requiresNVIDIADeviceNodes(preparedDevices)
+	if specHasCommonEdits {
 		// Generate those parts of the container spec that are not device-specific
 		// (to inject e.g. driver library mounts and meta devices). Note that
 		// `nvcdiDevice.GetCommonEdits()` may usually initialize nvsandboxutilslib
@@ -383,6 +390,28 @@ func (cdi *CDIHandler) CreateClaimSpecFile(claimUID string, preparedDevices Prep
 			klog.V(7).Infof("Number of device nodes about to inject for device %s: %d", dname, len(dspec.ContainerEdits.DeviceNodes))
 			deviceSpecs = append(deviceSpecs, dspec)
 		}
+	}
+
+	for _, device := range adminDevices {
+		dspec, err := cdi.getAdminDeviceSpec()
+		if err != nil {
+			return fmt.Errorf("unable to get device spec for %s: %w", device.DeviceName, err)
+		}
+		// The admin device needs the common edits. If specHasCommonEdits=true,
+		// common edits would have been already added above, so add them only if
+		// the spec does not have them. Do not validate them because the
+		// control device nodes can be missing when no GPU is bound to the
+		// nvidia driver.
+		if !specHasCommonEdits {
+			common, err := cdi.nvcdiClaim.GetCommonEdits()
+			if err != nil {
+				return fmt.Errorf("failed to get common CDI spec edits: %w", err)
+			}
+			edits := (&cdiapi.ContainerEdits{}).Append(common).Append(&cdiapi.ContainerEdits{ContainerEdits: &dspec.ContainerEdits})
+			dspec.ContainerEdits = *edits.ContainerEdits
+		}
+		dspec.Name = fmt.Sprintf("%s-%s", claimUID, device.DeviceName)
+		deviceSpecs = append(deviceSpecs, dspec)
 	}
 
 	if claimContainerEdits != nil {
