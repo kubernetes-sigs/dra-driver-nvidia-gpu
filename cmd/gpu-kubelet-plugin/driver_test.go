@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/version"
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	coreclientset "k8s.io/client-go/kubernetes"
@@ -131,8 +132,8 @@ func TestGenerateDriverResources(t *testing.T) {
 
 		pool, ok := res.Pools["node-a"]
 		require.True(t, ok, "expected pool keyed by node name")
-		// 1 shared-counters slice + 2 device slices.
-		require.Len(t, pool.Slices, 3)
+		// 1 shared-counters slice + 2 device slices + 1 admin device slice.
+		require.Len(t, pool.Slices, 4)
 
 		// First slice is the shared-counters slice (no devices).
 		assert.Empty(t, pool.Slices[0].Devices)
@@ -142,6 +143,7 @@ func TestGenerateDriverResources(t *testing.T) {
 		require.Len(t, pool.Slices[2].Devices, 1)
 		assert.Equal(t, "gpu-0", pool.Slices[1].Devices[0].Name)
 		assert.Equal(t, "gpu-1", pool.Slices[2].Devices[0].Name)
+		assert.Equal(t, []resourceapi.Device{adminDevice()}, pool.Slices[3].Devices)
 	})
 
 	t.Run("combined emits one slice per GPU", func(t *testing.T) {
@@ -150,9 +152,21 @@ func TestGenerateDriverResources(t *testing.T) {
 
 		pool, ok := res.Pools["node-a"]
 		require.True(t, ok)
-		require.Len(t, pool.Slices, 2)
+		require.Len(t, pool.Slices, 3)
 		assert.Equal(t, "gpu-0", pool.Slices[0].Devices[0].Name)
 		assert.Equal(t, "gpu-1", pool.Slices[1].Devices[0].Name)
+		assert.Equal(t, []resourceapi.Device{adminDevice()}, pool.Slices[2].Devices)
+	})
+
+	// MIG devices or GPUs bound to vfio-pci must not block the admin device,
+	// and only the admin.gpu.nvidia.com DeviceClass may select it.
+	t.Run("admin device has no counters and type admin", func(t *testing.T) {
+		dev := adminDevice()
+		assert.Equal(t, AdminDeviceName, dev.Name)
+		assert.Equal(t, "admin", *dev.Attributes["type"].StringValue)
+		assert.Empty(t, dev.ConsumesCounters)
+		assert.Empty(t, dev.Capacity)
+		assert.Empty(t, dev.Taints)
 	})
 }
 

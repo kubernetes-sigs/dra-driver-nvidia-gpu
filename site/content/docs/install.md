@@ -81,6 +81,7 @@ Example output:
 
 ```
 NAME                                      AGE
+admin.gpu.nvidia.com                       1m
 compute-domain-daemon.nvidia.com           1m
 compute-domain-default-channel.nvidia.com  1m
 gpu.nvidia.com                             1m
@@ -88,9 +89,9 @@ mig.nvidia.com                             1m
 vfio.gpu.nvidia.com                        1m
 ```
 
-`gpu.nvidia.com` is used for standard GPU allocation. `mig.nvidia.com` and `vfio.gpu.nvidia.com` are registered but only usable with the appropriate hardware and configuration. The `compute-domain-*` classes are used by the ComputeDomain controller.
+`gpu.nvidia.com` is used for standard GPU allocation. `mig.nvidia.com` and `vfio.gpu.nvidia.com` are registered but only usable with the appropriate hardware and configuration. `admin.gpu.nvidia.com` gives admin access to all GPUs on a node to monitoring and management components. The `compute-domain-*` classes are used by the ComputeDomain controller.
 
-If you installed with only ComputeDomain support, `gpu.nvidia.com`, `mig.nvidia.com`, `vfio.gpu.nvidia.com` will not be installed.
+If you installed with only ComputeDomain support, `admin.gpu.nvidia.com`, `gpu.nvidia.com`, `mig.nvidia.com`, `vfio.gpu.nvidia.com` will not be installed.
 
 If you installed with only GPU allocation support, `compute-domain-daemon.nvidia.com`, `compute-domain-default-channel.nvidia.com` will not be installed.
 

@@ -413,6 +413,10 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 	// TODO: Remove this once partitionable device support is introduced for vfio devices.
 	if featuregates.Enabled(featuregates.PassthroughSupport) && s.nvdevlib.IsVfioEnabled() {
 		for _, device := range preparedDevices.GetDevices() {
+			// The admin device has no sibling devices.
+			if device.DeviceName == AdminDeviceName {
+				continue
+			}
 			allocatableDevice := s.perGPUAllocatable.GetAllocatableDevice(device.DeviceName)
 			if allocatableDevice == nil {
 				klog.Warningf("allocatable not found for device: %v", device.DeviceName)
@@ -586,6 +590,10 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 	// TODO: Remove this once partitionable device support is introduced for vfio devices.
 	if featuregates.Enabled(featuregates.PassthroughSupport) && s.nvdevlib.IsVfioEnabled() {
 		for _, device := range pc.PreparedDevices.GetDevices() {
+			// The admin device has no sibling devices.
+			if device.DeviceName == AdminDeviceName {
+				continue
+			}
 			allocatableDevice := s.perGPUAllocatable.GetAllocatableDevice(device.DeviceName)
 			if allocatableDevice == nil {
 				klog.Warningf("allocatable not found for device: %v", device.DeviceName)
@@ -993,21 +1001,31 @@ func (s *DeviceState) deleteClaimFromCheckpoint(ctx context.Context, claimRef ku
 
 // validateAdminAccessRequest rejects admin-access requests that are incompatible
 // with how this driver treats admin access. Admin access is meant for host-side
-// monitoring/management of a full GPU, so it must not be combined with:
-//   - a non-full-GPU device (e.g. a VFIO passthrough or MIG device), or
+// monitoring/management of a full GPU, or of all GPUs through the admin device
+// (AdminDeviceName). It must not be combined with:
+//   - a device that is not a full GPU or the admin device (e.g. a VFIO
+//     passthrough or MIG device), or
 //   - any device configuration that applies to the admin-access request.
+//
+// It also rejects the admin device without admin access.
 func (s *DeviceState) validateAdminAccessRequest(claim *resourceapi.ResourceClaim) error {
 	if claim.Status.Allocation == nil {
 		return nil
 	}
 
-	// Reject admin access on any device that is not a full GPU.
+	// Reject admin access on any device that is not a full GPU or the admin
+	// device. The admin device is not an allocatable device.
 	adminRequests := make(map[string]struct{})
 	for _, r := range claim.Status.Allocation.Devices.Results {
 		if r.Driver != DriverName {
 			continue
 		}
 		if r.AdminAccess == nil || !*r.AdminAccess {
+			// A DeviceClass cannot require admin access, so any claim can
+			// get the admin device.
+			if r.Device == AdminDeviceName {
+				return fmt.Errorf("claim %s requests device %s without admin access, which is not supported", ResourceClaimToString(claim), r.Device)
+			}
 			continue
 		}
 		adminRequests[r.Request] = struct{}{}
@@ -1206,6 +1224,10 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 		preparedDevices = append(preparedDevices, &preparedDeviceGroup)
 	}
 
+	if adminGroup := s.prepareAdminDevice(claim); adminGroup != nil {
+		preparedDevices = append(preparedDevices, adminGroup)
+	}
+
 	return preparedDevices, nil
 }
 
@@ -1377,7 +1399,10 @@ func (s *DeviceState) validateClaimCDIDeviceNodes(claim *resourceapi.ResourceCla
 
 	gpus := make(map[string]struct{})
 	for _, result := range claim.Status.Allocation.Devices.Results {
-		if result.Driver != DriverName {
+		// The admin device must work when no GPU has a device node (for
+		// example, all GPUs are bound to vfio-pci). It gets only the device
+		// nodes that exist, see getAdminDeviceSpec.
+		if result.Driver != DriverName || result.Device == AdminDeviceName {
 			continue
 		}
 		device := s.perGPUAllocatable.GetAllocatableDevice(result.Device)
@@ -1870,7 +1895,10 @@ func (s *DeviceState) getConfigResultsMap(allocation *resourceapi.AllocationResu
 	// each device allocation result based on their order of precedence and type.
 	configResultsMap := make(map[runtime.Object][]*resourceapi.DeviceRequestAllocationResult)
 	for _, result := range allocation.Devices.Results {
-		if result.Driver != DriverName {
+		// The admin device has no device configuration:
+		// validateAdminAccessRequest rejects configurations for admin-access
+		// requests. prepareAdminDevice prepares it.
+		if result.Driver != DriverName || result.Device == AdminDeviceName {
 			continue
 		}
 		device := s.perGPUAllocatable.GetAllocatableDevice(result.Device)
@@ -2121,7 +2149,7 @@ func syncPreparedDevicesGaugeFromCheckpoint(nodeName string, cp *Checkpoint) {
 		}
 	}
 
-	for _, dt := range []string{GpuDeviceType, PreparedMigDeviceType, VfioDeviceType, UnknownDeviceType} {
+	for _, dt := range []string{GpuDeviceType, PreparedMigDeviceType, VfioDeviceType, AdminDeviceType, UnknownDeviceType} {
 		if count, ok := counts[dt]; !ok {
 			drametrics.SetPreparedDevicesCounts(nodeName, DriverName, dt, 0)
 		} else {
