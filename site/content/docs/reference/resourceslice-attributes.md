@@ -111,7 +111,7 @@ are illustrative — confirm them on your own cluster.
     type:
       string: mig                   # device kind
     uuid:
-      string: MIG-1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d
+      string: MIG-1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d  # static MIG only
   capacity:
     copyEngines:
       value: "1"                    # dedicated copy engines
@@ -127,7 +127,7 @@ are illustrative — confirm them on your own cluster.
       value: "14"                   # streaming multiprocessors dedicated to the slice
     ofaEngines:
       value: "0"                    # dedicated optical-flow accelerators
-  name: gpu-0-mig-1g.5gb-0
+  name: gpu-0-mig-1g5gb-19-0        # GPU minor, profile without dots, profile ID, placement start
 ```
 
 ## VFIO passthrough (type: vfio)
@@ -149,7 +149,7 @@ are illustrative — confirm them on your own cluster.
     partition8:
       int: 1                         # ID of the size-8 Fabric Manager partition
     productName:
-      string: NVIDIA A100-PCIE-40GB # product name reported by NVML
+      string: GA100 [A100 SXM4 40GB] # device name from the PCI ID database
     resource.kubernetes.io/numaNode:
       int: 0                         # NUMA node, when available
     resource.kubernetes.io/pciBusID:
@@ -159,7 +159,7 @@ are illustrative — confirm them on your own cluster.
     type:
       string: vfio                  # device kind
     uuid:
-      string: GPU-2fa81118-5a5f-aa66-7660-471eed407181
+      string: 8533fd84-02c8-5350-bd10-3cf08fc7bcd0  # derived from the PCI bus ID
     vendorID:
       string: "0x10de"             # PCI vendor ID (0x10de = NVIDIA)
   capacity:
@@ -226,7 +226,7 @@ kubectl get resourceslices -o json | jq -r '
       | select(.spec.driver == "gpu.nvidia.com")
       | .spec.nodeName as $node
       | .spec.devices[]
-      | .basic.attributes as $attrs
+      | .attributes as $attrs
       | select($attrs["resource.kubernetes.io/pciBusID"] != null)
       | ($attrs["resource.kubernetes.io/numaNode"] // {}) as $numa
       | [
