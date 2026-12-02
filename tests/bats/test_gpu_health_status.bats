@@ -5,12 +5,13 @@
 # the health of allocated devices to the kubelet, which surfaces it in
 # pod.status.containerStatuses[].allocatedResourcesStatus.
 #
-# XIDs are injected through the mock NVML health-control file (see
-# hack/ci/mock-nvml/healthcontrol), which also sets the recovery action NVML
-# reports for the GPU, so the XID classification does not depend on mock
-# defaults. These tests only run against mock NVML. Taints only live in the
-# plugin process: every test clears the health-control file and restarts the
-# kubelet plugin on teardown.
+# The Healthy test also runs on real GPUs, where it exercises the NVML health
+# monitor against a real driver. The XID tests need mock NVML: XIDs are
+# injected through its health-control file (see hack/ci/mock-nvml/healthcontrol),
+# which also sets the recovery action NVML reports for the GPU, so the XID
+# classification does not depend on mock defaults. Taints only live in the
+# plugin process: on mock NVML every test clears the health-control file and
+# restarts the kubelet plugin on teardown.
 
 # Full-GPU events use NVML's 0xFFFFFFFF GI/CI sentinel.
 _FULL_GPU_INSTANCE_ID=4294967295
@@ -94,40 +95,74 @@ _install_with_health_check() {
   local _iargs=(
     "--set" "logVerbosity=6"
     "--set" "featureGates.NVMLDeviceHealthCheck=true"
-    # env[0] is taken by the mock NVML sysfs root, see iupgrade_wait.
-    "--set" "kubeletPlugin.containers.gpus.env[1].name=MOCK_NVML_HEALTH_CONTROL"
-    "--set" "kubeletPlugin.containers.gpus.env[1].value=/driver-root/health-control.json"
   )
+  if [ "${MOCK_NVML:-}" = "true" ]; then
+    _iargs+=(
+      # env[0] is taken by the mock NVML sysfs root, see iupgrade_wait.
+      "--set" "kubeletPlugin.containers.gpus.env[1].name=MOCK_NVML_HEALTH_CONTROL"
+      "--set" "kubeletPlugin.containers.gpus.env[1].value=/driver-root/health-control.json"
+    )
+  fi
   if [ "${DISABLE_COMPUTE_DOMAINS:-}" = "true" ]; then
     _iargs+=("--set" "resources.computeDomains.enabled=false")
   fi
   iupgrade_wait "${TEST_CHART_REPO}" "${TEST_CHART_VERSION}" _iargs
 }
 
+# The kubelet only calls WatchHealthStatus with ResourceHealthStatus, which is
+# beta and on by default since Kubernetes 1.36. Returns 1 for an older kubelet
+# on the GPU node, and 2 when its version cannot be determined, so that a failed
+# lookup fails the file instead of skipping it.
+_kubelet_reports_health() {
+  local _version _minor
+  _version="$(kubectl get nodes -l nvidia.com/gpu.present=true -o jsonpath='{.items[0].status.nodeInfo.kubeletVersion}')"
+  _minor="$(sed -nE 's/^v1\.([0-9]+)\..*/\1/p' <<<"${_version}")"
+  if [ -z "${_minor}" ]; then
+    echo "cannot determine the GPU node's kubelet version (got '${_version}')" >&2
+    return 2
+  fi
+  [ "${_minor}" -ge 36 ]
+}
+
 setup_file() {
   load 'helpers.sh'
   _common_setup
-  if [ "${MOCK_NVML:-}" != "true" ]; then
+  local _rc=0
+  _kubelet_reports_health || _rc=$?
+  if [ "${_rc}" -eq 1 ]; then
+    export _HEALTH_STATUS_UNSUPPORTED=true
     return 0
   fi
+  [ "${_rc}" -eq 0 ]
   _install_with_health_check
 }
 
 setup() {
   load 'helpers.sh'
   _common_setup
-  if [ "${MOCK_NVML:-}" != "true" ]; then
-    skip "XID injection requires mock NVML"
+  if [ "${_HEALTH_STATUS_UNSUPPORTED:-}" = "true" ]; then
+    skip "kubelet does not report device health before Kubernetes 1.36"
   fi
-  _clear_health_control
+  if [ "${MOCK_NVML:-}" = "true" ]; then
+    _clear_health_control
+  fi
   log_objects
 }
 
-teardown() {
+_require_mock_nvml() {
   if [ "${MOCK_NVML:-}" != "true" ]; then
+    skip "XID injection requires mock NVML"
+  fi
+}
+
+teardown() {
+  if [ "${_HEALTH_STATUS_UNSUPPORTED:-}" = "true" ]; then
     return 0
   fi
   kubectl delete -f tests/bats/specs/gpu-simple-full.yaml --ignore-not-found --wait=true --timeout=60s
+  if [ "${MOCK_NVML:-}" != "true" ]; then
+    return 0
+  fi
   # Clear before restarting, so that the new plugin process does not replay
   # the injected event.
   _clear_health_control
@@ -156,6 +191,7 @@ bats::on_failure() {
 
 # bats test_tags=gpu-health
 @test "GPUs: device health: fatal XID marks allocated GPU Unhealthy" {
+  _require_mock_nvml
   kubectl apply -f tests/bats/specs/gpu-simple-full.yaml
   kubectl wait --for=condition=READY pods pod-full-gpu --timeout=60s
   _wait_for_allocated_health pod-full-gpu Healthy
@@ -176,6 +212,7 @@ bats::on_failure() {
 
 # bats test_tags=gpu-health
 @test "GPUs: device health: non-fatal XID keeps allocated GPU Healthy" {
+  _require_mock_nvml
   kubectl apply -f tests/bats/specs/gpu-simple-full.yaml
   kubectl wait --for=condition=READY pods pod-full-gpu --timeout=60s
   _wait_for_allocated_health pod-full-gpu Healthy
