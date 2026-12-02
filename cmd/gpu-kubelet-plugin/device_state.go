@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -90,6 +91,22 @@ type DeviceState struct {
 
 	// Checkpoint read/write lock, file-based for multi-process synchronization.
 	cplock *flock.Flock
+
+	// taintsMu guards the taints of every allocatable device. It is separate
+	// from the DeviceState lock, which Prepare and Unprepare hold for their
+	// whole duration, so that a health event is recorded, published and
+	// reported to the kubelet even while one of them is slow or stuck. It is
+	// a leaf lock: it may be taken with or without the DeviceState lock held,
+	// but the DeviceState lock must never be taken while holding it.
+	taintsMu sync.RWMutex
+	// onTaintsChanged is invoked, without taintsMu held, after device taints
+	// were added, updated or removed. The driver uses it to wake the
+	// KEP-4680 health watchers (see device_health_status.go).
+	onTaintsChanged func()
+	// taintsChanged records a taint modification so that notifyTaintsChanged
+	// can report it once the locks are released, on success and error paths
+	// alike.
+	taintsChanged atomic.Bool
 }
 
 // newFabricManager opens a Fabric Manager connection when the
@@ -528,6 +545,10 @@ func (s *DeviceState) DestroyUnknownMIGDevices(ctx context.Context) {
 // starts reporting other changes that require republishing.
 func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.NamespacedObject) (bool, error) {
 	s.Lock()
+	// Deferred first so that it runs after Unlock: a taint cleared by
+	// unprepareDevices is reported once, after Unprepare finishes, even when
+	// a later step fails.
+	defer s.notifyTaintsChanged()
 	defer s.Unlock()
 	klog.V(6).Infof("Unprepare() for claim '%s'", claimRef.String())
 
@@ -2109,12 +2130,33 @@ func syncPreparedDevicesGaugeFromCheckpoint(nodeName string, cp *Checkpoint) {
 	}
 }
 
-// AddDeviceTaint adds or updates a DRA device taint on the given device under
-// the DeviceState lock. Returns true if the taint set was actually modified.
+// AddDeviceTaint adds or updates a DRA device taint on the given device.
+// Returns true if the taint set was actually modified. It does not wait for
+// the DeviceState lock, so a Prepare or Unprepare that is stuck cannot keep a
+// fault from being recorded.
 func (s *DeviceState) AddDeviceTaint(d *AllocatableDevice, taint *resourceapi.DeviceTaint) bool {
-	s.Lock()
-	defer s.Unlock()
-	return d.AddOrUpdateTaint(taint)
+	s.taintsMu.Lock()
+	modified := d.AddOrUpdateTaint(taint)
+	if modified {
+		s.taintsChanged.Store(true)
+	}
+	s.taintsMu.Unlock()
+	s.notifyTaintsChanged()
+	return modified
+}
+
+// RLockTaints and RUnlockTaints bracket reads of device taints, such as
+// building ResourceSlices or a device health report.
+func (s *DeviceState) RLockTaints()   { s.taintsMu.RLock() }
+func (s *DeviceState) RUnlockTaints() { s.taintsMu.RUnlock() }
+
+// notifyTaintsChanged invokes onTaintsChanged once if any taint was modified
+// since the previous call. It must be called without taintsMu held, so that
+// the hook's consumers can take it to read the taints.
+func (s *DeviceState) notifyTaintsChanged() {
+	if s.taintsChanged.Swap(false) && s.onTaintsChanged != nil {
+		s.onTaintsChanged()
+	}
 }
 
 // Returns false on nodes where GPU hardware is not MIG capable (L4/Ada,T4/Turing)
@@ -2152,9 +2194,13 @@ func (s *DeviceState) clearDynamicMIGXIDTaint(name DeviceName) bool {
 	if device == nil || device.Type() != MigDynamicDeviceType {
 		return false
 	}
-	if taint, removed := device.RemoveTaint(TaintKeyXID); removed {
+	s.taintsMu.Lock()
+	taint, removed := device.RemoveTaint(TaintKeyXID)
+	s.taintsMu.Unlock()
+	if removed {
 		klog.V(4).Infof("Cleared health taint for destroyed Dynamic MIG device %s: key=%q, value=%q, effect=%s",
 			name, taint.Key, taint.Value, taint.Effect)
+		s.taintsChanged.Store(true)
 		return true
 	}
 	return false
