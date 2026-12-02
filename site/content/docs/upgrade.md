@@ -47,17 +47,11 @@ Confirm that every driver pod reports `Running` and `Ready`, and that the expect
 
 For the full release summary, see the [v0.5.0 release notes](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/releases/tag/v0.5.0).
 
-Use the release name and namespace from your existing installation in these Helm commands.
-If you already manage your Helm values in a file, substitute its path for `values-v0.4.1.yaml` in the upgrade command.
-Make sure the file includes all overrides from the deployed release, including values passed with `--set`.
+Avoid `--reuse-values` for this upgrade because it carries forward the v0.4.1 chart defaults.
+Use your existing release name and namespace in the Helm commands below.
 
-If you need to export the values from Helm, use `helm history` to find the deployed revision.
-
-```bash
-helm history nvidia-dra-driver-gpu --namespace nvidia-dra-driver-gpu
-```
-
-Replace `DEPLOYED_REVISION` with the revision whose status is `deployed` to export its user-supplied values even if a newer upgrade failed.
+Use an existing values file if it includes all overrides from the deployed release, including values passed with `--set` and any existing `nameOverride`.
+To export those overrides, run `helm history nvidia-dra-driver-gpu --namespace nvidia-dra-driver-gpu` and replace `DEPLOYED_REVISION` with the revision marked `deployed`:
 
 ```bash
 helm get values nvidia-dra-driver-gpu \
@@ -66,16 +60,13 @@ helm get values nvidia-dra-driver-gpu \
     --output yaml > values-v0.4.1.yaml
 ```
 
-Confirm that the export succeeds before continuing.
-
-Keep any existing `nameOverride` in the values file to preserve resource names.
-Pass the file with `-f` so Helm uses the v0.5.0 chart defaults together with your overrides:
+Pass your values file with `--values` to apply your overrides on top of the v0.5.0 chart defaults:
 
 ```bash
 helm upgrade -i nvidia-dra-driver-gpu oci://registry.k8s.io/dra-driver-nvidia/charts/dra-driver-nvidia-gpu \
     --version 0.5.0 \
     --namespace nvidia-dra-driver-gpu \
-    -f values-v0.4.1.yaml
+    --values values-v0.4.1.yaml
 ```
 
 The default configuration in v0.5.0 does not require a data or API migration.
