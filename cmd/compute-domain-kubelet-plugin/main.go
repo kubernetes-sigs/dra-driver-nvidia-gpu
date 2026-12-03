@@ -107,7 +107,7 @@ func newApp() *cli.App {
 		},
 		&cli.StringFlag{
 			Name:        "namespace",
-			Usage:       "The namespace used for the custom resources.",
+			Usage:       "The namespace of the pod this plugin is running in, set through the downward API.",
 			Value:       "default",
 			Destination: &flags.namespace,
 			EnvVars:     []string{"NAMESPACE"},

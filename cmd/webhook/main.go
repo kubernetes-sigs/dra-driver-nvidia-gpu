@@ -92,7 +92,7 @@ func newApp() *cli.App {
 	cliFlags = append(cliFlags,
 		&cli.StringFlag{
 			Name:        "namespace",
-			Usage:       "The driver namespace. Empty allows ComputeDomainDaemonConfig in any namespace.",
+			Usage:       "The namespace of the pod this webhook is running in, set through the downward API. Empty allows ComputeDomainDaemonConfig in any namespace.",
 			Destination: &flags.namespace,
 			EnvVars:     []string{"NAMESPACE"},
 		},

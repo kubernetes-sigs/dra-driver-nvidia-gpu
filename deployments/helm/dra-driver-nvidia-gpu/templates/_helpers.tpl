@@ -153,36 +153,39 @@ Filter a list by a set of valid values
 {{- end -}}
 
 {{/*
-Get all namespaces (driver namespace + additional namespaces from environment variable).
-After concatenation, duplicates from are removed with uniq to avoid release namespaces been
-listed in ADDITIONAL_NAMESPACES, or repeated entries in the comma-separated list.
+Additional namespaces where the driver manages ComputeDomain daemons, as a
+comma-separated list. They come from resources.computeDomains.additionalNamespaces
+and, for existing installs, ADDITIONAL_NAMESPACES in the controller env. Blank
+entries, repeats and the driver namespace are dropped.
 */}}
-{{- define "dra-driver-nvidia-gpu.namespaces" -}}
+{{- define "dra-driver-nvidia-gpu.additionalNamespaces" -}}
   {{- $driverNs := include "dra-driver-nvidia-gpu.namespace" . | trim }}
-    {{- $namespaces := list $driverNs }}
-    {{- if .Values.controller.containers.computeDomain.env }}
-      {{- range .Values.controller.containers.computeDomain.env }}
-        {{- if eq .name "ADDITIONAL_NAMESPACES" }}
-          {{- if .value }}
-            {{- range $raw := splitList "," .value }}
-              {{- $ns := $raw | trim }}
-              {{- if $ns }}
-                  {{- $namespaces = concat $namespaces (list $ns) }}
-              {{- end }}
-            {{- end }}
-          {{- end }}
-      {{- end }}
+  {{- $raw := .Values.resources.computeDomains.additionalNamespaces | default list }}
+  {{- range .Values.controller.containers.computeDomain.env }}
+    {{- if and (eq .name "ADDITIONAL_NAMESPACES") .value }}
+      {{- $raw = concat $raw (splitList "," .value) }}
+    {{- end }}
+  {{- end }}
+  {{- $namespaces := list }}
+  {{- range $raw }}
+    {{- $ns := toString . | trim }}
+    {{- if and $ns (ne $ns $driverNs) }}
+      {{- $namespaces = append $namespaces $ns }}
     {{- end }}
   {{- end }}
   {{- join "," (uniq $namespaces) -}}
 {{- end -}}
 
 {{/*
-The controller's ADDITIONAL_NAMESPACES, normalized, without the driver
-namespace. Empty when none are set.
+The driver namespace followed by the additional namespaces.
 */}}
-{{- define "dra-driver-nvidia-gpu.additionalNamespaces" -}}
-  {{- rest (splitList "," (include "dra-driver-nvidia-gpu.namespaces" .)) | join "," -}}
+{{- define "dra-driver-nvidia-gpu.namespaces" -}}
+  {{- $driverNs := include "dra-driver-nvidia-gpu.namespace" . | trim }}
+  {{- with include "dra-driver-nvidia-gpu.additionalNamespaces" . }}
+    {{- printf "%s,%s" $driverNs . -}}
+  {{- else }}
+    {{- $driverNs -}}
+  {{- end }}
 {{- end -}}
 
 {{/*
