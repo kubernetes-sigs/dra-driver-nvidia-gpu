@@ -89,17 +89,21 @@ func (q *WorkQueue) Run(ctx context.Context) {
 	}
 }
 
+// EnqueueRawWithKey registers obj to be reconciled by callback under key.
+//
+// A key carries at most one pending operation. Enqueuing replaces whatever was
+// registered for that key, including an operation that has not started yet,
+// and it replaces the callback as well as the object. Callers that multiplex
+// distinct operations onto one key must therefore keep each of them
+// convergent: any one of them may be dropped in favour of a later one.
 func (q *WorkQueue) EnqueueRawWithKey(obj any, key string, callback func(ctx context.Context, obj any) error) {
-	workItem := &WorkItem{
-		Key:      key,
-		Object:   obj,
-		Callback: callback,
-	}
-
 	q.Lock()
-	q.activeOps[key] = workItem
-	q.queue.AddRateLimited(workItem)
-	q.Unlock()
+	defer q.Unlock()
+	q.activeOps[key] = &WorkItem{Key: key, Object: obj, Callback: callback}
+	// Queue the key instead of the operation, so that repeated events coalesce
+	// and keep the key's retry history. Only failed reconciliations consume
+	// retry tokens; a fresh event must not push out the next attempt.
+	q.queue.Add(key)
 }
 
 func (q *WorkQueue) EnqueueWithKey(obj any, key string, callback func(ctx context.Context, obj any) error) {
@@ -108,22 +112,7 @@ func (q *WorkQueue) EnqueueWithKey(obj any, key string, callback func(ctx contex
 		klog.Errorf("unexpected object type %T: runtime.Object required", obj)
 		return
 	}
-
-	workItem := &WorkItem{
-		Key:      key,
-		Object:   runtimeObj.DeepCopyObject(),
-		Callback: callback,
-	}
-
-	q.Lock()
-	q.activeOps[key] = workItem
-	// Do we also want to make sure here that a previously enqueued task for
-	// this key isn't going to be run anymore, if not yet started? Currently,
-	// the next-scheduled retry attempt is still executed, and business logic is
-	// hopefully resilient enough.
-	klog.V(7).Infof("enqueue with key: %s", key)
-	q.queue.AddRateLimited(workItem)
-	q.Unlock()
+	q.EnqueueRawWithKey(runtimeObj.DeepCopyObject(), key, callback)
 }
 
 func (q *WorkQueue) processNextWorkItem(ctx context.Context) {
@@ -133,40 +122,43 @@ func (q *WorkQueue) processNextWorkItem(ctx context.Context) {
 	}
 	defer q.queue.Done(item)
 
-	workItem, ok := item.(*WorkItem)
+	key, ok := item.(string)
 	if !ok {
 		klog.Errorf("Unexpected item in queue: %v", item)
+		q.queue.Forget(item)
 		return
 	}
 
-	attempts := q.queue.NumRequeues(item)
-	err := q.reconcile(ctx, workItem)
-	if err != nil {
-		// Most often, this is an expected, retryable error in the context of an
-		// eventually consistent system. Hence, do not log on an error level. Rely
-		// on inner business logic to log unexpected errors on an error level.
-		klog.V(1).Infof("Reconcile: %v (attempt %d)", err, attempts)
-		// Retry only while this item is still the active operation for its
-		// key. A newer item may have superseded it, or a newer item may have
-		// already succeeded and removed the key; in both cases this item is
-		// obsolete and must stop retrying instead of looping forever.
-		q.Lock()
-		if workItem.Key != "" && q.activeOps[workItem.Key] != workItem {
-			klog.V(1).Infof("Do not re-enqueue failed work item with key '%s': operation is no longer active", workItem.Key)
-			q.queue.Forget(workItem)
-		} else {
-			q.queue.AddRateLimited(workItem)
-		}
-		q.Unlock()
-	} else {
-		// Only clean up activeOps if this item is still the current one for this key
-		q.Lock()
-		if workItem == q.activeOps[workItem.Key] {
-			delete(q.activeOps, workItem.Key)
-		}
-		q.queue.Forget(workItem)
-		q.Unlock()
+	q.RLock()
+	workItem := q.activeOps[key]
+	q.RUnlock()
+	if workItem == nil {
+		// A delayed retry can arrive after a watch event already caused
+		// this key to reconcile successfully. Do not replay the old object.
+		q.queue.Forget(key)
+		return
 	}
+
+	attempts := q.queue.NumRequeues(key) + 1
+	err := q.reconcile(ctx, workItem)
+	q.Lock()
+	defer q.Unlock()
+	if err != nil {
+		// Reconciliation errors are commonly expected and retryable.
+		klog.V(1).Infof("Reconcile: %v (attempt %d)", err, attempts)
+	}
+	if q.activeOps[key] != workItem {
+		// Enqueue marked this key dirty while we were reconciling. Done
+		// schedules the latest operation. The obsolete result must neither
+		// schedule another retry nor reset the key's existing backoff.
+		return
+	}
+	if err != nil {
+		q.queue.AddRateLimited(key)
+		return
+	}
+	delete(q.activeOps, key)
+	q.queue.Forget(key)
 }
 
 func (q *WorkQueue) reconcile(ctx context.Context, workItem *WorkItem) error {

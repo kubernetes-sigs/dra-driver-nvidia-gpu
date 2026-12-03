@@ -19,11 +19,13 @@ package workqueue
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientworkqueue "k8s.io/client-go/util/workqueue"
 )
@@ -32,6 +34,7 @@ func TestEnqueue(t *testing.T) {
 	// Create a WorkQueue using the default rate limiter.
 	defaultRateLimiter := DefaultControllerRateLimiter()
 	wq := New(defaultRateLimiter)
+	t.Cleanup(wq.queue.ShutDown)
 
 	require.NotNil(t, wq)
 	require.NotNil(t, wq.queue)
@@ -89,116 +92,190 @@ func TestEnqueue(t *testing.T) {
 	})
 }
 
-// Initial events are ready immediately; retries remain delayed until a test
-// explicitly makes them ready. This avoids sleeps and backoff timing races.
-type delayedRetryRateLimiter struct {
-	clientworkqueue.TypedRateLimiter[any]
-}
-
-func (r delayedRetryRateLimiter) When(item any) time.Duration {
-	r.TypedRateLimiter.When(item)
-	if r.NumRequeues(item) > 1 {
-		return time.Hour
-	}
-	return 0
-}
-
-func TestFailedWorkItemRetry(t *testing.T) {
-	const key = "object"
-	tests := map[string]struct {
-		replacement string
-		wantRetry   bool
-	}{
-		"active item":                   {wantRetry: true},
-		"superseded by pending item":    {replacement: "pending"},
-		"superseded by successful item": {replacement: "succeeded"},
-	}
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			limiter := delayedRetryRateLimiter{clientworkqueue.NewTypedItemExponentialFailureRateLimiter[any](0, 0)}
-			q := New(limiter)
-			t.Cleanup(q.queue.ShutDown)
-			ctx := context.Background()
-			calls := 0
-			fail := func(context.Context, any) error {
-				calls++
-				return errors.New("persistent failure")
-			}
-			q.EnqueueRawWithKey("old", key, fail)
-			item, shutdown := q.queue.Get()
-			require.False(t, shutdown)
-			q.queue.Done(item)
-			q.queue.Add(item)
-			q.processNextWorkItem(ctx)
-			require.Equal(t, 1, calls)
-			require.Equal(t, 2, q.queue.NumRequeues(item))
-
-			if tc.replacement != "" {
-				q.EnqueueRawWithKey("new", key, func(context.Context, any) error { return nil })
-				if tc.replacement == "succeeded" {
-					q.processNextWorkItem(ctx)
-					require.NotContains(t, q.activeOps, key)
-				}
-			}
-
-			// Release the old delayed retry after the replacement has been
-			// enqueued or has completed successfully.
-			q.queue.Add(item)
-			if tc.replacement == "pending" {
-				// The replacement is ahead of the retry in the ready queue.
-				newItem, stopped := q.queue.Get()
-				require.False(t, stopped)
-				q.processNextWorkItem(ctx)
-				q.queue.Done(newItem)
-			} else {
-				q.processNextWorkItem(ctx)
-			}
-			require.Equal(t, 2, calls)
-			if tc.wantRetry {
-				require.Equal(t, 3, q.queue.NumRequeues(item))
-			} else {
-				require.Zero(t, q.queue.NumRequeues(item), "obsolete failures must be forgotten")
-			}
-		})
-	}
+func newTestWorkQueue(t *testing.T) *WorkQueue {
+	t.Helper()
+	q := New(clientworkqueue.NewTypedItemExponentialFailureRateLimiter[any](0, 0))
+	t.Cleanup(q.queue.ShutDown)
+	return q
 }
 
 func TestRepeatedKeyedFailuresDoNotAccumulateRetries(t *testing.T) {
-	q := New(clientworkqueue.NewTypedItemExponentialFailureRateLimiter[any](0, 0))
-	t.Cleanup(q.queue.ShutDown)
+	q := newTestWorkQueue(t)
 	ctx := context.Background()
-	fail := func(context.Context, any) error { return errors.New("persistent failure") }
-
-	for i := 0; i < 100; i++ {
-		q.EnqueueWithKey(&runtime.Unknown{}, "computedomain/ns/bad", fail)
+	calls := 0
+	fail := func(_ context.Context, obj any) error {
+		calls++
+		require.Equal(t, 99, obj, "only the latest object should be reconciled")
+		return errors.New("persistent failure")
 	}
-	for i := 0; i < 100; i++ {
-		require.Positive(t, q.queue.Len())
+	for round := 0; round < 3; round++ {
+		for i := 0; i < 100; i++ {
+			q.EnqueueRawWithKey(i, "computedomain/ns/bad", fail)
+		}
+		require.Equal(t, 1, q.queue.Len(), "updates must coalesce before processing")
+		require.Len(t, q.activeOps, 1)
 		q.processNextWorkItem(ctx)
+		require.Equal(t, round+1, calls)
+		require.Equal(t, round+1, q.queue.NumRequeues("computedomain/ns/bad"))
+		require.Equal(t, 1, q.queue.Len(), "a failure schedules one retry")
 	}
-	require.Equal(t, 1, q.queue.Len(), "only the latest failure may keep retrying")
-	require.Len(t, q.activeOps, 1)
-
 	healthyCalls := 0
-	q.EnqueueWithKey(&runtime.Unknown{}, "computedomain/other/healthy", func(context.Context, any) error {
+	q.EnqueueRawWithKey(nil, "computedomain/other/healthy", func(context.Context, any) error {
 		healthyCalls++
 		return nil
 	})
-	q.processNextWorkItem(ctx) // The one remaining failing item.
-	q.processNextWorkItem(ctx) // The unrelated healthy item.
+	q.processNextWorkItem(ctx)
+	q.processNextWorkItem(ctx)
 	require.Equal(t, 1, healthyCalls)
 	require.Len(t, q.activeOps, 1)
 }
 
-func TestSuccessfulObsoleteItemPreservesActiveOperation(t *testing.T) {
-	q := New(clientworkqueue.NewTypedItemExponentialFailureRateLimiter[any](0, 0))
+// Record real exponential delays while making retries immediately ready, so
+// backoff tests do not depend on wall-clock sleeps.
+type recordingRateLimiter struct {
+	clientworkqueue.TypedRateLimiter[any]
+	delays []time.Duration
+}
+
+func (r *recordingRateLimiter) When(item any) time.Duration {
+	r.delays = append(r.delays, r.TypedRateLimiter.When(item))
+	return 0
+}
+
+func TestUpdatesPreserveBackoff(t *testing.T) {
+	limiter := &recordingRateLimiter{
+		TypedRateLimiter: clientworkqueue.NewTypedItemExponentialFailureRateLimiter[any](5*time.Millisecond, time.Second),
+	}
+	q := New(limiter)
 	t.Cleanup(q.queue.ShutDown)
-	key := "computedomain/ns/object"
-	q.EnqueueRawWithKey("old", key, func(context.Context, any) error { return nil })
-	q.EnqueueRawWithKey("new", key, func(context.Context, any) error { return nil })
-	latest := q.activeOps[key]
+	fail := func(context.Context, any) error { return errors.New("persistent failure") }
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		q.EnqueueRawWithKey(i, "key", fail)
+		q.processNextWorkItem(ctx)
+	}
+	require.Equal(t, []time.Duration{5 * time.Millisecond, 10 * time.Millisecond, 20 * time.Millisecond}, limiter.delays)
+	q.EnqueueRawWithKey(nil, "key", func(context.Context, any) error { return nil })
+	q.processNextWorkItem(ctx)
+	require.Zero(t, q.queue.NumRequeues("key"))
+	q.EnqueueRawWithKey(nil, "key", fail)
+	q.processNextWorkItem(ctx)
+	require.Equal(t, 5*time.Millisecond, limiter.delays[3], "success resets the key's backoff")
+}
+
+func TestUpdateDuringReconcile(t *testing.T) {
+	tests := map[string]error{
+		"obsolete failure": errors.New("old failure"),
+		"obsolete success": nil,
+	}
+	for name, oldErr := range tests {
+		t.Run(name, func(t *testing.T) {
+			q := newTestWorkQueue(t)
+			ctx := context.Background()
+			calls := 0
+			q.EnqueueRawWithKey(nil, "key", func(context.Context, any) error { return errors.New("initial failure") })
+			q.processNextWorkItem(ctx)
+			q.EnqueueRawWithKey(nil, "key", func(context.Context, any) error {
+				calls++
+				for i := 0; i < 100; i++ {
+					q.EnqueueRawWithKey(i, "key", func(_ context.Context, obj any) error {
+						calls++
+						require.Equal(t, 99, obj)
+						return nil
+					})
+				}
+				return oldErr
+			})
+			q.processNextWorkItem(ctx)
+			require.Equal(t, 1, calls)
+			require.Len(t, q.activeOps, 1, "obsolete results must preserve the new operation")
+			require.Equal(t, 1, q.queue.Len(), "in-flight updates schedule one follow-up")
+			require.Equal(t, 1, q.queue.NumRequeues("key"), "obsolete results must not change the key's backoff")
+			q.processNextWorkItem(ctx)
+			require.Equal(t, 2, calls)
+			require.Empty(t, q.activeOps)
+			require.Zero(t, q.queue.NumRequeues("key"))
+		})
+	}
+}
+
+func TestDelayedRetryAfterSuccessDoesNotReconcileOldObject(t *testing.T) {
+	q := newTestWorkQueue(t)
+	calls := 0
+	q.EnqueueRawWithKey(nil, "key", func(context.Context, any) error {
+		calls++
+		return nil
+	})
 	q.processNextWorkItem(context.Background())
-	require.Same(t, latest, q.activeOps[key])
+	// Simulate a retry that becomes ready after an event already caused success.
+	q.queue.Add("key")
+	q.processNextWorkItem(context.Background())
+	require.Equal(t, 1, calls)
+	require.Empty(t, q.activeOps)
+	require.Zero(t, q.queue.Len())
+	require.Zero(t, q.queue.NumRequeues("key"))
+}
+
+func TestEnqueueWithKeyCopiesLatestObject(t *testing.T) {
+	q := newTestWorkQueue(t)
+	obj := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Name: "first"}}
+	callback := func(_ context.Context, actual any) error {
+		latest, ok := actual.(*metav1.PartialObjectMetadata)
+		require.True(t, ok)
+		require.Equal(t, "latest", latest.Name)
+		return nil
+	}
+	q.EnqueueWithKey(obj, "key", callback)
+	obj.Name = "latest"
+	q.EnqueueWithKey(obj, "key", callback)
+	obj.Name = "changed-after-enqueue"
+	require.Equal(t, 1, q.queue.Len())
 	q.processNextWorkItem(context.Background())
 	require.Empty(t, q.activeOps)
+}
+
+func TestConcurrentUpdatesDuringReconcile(t *testing.T) {
+	q := newTestWorkQueue(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan struct{})
+	release := make(chan struct{})
+	stopped := make(chan struct{})
+	processed := make(chan any, 1)
+	var releaseOnce sync.Once
+	q.EnqueueRawWithKey("old", "key", func(context.Context, any) error {
+		close(started)
+		<-release
+		return errors.New("obsolete failure")
+	})
+	go func() {
+		defer close(stopped)
+		q.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		releaseOnce.Do(func() { close(release) })
+		<-stopped
+	})
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial reconciliation did not start")
+	}
+	for i := 0; i < 1000; i++ {
+		q.EnqueueRawWithKey(i, "key", func(callbackCtx context.Context, obj any) error {
+			select {
+			case processed <- obj:
+				return nil
+			case <-callbackCtx.Done():
+				return callbackCtx.Err()
+			}
+		})
+	}
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case obj := <-processed:
+		require.Equal(t, 999, obj)
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight updates were lost")
+	}
 }
