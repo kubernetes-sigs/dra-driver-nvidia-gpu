@@ -89,29 +89,6 @@ func (q *WorkQueue) Run(ctx context.Context) {
 	}
 }
 
-func (q *WorkQueue) EnqueueRaw(obj any, callback func(ctx context.Context, obj any) error) {
-	workItem := &WorkItem{
-		Object:   obj,
-		Callback: callback,
-	}
-	q.queue.AddRateLimited(workItem)
-}
-
-func (q *WorkQueue) Enqueue(obj any, callback func(ctx context.Context, obj any) error) {
-	runtimeObj, ok := obj.(runtime.Object)
-	if !ok {
-		klog.Errorf("unexpected object type %T: runtime.Object required", obj)
-		return
-	}
-
-	workItem := &WorkItem{
-		Object:   runtimeObj.DeepCopyObject(),
-		Callback: callback,
-	}
-
-	q.queue.AddRateLimited(workItem)
-}
-
 func (q *WorkQueue) EnqueueRawWithKey(obj any, key string, callback func(ctx context.Context, obj any) error) {
 	workItem := &WorkItem{
 		Key:      key,
@@ -169,10 +146,13 @@ func (q *WorkQueue) processNextWorkItem(ctx context.Context) {
 		// eventually consistent system. Hence, do not log on an error level. Rely
 		// on inner business logic to log unexpected errors on an error level.
 		klog.V(1).Infof("Reconcile: %v (attempt %d)", err, attempts)
-		// Only retry if we're still the current operation for this key
+		// Retry only while this item is still the active operation for its
+		// key. A newer item may have superseded it, or a newer item may have
+		// already succeeded and removed the key; in both cases this item is
+		// obsolete and must stop retrying instead of looping forever.
 		q.Lock()
-		if q.activeOps[workItem.Key] != nil && q.activeOps[workItem.Key] != workItem {
-			klog.V(1).Infof("Do not re-enqueue failed work item with key '%s': a newer item was enqueued", workItem.Key)
+		if workItem.Key != "" && q.activeOps[workItem.Key] != workItem {
+			klog.V(1).Infof("Do not re-enqueue failed work item with key '%s': operation is no longer active", workItem.Key)
 			q.queue.Forget(workItem)
 		} else {
 			q.queue.AddRateLimited(workItem)
