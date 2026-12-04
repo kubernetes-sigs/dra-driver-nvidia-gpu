@@ -29,8 +29,6 @@ import (
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/klog/v2"
-
-	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 )
 
 const (
@@ -108,7 +106,9 @@ type nvmlDeviceHealthMonitor struct {
 	perGPUAllocatable *PerGPUAllocatableDevices
 	gpuInfosByUUID    map[string]*GpuInfo
 	skippedXids       map[uint64]bool
-	wg                sync.WaitGroup
+	// dynamicMIG follows the node's effective MIG mode.
+	dynamicMIG bool
+	wg         sync.WaitGroup
 	// heartbeat is when NVML last answered the event wait, in Unix
 	// nanoseconds; see LastHeartbeat.
 	heartbeat atomic.Int64
@@ -135,6 +135,7 @@ func newNvmlDeviceHealthMonitor(config *Config, perGPUAllocatable *PerGPUAllocat
 		perGPUAllocatable: perGPUAllocatable,
 		gpuInfosByUUID:    nvdevlib.gpuInfosByUUID,
 		skippedXids:       xidsToSkip(config.flags.additionalXidsToIgnore),
+		dynamicMIG:        nvdevlib.dynamicMIG,
 	}
 	m.markHeartbeat()
 	return m, nil
@@ -350,7 +351,7 @@ func (m *nvmlDeviceHealthMonitor) resolveDeviceByEventAddress(parentUUID string,
 		return devices.GetGPUDeviceByUUID(parentUUID), nil
 
 	case gi != FullGPUInstanceID && ci != FullGPUInstanceID:
-		if featuregates.Enabled(featuregates.DynamicMIG) {
+		if m.dynamicMIG {
 			spec, err := resolveMigEvent(eventDevice, parent, gi, ci)
 			if err != nil {
 				return nil, fmt.Errorf("failed to resolve Dynamic MIG device for parent %s, GI=%d, CI=%d: %w", parentUUID, gi, ci, err)

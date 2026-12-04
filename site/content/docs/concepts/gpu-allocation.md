@@ -53,7 +53,8 @@ MIG support has two modes:
   exposes them as allocatable devices. This is enabled by default; no feature
   gate is required.
 - **Dynamic MIG:** the driver creates and destroys partitions automatically
-  based on workload requests. Requires the `DynamicMIG` feature gate.
+  based on workload requests. Selected per node by `mig.mode: dynamic`, or by
+  the `DynamicMIG` feature gate on nodes without an explicit MIG mode.
 
 Static and dynamic MIG differ only in *who* creates the partitions, not in how
 you request them. The same `ResourceClaimTemplate` and pod manifests work in

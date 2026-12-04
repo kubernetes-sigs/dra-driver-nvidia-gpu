@@ -79,6 +79,23 @@ serviceAccount:
 resources:
   gpus:
     enabled: true
+    # advertisement is the release-wide default of which device types the GPU
+    # kubelet plugin publishes. Empty keeps publication derived from feature
+    # gates. Once set, omitted types are not advertised. A node profile from
+    # gpuDriverConfig overrides it. Only the advertisement a node uses is
+    # validated: if it enables nothing, has an unknown mig mode, combines
+    # dynamic MIG with vfio, or requests vfio without PassthroughSupport, the
+    # plugin does not start. mig.mode selects the MIG implementation regardless
+    # of featureGates.DynamicMIG, which only supplies the default when neither
+    # this value nor a profile is set; an omitted mig means none.
+    #   advertisement:
+    #     gpu:
+    #       enabled: true
+    #     mig:
+    #       mode: none  # none | static | dynamic
+    #     vfio:
+    #       enabled: false  # requires featureGates.PassthroughSupport=true
+    advertisement: {}
   computeDomains:
     enabled: true
     # Changing `imex.daemonLifecycle` on a cluster with active ComputeDomain workloads
@@ -128,6 +145,48 @@ resources:
       #   config:
       #     IMEX_NODE_DISCONNECTED_GRACE_TIME: "60"
       config: {}
+
+# Startup-only, per-node GPU device-type availability profiles that override
+# resources.gpus.advertisement. Without profiles, every node uses
+# resources.gpus.advertisement. Set either map, to have the chart create the
+# profile ConfigMap, or existingConfigMap, to use one managed elsewhere; the two
+# are mutually exclusive. A configured ConfigMap is authoritative: if it is
+# missing, empty, or lacks the selected profile, or the node selects none, the
+# GPU plugin does not start.
+# Every upgrade of a release installed by chart 0.5 or older requires map or
+# existingConfigMap; resources.gpus.advertisement is not enough. The chart
+# enforces this only when it can look up cluster state (helm install/upgrade),
+# not under helm template or Argo CD. Offline and GitOps installs also omit the
+# release marker, so a later live upgrade conservatively requires profiles.
+# Live lookup requires RBAC; forbidden lookups or API errors fail rendering.
+# See the upgrade guide.
+# ConfigMap keys are profile names, selected per node through the
+# resource.nvidia.com/kubelet-plugin.config label.
+gpuDriverConfig:
+  # Profile used when a node has no explicit selection. With profiles, leave
+  # it empty only if every GPU node is labeled: an unlabeled node then fails
+  # plugin startup and never falls back to resources.gpus.advertisement.
+  default: ""
+  # Name of an existing ConfigMap in the release namespace holding profiles.
+  existingConfigMap: ""
+  # Inline profiles, for example:
+  #   container: |-
+  #     apiVersion: config.resource.nvidia.com/v1alpha1
+  #     kind: KubeletPluginConfig
+  #     gpu:
+  #       resources:
+  #         fullGpu:
+  #           enabled: true
+  #         mig:
+  #           mode: static
+  #   passthrough: |-
+  #     apiVersion: config.resource.nvidia.com/v1alpha1
+  #     kind: KubeletPluginConfig
+  #     gpu:
+  #       resources:
+  #         vfio:
+  #           enabled: true
+  map: {}
 
 # Feature gates configuration following Kubernetes patterns
 # Configure feature gates as key-value pairs (feature_name: true/false)

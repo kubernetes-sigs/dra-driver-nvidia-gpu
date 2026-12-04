@@ -23,18 +23,238 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/NVIDIA/go-nvlib/pkg/nvpci"
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"github.com/stretchr/testify/require"
 	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/component-base/featuregate"
+	"k8s.io/dynamic-resource-allocation/kubeletplugin"
+	"k8s.io/mount-utils"
 	"k8s.io/utils/ptr"
 
+	pluginconfigapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/config/v1alpha1"
 	configapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/fabricmanager"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 )
+
+func TestPrepareRejectsDeviceExcludedByDriverConfig(t *testing.T) {
+	const pciBusID = "0000:01:00.0"
+	gpu := &AllocatableDevice{Gpu: &GpuInfo{minor: 0, UUID: "GPU-0000", pciBusID: pciBusID}}
+	staticMig := &AllocatableDevice{MigStatic: &MigDeviceInfo{
+		Profile: "1g.5gb", ParentMinor: 0, GiProfileID: 19, PlacementStart: 0,
+	}}
+	const excludedErr = "is excluded by the advertisement selected for this node"
+
+	tests := map[string]struct {
+		devices       []*AllocatableDevice
+		advertisement pluginconfigapi.GpuResourceConfig
+		device        string
+		wantErr       string
+	}{
+		"full GPU excluded by profile": {
+			devices:       []*AllocatableDevice{gpu},
+			advertisement: pluginconfigapi.GpuResourceConfig{Vfio: vfioAdvertised},
+			device:        gpu.CanonicalName(),
+			wantErr:       `allocated device "gpu-0" ` + excludedErr,
+		},
+		"static MIG excluded by profile": {
+			devices:       []*AllocatableDevice{staticMig},
+			advertisement: pluginconfigapi.GpuResourceConfig{FullGPU: gpuAdvertised},
+			device:        staticMig.CanonicalName(),
+			wantErr:       `allocated device "gpu-0-mig-1g5gb-19-0" ` + excludedErr,
+		},
+		"advertised device missing from inventory": {
+			devices:       []*AllocatableDevice{gpu},
+			advertisement: pluginconfigapi.GpuResourceConfig{FullGPU: gpuAdvertised, Vfio: vfioAdvertised},
+			device:        "gpu-vfio-0",
+			wantErr:       `allocatable not found for device "gpu-vfio-0"`,
+		},
+		"excluded VFIO device is never discovered": {
+			devices:       []*AllocatableDevice{gpu},
+			advertisement: pluginconfigapi.GpuResourceConfig{FullGPU: gpuAdvertised},
+			device:        "gpu-vfio-0",
+			wantErr:       `allocatable not found for device "gpu-vfio-0"`,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			devices := make(AllocatableDevices)
+			for _, device := range tc.devices {
+				devices[device.CanonicalName()] = device
+			}
+			perGPU := &PerGPUAllocatableDevices{
+				allocatablesMap: map[PCIBusID]AllocatableDevices{pciBusID: devices},
+			}
+			driverConfig := &DriverConfig{Resources: tc.advertisement}
+			perGPU.ApplyDriverConfig(driverConfig)
+
+			state := newCleanupTestDeviceState(t, &Checkpoint{V2: &CheckpointV2{PreparedClaims: PreparedClaimsByUID{}}})
+			state.config = &Config{flags: &Flags{nodeName: "node-a"}, driverConfig: driverConfig}
+			state.perGPUAllocatable = perGPU
+			claim := &resourceapi.ResourceClaim{
+				ObjectMeta: metav1.ObjectMeta{UID: "claim-uid"},
+				Status: resourceapi.ResourceClaimStatus{
+					Allocation: &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{
+							Results: []resourceapi.DeviceRequestAllocationResult{
+								{Driver: DriverName, Device: tc.device},
+							},
+						},
+					},
+				},
+			}
+
+			_, err := state.Prepare(context.Background(), claim)
+
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+// newPreparedGpuClaimTestState returns a state with one PrepareCompleted
+// full-GPU claim, inventory filtered by driverConfig as NewDeviceState does.
+func newPreparedGpuClaimTestState(t *testing.T, gpuInfo *GpuInfo, driverConfig *DriverConfig) (*DeviceState, kubeletplugin.NamespacedObject) {
+	t.Helper()
+	const claimUID = "claim-uid"
+	gpu := &AllocatableDevice{Gpu: gpuInfo}
+	perGPU := &PerGPUAllocatableDevices{
+		allocatablesMap: map[PCIBusID]AllocatableDevices{
+			gpuInfo.pciBusID: {gpu.CanonicalName(): gpu},
+		},
+	}
+	if driverConfig != nil {
+		perGPU.ApplyDriverConfig(driverConfig)
+	}
+	checkpoint := &Checkpoint{V2: &CheckpointV2{
+		PreparedClaims: PreparedClaimsByUID{
+			claimUID: {
+				CheckpointState: ClaimCheckpointStatePrepareCompleted,
+				Status: resourceapi.ResourceClaimStatus{
+					Allocation: &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{
+							Results: []resourceapi.DeviceRequestAllocationResult{
+								{Driver: DriverName, Device: gpu.CanonicalName()},
+							},
+						},
+					},
+				},
+				PreparedDevices: PreparedDevices{
+					{
+						Devices: PreparedDeviceList{
+							{
+								Gpu: &PreparedGpu{
+									Info:   gpuInfo,
+									Device: &CheckpointedDevice{DeviceName: gpu.CanonicalName()},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}}
+	state := newCleanupTestDeviceState(t, checkpoint)
+	state.config = &Config{flags: &Flags{nodeName: "node-a"}, driverConfig: driverConfig}
+	state.perGPUAllocatable = perGPU
+	state.cdi = &CDIHandler{cdiRoot: t.TempDir()}
+	state.localIPCManager = NewLocalIPCManager(t.TempDir(), mount.NewFakeMounter(nil))
+	claimRef := kubeletplugin.NamespacedObject{
+		NamespacedName: types.NamespacedName{Namespace: "default", Name: "claim"},
+		UID:            types.UID(claimUID),
+	}
+	return state, claimRef
+}
+
+func TestUnprepareGpuVfioRediscoveryFollowsDriverConfig(t *testing.T) {
+	tests := map[string]struct {
+		driverConfig *DriverConfig
+		wantProbe    bool
+	}{
+		"profile without vfio skips VFIO probing": {
+			driverConfig: &DriverConfig{Resources: pluginconfigapi.GpuResourceConfig{FullGPU: gpuAdvertised, Mig: staticMigAdvertised}},
+		},
+		"profile with vfio probes VFIO": {
+			driverConfig: &DriverConfig{Resources: pluginconfigapi.GpuResourceConfig{FullGPU: gpuAdvertised, Vfio: vfioAdvertised}},
+			wantProbe:    true,
+		},
+		"no profile probes VFIO": {
+			wantProbe: true,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			setVfioTestFeatureGate(t, featuregates.PassthroughSupport, true)
+			setVfioTestFeatureGate(t, featuregates.DynamicMIG, false)
+			setVfioTestFeatureGate(t, featuregates.MPSSupport, false)
+			setVfioTestFeatureGate(t, featuregates.TimeSlicingSettings, false)
+			gpuInfo := &GpuInfo{minor: 0, UUID: "GPU-0000", pciBusID: "0000:01:00.0", vfioEnabled: true}
+			state, claimRef := newPreparedGpuClaimTestState(t, gpuInfo, tc.driverConfig)
+			pci := &nvpci.InterfaceMock{GetGPUsFunc: func() ([]*nvpci.NvidiaPCIDevice, error) {
+				return nil, fmt.Errorf("vfio probe failed")
+			}}
+			state.nvdevlib = &deviceLib{vfioEnabled: true, nvpci: pci}
+
+			_, err := state.Unprepare(context.Background(), claimRef)
+
+			updated, cpErr := state.getCheckpoint(context.Background())
+			require.NoError(t, cpErr)
+			if tc.wantProbe {
+				require.ErrorContains(t, err, "vfio probe failed")
+				require.Len(t, pci.GetGPUsCalls(), 1)
+				require.Contains(t, updated.V2.PreparedClaims, string(claimRef.UID))
+				return
+			}
+			require.NoError(t, err)
+			require.Empty(t, pci.GetGPUsCalls())
+			require.NotContains(t, updated.V2.PreparedClaims, string(claimRef.UID))
+		})
+	}
+}
+
+func TestUnprepareDeactivatesFabricPartitionOfGpuExcludedByDriverConfig(t *testing.T) {
+	tests := map[string]struct {
+		advertisement pluginconfigapi.GpuResourceConfig
+	}{
+		"GPU excluded by profile": {
+			advertisement: pluginconfigapi.GpuResourceConfig{Mig: staticMigAdvertised},
+		},
+		"GPU advertised by profile": {
+			advertisement: pluginconfigapi.GpuResourceConfig{FullGPU: gpuAdvertised},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			setVfioTestFeatureGate(t, featuregates.FabricManagerPartitioning, true)
+			setVfioTestFeatureGate(t, featuregates.PassthroughSupport, false)
+			setVfioTestFeatureGate(t, featuregates.DynamicMIG, false)
+			setVfioTestFeatureGate(t, featuregates.MPSSupport, false)
+			setVfioTestFeatureGate(t, featuregates.TimeSlicingSettings, false)
+			gpuInfo := &GpuInfo{minor: 0, UUID: "GPU-0000", pciBusID: "0000:01:00.0", gpuModuleID: 1}
+			state, claimRef := newPreparedGpuClaimTestState(t, gpuInfo, &DriverConfig{Resources: tc.advertisement})
+			fmClient := &testFMClient{
+				partitions: []fabricmanager.Partition{
+					{ID: 1, IsActive: true, GPUs: []fabricmanager.PartitionGPU{{PhysicalID: 1, UUID: gpuInfo.UUID}}},
+				},
+			}
+			fmManager, err := fabricmanager.Open(fmClient)
+			require.NoError(t, err)
+			state.fmManager = fmManager
+			state.nvdevlib = newFakePersistenceSMI(t, 0).lib
+
+			_, err = state.Unprepare(context.Background(), claimRef)
+
+			require.NoError(t, err)
+			require.Equal(t, []int{1}, fmClient.deactivatedIDs)
+		})
+	}
+}
 
 func TestValidateNoOverlappingPreparedDevices(t *testing.T) {
 	perGPU := &PerGPUAllocatableDevices{
@@ -137,6 +357,7 @@ func TestGetAllocatableDevicesForClaim(t *testing.T) {
 	gpu0 := &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000"}}
 	vfio1 := &AllocatableDevice{Vfio: &VfioDeviceInfo{UUID: "VFIO-0001"}}
 	mig2 := &AllocatableDevice{MigDynamic: &MigSpec{Parent: &GpuInfo{UUID: "GPU-0002"}}}
+	gpu3 := &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0003"}}
 	claimStatus := func(results ...resourceapi.DeviceRequestAllocationResult) resourceapi.ResourceClaimStatus {
 		return resourceapi.ResourceClaimStatus{
 			Allocation: &resourceapi.AllocationResult{
@@ -157,6 +378,7 @@ func TestGetAllocatableDevicesForClaim(t *testing.T) {
 					"mig-2": mig2,
 				},
 			},
+			unprepareOnlyDevices: AllocatableDevices{"gpu-3": gpu3},
 		},
 	}
 
@@ -200,6 +422,15 @@ func TestGetAllocatableDevicesForClaim(t *testing.T) {
 			),
 			want: AllocatableDevices{
 				"mig-2": mig2,
+			},
+		},
+		{
+			name: "returns unprepare-only device",
+			status: claimStatus(
+				resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Device: "gpu-3"},
+			),
+			want: AllocatableDevices{
+				"gpu-3": gpu3,
 			},
 		},
 		{
@@ -875,10 +1106,59 @@ func TestNormalizeAndValidateConfig(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestGetOpaqueDeviceConfigs(t *testing.T) {
+	tests := map[string]struct {
+		kind     string
+		requests []string
+		wantType runtime.Object
+		wantErr  string
+	}{
+		"gpu config":         {kind: "GpuConfig", wantType: &configapi.GpuConfig{}},
+		"mig device config":  {kind: "MigDeviceConfig", wantType: &configapi.MigDeviceConfig{}},
+		"vfio device config": {kind: "VfioDeviceConfig", wantType: &configapi.VfioDeviceConfig{}},
+		"local IPC config":   {kind: "LocalIPCConfig", wantType: &configapi.LocalIPCConfig{}},
+		"compute domain channel config without requests": {
+			kind:    "ComputeDomainChannelConfig",
+			wantErr: "unsupported config type *v1beta1.ComputeDomainChannelConfig",
+		},
+		"compute domain daemon config with requests": {
+			kind:     "ComputeDomainDaemonConfig",
+			requests: []string{"gpu"},
+			wantErr:  "unsupported config type *v1beta1.ComputeDomainDaemonConfig",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			configs := []resourceapi.DeviceAllocationConfiguration{{
+				Source:   resourceapi.AllocationConfigSourceClaim,
+				Requests: tc.requests,
+				DeviceConfiguration: resourceapi.DeviceConfiguration{
+					Opaque: &resourceapi.OpaqueDeviceConfiguration{
+						Driver: DriverName,
+						Parameters: runtime.RawExtension{
+							Raw: []byte(fmt.Sprintf(`{"apiVersion":"resource.nvidia.com/v1beta1","kind":%q}`, tc.kind)),
+						},
+					},
+				},
+			}}
+
+			got, err := GetOpaqueDeviceConfigs(configapi.StrictDecoder, DriverName, configs)
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			require.IsType(t, tc.wantType, got[0].Config)
+		})
+	}
+}
+
 // Prepare() checkpoints the claim status whole, so a mixed-driver claim leaves
 // results here that this driver did not place.
 func TestRollbackPartiallyPreparedMIGDevicesIgnoresOtherDrivers(t *testing.T) {
-	enableDynamicMIGForTest(t)
 
 	const ownedMIG = "gpu-0-mig-1g10gb-19-0"
 	parent := &GpuInfo{UUID: "GPU-0", minor: 0, pciBusID: "0000:01:00.0"}
@@ -895,6 +1175,7 @@ func TestRollbackPartiallyPreparedMIGDevicesIgnoresOtherDrivers(t *testing.T) {
 			deviceGetHandleByUUIDFunc: func(string) (nvml.Device, nvml.Return) { return gpu, nvml.SUCCESS },
 		}
 		state := &DeviceState{nvdevlib: &deviceLib{
+			dynamicMIG:        true,
 			nvmllib:           nvmllib,
 			gpuInfosByUUID:    map[string]*GpuInfo{parent.UUID: parent},
 			gpuUUIDbyPCIBusID: map[PCIBusID]string{parent.pciBusID: parent.UUID},
@@ -976,7 +1257,7 @@ func TestRollbackPartiallyPreparedMIGDevicesIgnoresOtherDrivers(t *testing.T) {
 
 // The startup keep-list, walked over a GPU that holds one MIG device.
 func TestDestroyUnknownMIGDevicesIgnoresOtherDrivers(t *testing.T) {
-	enableDynamicMIGForTest(t)
+	setVfioTestFeatureGate(t, featuregates.DynamicMIG, true)
 
 	const live = "gpu-0-mig-1g5gb-19-2"
 
@@ -1024,6 +1305,7 @@ func TestDestroyUnknownMIGDevicesIgnoresOtherDrivers(t *testing.T) {
 			state.nvdevlib = &deviceLib{
 				Interface:       fakeNVMLDeviceLib{device: fakeNVDevice{uuid: parent.UUID, migEnabled: true}},
 				nvmllib:         &mockNVMLLibrary{},
+				dynamicMIG:      true,
 				gpuInfosByUUID:  map[string]*GpuInfo{parent.UUID: parent},
 				devhandleByUUID: map[string]nvml.Device{parent.UUID: gpu},
 			}
@@ -1043,7 +1325,7 @@ func TestDestroyUnknownMIGDevicesIgnoresOtherDrivers(t *testing.T) {
 // holds whatever it was prepared with, so nothing may be torn down on its
 // behalf until that can be told apart from holding nothing.
 func TestCheckpointedClaimThatCannotBeAccountedFor(t *testing.T) {
-	enableDynamicMIGForTest(t)
+	setVfioTestFeatureGate(t, featuregates.DynamicMIG, true)
 
 	const owned = "gpu-0-mig-1g10gb-19-0"
 	preparedWith := func(name DeviceName) PreparedDevices {
@@ -1063,7 +1345,8 @@ func TestCheckpointedClaimThatCannotBeAccountedFor(t *testing.T) {
 			return nil, nvml.ERROR_NOT_FOUND
 		}}
 		return &DeviceState{nvdevlib: &deviceLib{
-			nvmllib: nvmllib,
+			nvmllib:    nvmllib,
+			dynamicMIG: true,
 			gpuInfosByUUID: map[string]*GpuInfo{
 				"GPU-0": {UUID: "GPU-0", minor: 0, pciBusID: "0000:01:00.0"},
 				"GPU-1": {UUID: "GPU-1", minor: 1, pciBusID: "0000:02:00.0"},
@@ -1078,7 +1361,7 @@ func TestCheckpointedClaimThatCannotBeAccountedFor(t *testing.T) {
 		state := newCleanupTestDeviceState(t, &Checkpoint{V2: &CheckpointV2{
 			PreparedClaims: completed(PreparedClaim{}),
 		}})
-		state.nvdevlib = &deviceLib{Interface: fakeNVMLDeviceLib{visited: &visited}}
+		state.nvdevlib = &deviceLib{Interface: fakeNVMLDeviceLib{visited: &visited}, dynamicMIG: true}
 
 		state.DestroyUnknownMIGDevices(t.Context())
 
@@ -1126,7 +1409,7 @@ func TestCheckpointedClaimThatCannotBeAccountedFor(t *testing.T) {
 				{Devices: PreparedDeviceList{newPreparedMigDevice(owned, "MIG-0000"), {}, {Mig: &PreparedMigDevice{}}}},
 			}}),
 		}})
-		state.nvdevlib = &deviceLib{Interface: fakeNVMLDeviceLib{visited: &visited}}
+		state.nvdevlib = &deviceLib{Interface: fakeNVMLDeviceLib{visited: &visited}, dynamicMIG: true}
 
 		require.NotPanics(t, func() { state.DestroyUnknownMIGDevices(t.Context()) })
 		require.Zero(t, visited, "a claim we still cannot read MUST NOT reach the device walk")
@@ -1138,7 +1421,7 @@ func TestCheckpointedClaimThatCannotBeAccountedFor(t *testing.T) {
 		state := newCleanupTestDeviceState(t, &Checkpoint{V2: &CheckpointV2{
 			PreparedClaims: completed(PreparedClaim{PreparedDevices: preparedWith(owned)}),
 		}})
-		state.nvdevlib = &deviceLib{Interface: fakeNVMLDeviceLib{visited: &visited}}
+		state.nvdevlib = &deviceLib{Interface: fakeNVMLDeviceLib{visited: &visited}, dynamicMIG: true}
 
 		state.DestroyUnknownMIGDevices(t.Context())
 

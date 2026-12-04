@@ -17,6 +17,8 @@ limitations under the License.
 package main
 
 import (
+	"maps"
+	"slices"
 	"testing"
 
 	nvdev "github.com/NVIDIA/go-nvlib/pkg/nvlib/device"
@@ -25,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	resourceapi "k8s.io/api/resource/v1"
 
+	pluginconfigapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/config/v1alpha1"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 )
 
@@ -234,7 +237,6 @@ func TestUUIDsSortedAcrossTypes(t *testing.T) {
 
 func TestMigDeviceUUIDs(t *testing.T) {
 	t.Run("static only, sorted", func(t *testing.T) {
-		setDynamicMIG(t, false)
 		devices := AllocatableDevices{
 			"gpu-0": {Gpu: &GpuInfo{UUID: "GPU-excluded"}},
 			"mig-1": {MigStatic: &MigDeviceInfo{UUID: "MIG-bbb"}},
@@ -244,9 +246,14 @@ func TestMigDeviceUUIDs(t *testing.T) {
 		assert.Equal(t, []string{"MIG-aaa", "MIG-bbb"}, devices.MigDeviceUUIDs())
 	})
 
-	t.Run("panics when DynamicMIG enabled", func(t *testing.T) {
+	t.Run("static MIG UUIDs do not depend on the DynamicMIG gate", func(t *testing.T) {
 		setDynamicMIG(t, true)
 		devices := AllocatableDevices{"mig-0": {MigStatic: &MigDeviceInfo{UUID: "MIG-aaa"}}}
+		assert.Equal(t, []string{"MIG-aaa"}, devices.MigDeviceUUIDs())
+	})
+
+	t.Run("panics for a dynamic MIG device", func(t *testing.T) {
+		devices := AllocatableDevices{"gpu-0-mig-1g10gb-19-0": {MigDynamic: &MigSpec{}}}
 		require.Panics(t, func() { _ = devices.MigDeviceUUIDs() })
 	})
 }
@@ -288,6 +295,72 @@ func TestPerGPUAddAllocatableDevice(t *testing.T) {
 	require.NotNil(t, got)
 	assert.Equal(t, "GPU-d", got.UUID())
 	assert.Nil(t, p.GetAllocatableDevice("does-not-exist"))
+}
+
+func TestPerGPUApplyDriverConfig(t *testing.T) {
+	const bus0, bus1 = "0000:01:00.0", "0000:02:00.0"
+	newInventory := func() *PerGPUAllocatableDevices {
+		return &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{
+			bus0: {
+				"gpu-0":      {Gpu: &GpuInfo{minor: 0, UUID: "GPU-0", pciBusID: bus0}},
+				"gpu-vfio-0": {Vfio: &VfioDeviceInfo{index: 0, UUID: "VF-0", PciBusID: bus0}},
+			},
+			bus1: {
+				"gpu-1-mig-1g5gb-19-0": {MigStatic: &MigDeviceInfo{Profile: "1g.5gb", ParentMinor: 1, GiProfileID: 19}},
+			},
+		}}
+	}
+
+	tests := map[string]struct {
+		advertisement  pluginconfigapi.GpuResourceConfig
+		wantAdvertised []DeviceName
+		wantExcluded   []DeviceName
+		wantDroppedBus PCIBusID
+	}{
+		"full GPU only": {
+			advertisement:  pluginconfigapi.GpuResourceConfig{FullGPU: gpuAdvertised},
+			wantAdvertised: []DeviceName{"gpu-0"},
+			wantExcluded:   []DeviceName{"gpu-vfio-0", "gpu-1-mig-1g5gb-19-0"},
+			wantDroppedBus: bus1,
+		},
+		"VFIO only": {
+			advertisement:  pluginconfigapi.GpuResourceConfig{Vfio: vfioAdvertised},
+			wantAdvertised: []DeviceName{"gpu-vfio-0"},
+			wantExcluded:   []DeviceName{"gpu-0", "gpu-1-mig-1g5gb-19-0"},
+			wantDroppedBus: bus1,
+		},
+		"MIG only": {
+			advertisement:  pluginconfigapi.GpuResourceConfig{Mig: staticMigAdvertised},
+			wantAdvertised: []DeviceName{"gpu-1-mig-1g5gb-19-0"},
+			wantExcluded:   []DeviceName{"gpu-0", "gpu-vfio-0"},
+			wantDroppedBus: bus0,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			p := newInventory()
+			p.ApplyDriverConfig(&DriverConfig{Resources: tc.advertisement})
+
+			assert.ElementsMatch(t, tc.wantAdvertised, slices.Collect(maps.Keys(p.GetAllDevices())))
+			assert.NotContains(t, p.allocatablesMap, tc.wantDroppedBus)
+			for _, name := range tc.wantExcluded {
+				assert.Nil(t, p.GetAllocatableDevice(name), name)
+				assert.NotNil(t, p.GetFilteredDevice(name), name)
+				assert.NotNil(t, p.GetDeviceForUnprepare(name), name)
+			}
+
+			// VFIO Unprepare rediscovers the parent GPU after startup.
+			rediscovered := &AllocatableDevice{Gpu: &GpuInfo{minor: 0, UUID: "GPU-0", pciBusID: bus0}}
+			require.NoError(t, p.AddAllocatableDevice(rediscovered))
+			if tc.advertisement.FullGPU.Enabled {
+				assert.Same(t, rediscovered, p.GetAllocatableDevice("gpu-0"))
+			} else {
+				assert.Nil(t, p.GetAllocatableDevice("gpu-0"))
+				assert.Same(t, rediscovered, p.GetFilteredDevice("gpu-0"))
+			}
+		})
+	}
 }
 
 func TestPerGPUGetAllDevicesMerges(t *testing.T) {

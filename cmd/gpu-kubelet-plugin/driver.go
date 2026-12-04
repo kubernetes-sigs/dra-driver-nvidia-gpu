@@ -86,14 +86,14 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 
 	useSplitSlices := false
 
-	if featuregates.Enabled(featuregates.DynamicMIG) {
+	if state.dynamicMIG() {
 		if !state.IsMigCapable() {
-			klog.Warningf("DynamicMIG enabled but no MIG capable GPU found on this node; falling back to legacy Full GPU support")
+			klog.Warningf("Dynamic MIG mode selected but no MIG capable GPU found on this node; falling back to legacy Full GPU support")
 		} else {
 			// Could be done in NewDeviceState, but I want to make sure that the
 			// checkpoint machinery is ready to use -- that's more obvious here.
 			//
-			// Generally, when `featuregates.DynamicMIG` is enabled, we have to make
+			// Generally, in dynamic MIG mode, we have to make
 			// difficult but good decisions about incarnated MIG devices found
 			// during program startup. We could
 			//
@@ -235,7 +235,7 @@ func (d *driver) GenerateDriverResources(nodeName string) resourceslice.DriverRe
 	return d.generateCombinedResourceSlices(nodeName)
 }
 
-// generateSplitResourceSlices generates ResourceSlices for DynamicMIG for k8s 1.35+.
+// generateSplitResourceSlices generates ResourceSlices in dynamic MIG mode for k8s 1.35+.
 // Creates G+1 resource slices for G physical GPUs:
 // - One slice with all SharedCounters (one counter set per GPU).
 // - For each GPU, one slice with devices only (full GPU + MIG partitions).
@@ -292,7 +292,7 @@ func (d *driver) generateSplitResourceSlices(nodeName string) resourceslice.Driv
 	}
 }
 
-// generateCombinedResourceSlices generates ResourceSlices for DynamicMIG for k8s 1.34.
+// generateCombinedResourceSlices generates ResourceSlices in dynamic MIG mode for k8s 1.34.
 // Creates G resource slices for G physical GPUs, each containing both,
 // SharedCounters and Devices.
 func (d *driver) generateCombinedResourceSlices(nodeName string) resourceslice.DriverResources {
@@ -357,7 +357,7 @@ func (d *driver) Shutdown() error {
 	}
 
 	// Shut down long-lived NVML session.
-	if featuregates.Enabled(featuregates.DynamicMIG) {
+	if d.state.dynamicMIG() {
 		d.state.nvdevlib.alwaysShutdown()
 	}
 
@@ -489,7 +489,7 @@ func (d *driver) nodeUnprepareResource(ctx context.Context, claimRef kubeletplug
 	}
 
 	if featuregates.Enabled(featuregates.PassthroughSupport) ||
-		(featuregates.Enabled(featuregates.DynamicMIG) &&
+		(d.state.dynamicMIG() &&
 			featuregates.Enabled(featuregates.NVMLDeviceHealthCheck) &&
 			taintRemovedRepublish) {
 		// Re-advertise updated resourceslice after unpreparing devices
@@ -506,7 +506,7 @@ func (d *driver) nodeUnprepareResource(ctx context.Context, claimRef kubeletplug
 
 func (d *driver) publishResources(ctx context.Context, config *Config) error {
 
-	if featuregates.Enabled(featuregates.DynamicMIG) {
+	if d.state.dynamicMIG() {
 		// From KEP 4815: "we will add client-side validation in the
 		// ResourceSlice controller helper, so that any errors in the
 		// ResourceSlices will be caught before they even are applied to the
@@ -514,7 +514,7 @@ func (d *driver) publishResources(ctx context.Context, config *Config) error {
 		//
 		// TODO: implement error handler for bad slices:
 		// https://github.com/kubernetes/kubernetes/commit/a171795e313ee9f407fef4897c1a1e2052120991
-		klog.V(4).Infof("featuregates.DynamicMIG enabled: construct ResourceSlice objects according to KEP 4815 (partitionable devices)")
+		klog.V(4).Infof("Dynamic MIG mode: construct ResourceSlice objects according to KEP 4815 (partitionable devices)")
 		d.state.RLockTaints()
 		resources := d.GenerateDriverResources(config.flags.nodeName)
 		d.state.RUnlockTaints()

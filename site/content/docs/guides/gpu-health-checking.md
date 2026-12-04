@@ -30,7 +30,10 @@ surfaces it in the pod status.
 | `NVMLDeviceHealthCheck` | `false` | Alpha | v0.4.0 |
 
 `NVMLDeviceHealthCheck` is mutually exclusive with the `PassthroughSupport`
-feature gate.
+feature gate. It works with static and dynamic MIG: the driver maps each MIG
+health event to a device using the node's effective MIG mode, which is the
+`mig.mode` of the node's profile or `resources.gpus.advertisement`, or the
+`DynamicMIG` default when neither is set.
 Refer to the [feature gate constraints](../reference/feature-gates/#constraints) documentation for more details.
 
 ## Prerequisites

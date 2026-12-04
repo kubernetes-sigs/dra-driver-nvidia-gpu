@@ -148,14 +148,17 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 	devRoot := driver.DevRoot
 	klog.Infof("Using devRoot=%v", devRoot)
 
-	nvdevlib, err := newDeviceLib(driver, config.flags.hostRoot)
+	nvdevlib, err := newDeviceLib(driver, config.flags.hostRoot, config.driverConfig.dynamicMIG())
 	if err != nil {
 		return nil, fmt.Errorf("failed to create device library: %w", err)
 	}
 
-	perGPUAllocatable, err := nvdevlib.enumerateAllPossibleDevices()
+	perGPUAllocatable, err := nvdevlib.enumerateAllPossibleDevices(config.driverConfig)
 	if err != nil {
 		return nil, fmt.Errorf("error enumerating all possible devices: %w", err)
+	}
+	if config.driverConfig != nil {
+		perGPUAllocatable.ApplyDriverConfig(config.driverConfig)
 	}
 
 	hostDriverRoot := config.flags.hostDriverRoot
@@ -369,6 +372,12 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 		klog.V(4).Infof("Claim %s already in PrepareStarted state: attempt rollback before new prepare", ResourceClaimToString(claim))
 		if err := s.rollbackPartiallyPreparedClaim(ctx, claimUID, preparedClaim, cp); err != nil {
 			return nil, fmt.Errorf("failed to roll back partially prepared claim %s: %w", PreparedClaimToString(&preparedClaim, claimUID), err)
+		}
+	}
+
+	if s.config.driverConfig != nil {
+		if err := s.validateAllocatedDevicesAvailable(claim); err != nil {
+			return nil, err
 		}
 	}
 
@@ -586,7 +595,7 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 	// TODO: Remove this once partitionable device support is introduced for vfio devices.
 	if featuregates.Enabled(featuregates.PassthroughSupport) && s.nvdevlib.IsVfioEnabled() {
 		for _, device := range pc.PreparedDevices.GetDevices() {
-			allocatableDevice := s.perGPUAllocatable.GetAllocatableDevice(device.DeviceName)
+			allocatableDevice := s.perGPUAllocatable.GetDeviceForUnprepare(device.DeviceName)
 			if allocatableDevice == nil {
 				klog.Warningf("allocatable not found for device: %v", device.DeviceName)
 				continue
@@ -659,8 +668,8 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 // Note: We do not attempt rollback of VFIO devices during Prepare() as its
 // device configuration is idempotent.
 func (s *DeviceState) rollbackPartiallyPreparedClaim(ctx context.Context, cuid string, pc PreparedClaim, checkpoint *Checkpoint) error {
-	// Attempt rollback of MIG devices if DynamicMIG is enabled.
-	if featuregates.Enabled(featuregates.DynamicMIG) {
+	// Attempt rollback of MIG devices in dynamic MIG mode.
+	if s.dynamicMIG() {
 		allocDevsForClaim := s.getAllocatableDevicesForClaim(cuid, pc)
 		migDevices := allocDevsForClaim.GetMigDynamicDevices()
 		if len(migDevices) > 0 {
@@ -690,8 +699,8 @@ func (s *DeviceState) rollbackPartiallyPreparedClaim(ctx context.Context, cuid s
 func (s *DeviceState) unpreparePartiallyPreparedClaim(ctx context.Context, cuid string, pc PreparedClaim, checkpoint *Checkpoint) error {
 	allocDevsForClaim := s.getAllocatableDevicesForClaim(cuid, pc)
 
-	// Attempt rollback of MIG devices if DynamicMIG is enabled.
-	if featuregates.Enabled(featuregates.DynamicMIG) {
+	// Attempt rollback of MIG devices in dynamic MIG mode.
+	if s.dynamicMIG() {
 		migDevices := allocDevsForClaim.GetMigDynamicDevices()
 		if len(migDevices) > 0 {
 			klog.V(2).Infof("unprepare: MIG rollback for partially prepared claim %s (devices: %d)", PreparedClaimToString(&pc, cuid), len(migDevices))
@@ -744,7 +753,7 @@ func (s *DeviceState) getAllocatableDevicesForClaim(claimUID string, pc Prepared
 		if r.Driver != DriverName {
 			continue
 		}
-		device := s.perGPUAllocatable.GetAllocatableDevice(r.Device)
+		device := s.perGPUAllocatable.GetDeviceForUnprepare(r.Device)
 		if device == nil {
 			// The allocatable may legitimately be absent, e.g. the sibling
 			// GPU was already rediscovered by a previous rollback attempt.
@@ -798,7 +807,7 @@ func (s *DeviceState) rollbackPartiallyPreparedMIGDevices(ctx context.Context, c
 		return nil
 	}
 
-	// When DynamicMIG is enabled, try to identify an orphaned MIG device
+	// In dynamic MIG mode, try to identify an orphaned MIG device
 	// corresponding to `pc`. To that end, inspect which currently (completely)
 	// prepared claims use which devices.
 	completedClaims := make(PreparedClaimsByUIDV2)
@@ -822,7 +831,7 @@ func (s *DeviceState) rollbackPartiallyPreparedMIGDevices(ctx context.Context, c
 			continue
 		}
 
-		klog.V(1).Infof("Device %s is a MIG device, DynamicMIG mode: deleteMigDevIfExistsAndNotUsedByCompletedClaim()", devname)
+		klog.V(1).Infof("Device %s is a MIG device, dynamic MIG mode: deleteMigDevIfExistsAndNotUsedByCompletedClaim()", devname)
 		if err := s.deleteMigDevIfExistsAndNotUsedByCompletedClaim(ms, devname, completedClaims); err != nil {
 			return fmt.Errorf("failed to delete unused MIG device %s (deleteMigDevIfExistsAndNotUsedByCompletedClaim): %w", devname, err)
 		}
@@ -1227,7 +1236,10 @@ func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, dev
 			case GpuDeviceType:
 				klog.V(4).Infof("Unprepare: regular GPU: noop (GPU %s)", device.Gpu.Info.String())
 			case PreparedMigDeviceType:
-				if featuregates.Enabled(featuregates.DynamicMIG) {
+				// The checkpoint does not record which implementation
+				// prepared a MIG device, so the node's current mode decides.
+				// A MIG mode change therefore requires a drained node.
+				if s.dynamicMIG() {
 					mig := device.Mig.Concrete
 					if isConsumableSharesEnabled(s.config) && isMigDeviceInUseByOtherClaims(checkpoint, claimUID, mig.MigUUID, device.Mig.Device.DeviceName) {
 						klog.V(4).Infof("Unprepare: dynamic MIG device '%s' still in use by other claims, skipping deletion", mig.MigUUID)
@@ -1302,7 +1314,7 @@ func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, dev
 // gpuModuleID resolved from NVML now that the GPU is visible again.
 func (s *DeviceState) unprepareVfioDevices(ctx context.Context, devices PreparedDeviceList) error {
 	for _, device := range devices {
-		vfioAllocatable := s.perGPUAllocatable.GetAllocatableDevice(device.Vfio.Device.DeviceName)
+		vfioAllocatable := s.perGPUAllocatable.GetDeviceForUnprepare(device.Vfio.Device.DeviceName)
 		if vfioAllocatable == nil {
 			return fmt.Errorf("allocatable not found for vfio device %q", device.Vfio.Device.DeviceName)
 		}
@@ -1323,7 +1335,9 @@ func (s *DeviceState) unprepareVfioDevices(ctx context.Context, devices Prepared
 func (s *DeviceState) discoverSiblingAllocatables(device *AllocatableDevice) error {
 	switch device.Type() {
 	case GpuDeviceType:
-		if !featuregates.Enabled(featuregates.PassthroughSupport) || !s.nvdevlib.IsVfioEnabled() || !device.Gpu.vfioEnabled {
+		// A profile that excludes vfio must not fail GPU teardown on VFIO probing.
+		if !featuregates.Enabled(featuregates.PassthroughSupport) || !s.nvdevlib.IsVfioEnabled() || !device.Gpu.vfioEnabled ||
+			!s.config.driverConfig.advertises(VfioDeviceType) {
 			return nil
 		}
 		vfioAllocatable, err := s.nvdevlib.discoverVfioDevice(device.Gpu)
@@ -1476,11 +1490,11 @@ func (s *DeviceState) applySharingConfig(ctx context.Context, config configapi.S
 		if isConsumableSharesEnabled(s.config) {
 			return nil, fmt.Errorf("MPS sharing is not supported when consumable shares is enabled")
 		}
-		if featuregates.Enabled(featuregates.DynamicMIG) {
+		if s.dynamicMIG() {
 			// TODO: create MIG device first, get its UUID, and then enable MPS
 			// for that device -- probably based on a `PreparedDevicesList`, and
 			// not based on `AllocatableDevices`.
-			return nil, fmt.Errorf("MPS is not yet supported when using featureGates.DynamicMIG=true")
+			return nil, fmt.Errorf("MPS is not yet supported on nodes that use dynamic MIG")
 		}
 		mpsc, err := config.GetMpsConfig()
 		if err != nil {
@@ -1569,7 +1583,7 @@ func (s *DeviceState) gpuInfosFromPreparedClaim(results []resourceapi.DeviceRequ
 		if r.Driver != DriverName {
 			continue
 		}
-		device := s.perGPUAllocatable.GetAllocatableDevice(r.Device)
+		device := s.perGPUAllocatable.GetDeviceForUnprepare(r.Device)
 		if device == nil {
 			klog.Warningf("allocatable not found for device %q", r.Device)
 			continue
@@ -1753,6 +1767,11 @@ func GetOpaqueDeviceConfigs(
 		if err != nil {
 			return nil, fmt.Errorf("error decoding config parameters: %w", err)
 		}
+		switch decodedConfig.(type) {
+		case *configapi.GpuConfig, *configapi.MigDeviceConfig, *configapi.VfioDeviceConfig, *configapi.LocalIPCConfig:
+		default:
+			return nil, fmt.Errorf("unsupported config type %T", decodedConfig)
+		}
 
 		resultConfig := &OpaqueDeviceConfig{
 			Requests: config.Requests,
@@ -1763,6 +1782,23 @@ func GetOpaqueDeviceConfigs(
 	}
 
 	return resultConfigs, nil
+}
+
+// validateAllocatedDevicesAvailable rejects only devices known to have been
+// filtered by the profile; other missing devices follow the existing Prepare path.
+func (s *DeviceState) validateAllocatedDevicesAvailable(claim *resourceapi.ResourceClaim) error {
+	if claim.Status.Allocation == nil {
+		return nil
+	}
+	for _, result := range claim.Status.Allocation.Devices.Results {
+		if result.Driver != DriverName ||
+			s.perGPUAllocatable.GetAllocatableDevice(result.Device) != nil ||
+			s.perGPUAllocatable.GetFilteredDevice(result.Device) == nil {
+			continue
+		}
+		return fmt.Errorf("allocated device %q is excluded by the advertisement selected for this node", result.Device)
+	}
+	return nil
 }
 
 // requestedNonAdminDevices returns the set of device names requested by the claim,
@@ -2160,7 +2196,7 @@ func (s *DeviceState) notifyTaintsChanged() {
 }
 
 // Returns false on nodes where GPU hardware is not MIG capable (L4/Ada,T4/Turing)
-// Used by the driver at startup to gate the DynamicMIG-specific code paths.
+// Used by the driver at startup to gate the dynamic MIG code paths.
 func (s *DeviceState) IsMigCapable() bool {
 	for _, gpu := range s.nvdevlib.gpuInfosByUUID {
 		if gpu.migCapable {
@@ -2168,6 +2204,17 @@ func (s *DeviceState) IsMigCapable() bool {
 		}
 	}
 	return false
+}
+
+// dynamicMIG reports whether this node uses the dynamic MIG implementation,
+// as selected by its effective MIG mode. Without a runtime config, the
+// gate-derived default applies.
+func (s *DeviceState) dynamicMIG() bool {
+	var driverConfig *DriverConfig
+	if s.config != nil {
+		driverConfig = s.config.driverConfig
+	}
+	return driverConfig.dynamicMIG()
 }
 
 func isAdminAccess(results []resourceapi.DeviceRequestAllocationResult) bool {

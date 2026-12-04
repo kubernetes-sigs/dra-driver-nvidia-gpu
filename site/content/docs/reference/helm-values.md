@@ -44,6 +44,164 @@ Disable a plugin you do not need with no impact on the other:
 
 When GPU allocation is enabled, the chart also creates DeviceClass resources for full GPUs, MIG slices, and VFIO passthrough. Individual device types still require the appropriate hardware and [feature gates](feature-gates/).
 
+## GPU availability profiles
+
+| Value | Default | Description |
+|---|---|---|
+| `resources.gpus.advertisement` | `{}` | Release-wide device types the GPU kubelet plugin publishes. The chart passes it to the plugin as the `FULL_GPU`, `MIG_MODE`, and `VFIO` environment variables, equivalent to the `--full-gpu`, `--mig-mode`, and `--vfio` flags. Set `gpu.enabled`, `mig.mode` (`none`, `static`, or `dynamic`), and `vfio.enabled`; omitted types are not advertised. Empty keeps publication derived from feature gates. |
+| `gpuDriverConfig.default` | `""` | Profile selected when a node has no `resource.nvidia.com/kubelet-plugin.config` label. Leave it empty only if every GPU node is labeled: with profiles configured, a node that selects no profile fails plugin startup instead of using `resources.gpus.advertisement`. Requires `gpuDriverConfig.map` or `gpuDriverConfig.existingConfigMap`; with `map`, the name must be a key of `map`. |
+| `gpuDriverConfig.map` | `{}` | Inline profiles; the chart creates the profile ConfigMap from them. Each key is a profile name and each value a `KubeletPluginConfig` (`config.resource.nvidia.com/v1alpha1`) YAML document that sets `gpu.resources.fullGpu.enabled`, `gpu.resources.mig.mode`, and `gpu.resources.vfio.enabled`; omitted types are not advertised. Mutually exclusive with `existingConfigMap`. |
+| `gpuDriverConfig.existingConfigMap` | `""` | Name of a profile ConfigMap in the release namespace that is managed outside the chart, for example through GitOps. Mutually exclusive with `map`. |
+
+Publication is decided once at plugin startup, in this order:
+
+1. If profiles are configured through `map` or `existingConfigMap`, the
+   profile selected by the node label, or else by `gpuDriverConfig.default`, is
+   used. A node that selects no profile fails plugin startup;
+   `resources.gpus.advertisement` is never a fallback for it.
+2. Without configured profiles, `resources.gpus.advertisement` is used.
+3. If that is empty too, every device type the feature gates allow is
+   published.
+
+A configured profile ConfigMap is authoritative and is mounted as a required
+volume. If it is missing, the plugin pod does not start. If it has no profiles,
+or the node selects none, or it lacks the selected profile, or that profile is
+invalid (including duplicate keys), the plugin fails at startup.
+When Helm can look up cluster state (`helm install`, `helm upgrade`, and
+`--dry-run=server`), the chart also rejects an `existingConfigMap` that is
+missing, has no profiles, or lacks `gpuDriverConfig.default`, and rejects
+every upgrade of a release installed by chart 0.5 or older unless `map` or
+`existingConfigMap` is set. See [Upgrade from v0.5.x to v0.6.0](../upgrade.md#upgrade-from-v05x-to-v060).
+Live rendering requires lookup RBAC: install reads only the preexisting
+cluster-scoped `Namespace/default` sentinel, while upgrade reads the release
+marker after that sentinel succeeds. Forbidden lookups and API errors fail
+rendering. True offline/client rendering returns empty, skips live checks, and
+does not create a release marker.
+
+Only the advertisement a node actually uses is validated, so a selected profile
+overrides a release-wide default that would be invalid on that node. It must
+enable at least one type with a known `mig.mode`, `vfio.enabled: true` requires
+`PassthroughSupport`, and `mig.mode: dynamic` cannot be combined with VFIO. An
+invalid effective advertisement fails plugin startup.
+
+The effective `mig.mode` selects the MIG implementation on the node regardless
+of the `DynamicMIG` feature gate: a `static` profile stays static when the gate
+is enabled, and a `dynamic` profile uses dynamic MIG when it is disabled. An
+omitted `mig` is `none`. The gate only supplies the mode on nodes without a
+profile or release-wide advertisement; there, enabling it together with
+`PassthroughSupport` fails startup. Nodes with different profiles can run
+static and dynamic MIG in the same cluster. MPS claims are rejected on dynamic
+MIG nodes. The checkpoint does not record the MIG implementation that prepared
+a claim. Do not change a selected profile or MIG mode while any claim is
+prepared: Unprepare would otherwise follow the new mode and could tear down a
+static MIG device or leak a dynamic one. Restarting the plugin after an
+undrained change does not make the transition safe.
+
+The configuration directory and the
+`resource.nvidia.com/kubelet-plugin.config` selector label are fixed
+implementation constants rather than Helm values.
+
+After deployment, the repository's read-only validator checks DaemonSet
+readiness, each node's selected profile, and published GPU ResourceSlices:
+
+```bash
+hack/validate-gpu-driver-config.sh \
+    --namespace <driver-namespace> \
+    --daemonset <kubelet-plugin-daemonset> \
+    --expect-profile <node>=<profile> \
+    --expect-device-types <node>=gpu,mig
+```
+
+The script requires `kubectl` and `jq`, accepts `--kubeconfig` and `--context`,
+and only reads cluster objects. Repeat both expectation flags for each node.
+It requires the DaemonSet generation to be observed, fully updated, Ready, and
+available; selects only a non-terminating Ready pod from its single current
+revision; verifies the selected profile against the Node and ConfigMap;
+confirms that pod logged the profile; and compares the exact `gpu`, `mig`, and
+`vfio` type set in ResourceSlices. ResourceSlice API or access errors fail the
+test. Every device published by `gpu.nvidia.com` must carry exactly one
+nonconflicting type attribute with one of those values. Run the script before
+and after a profile rollout; it does not replace draining nodes before a
+configuration change.
+
+The selected profile filters the node's allocatable inventory at startup.
+Prepare rejects a stale allocation for a filtered device type. Metadata for
+filtered full GPU devices, and for filtered static MIG devices while static MIG
+or VFIO is still published, is retained only for checkpoint-driven teardown, so
+Unprepare can complete claims prepared under an earlier profile. Excluded VFIO
+devices, and excluded MIG devices in dynamic MIG mode, are not discovered at
+all, so claims using them must be unprepared before the profile changes. A
+selection that publishes neither static MIG nor VFIO skips static MIG
+discovery, so its failures cannot block a full-GPU-only node; a GPU with MIG
+mode enabled is then not published. Static MIG teardown needs only the
+checkpoint.
+
+Profiles are resolved only at startup. Node-label and ConfigMap profile-content
+changes do not roll plugin pods automatically. Changing
+`gpuDriverConfig.default` or `resources.gpus.advertisement` through Helm changes
+the pod environment and triggers the DaemonSet's configured rollout strategy for
+all plugin pods. Drain every affected node and wait for all claims to be
+unprepared before changing either value. Any process restart re-resolves current
+Node and ConfigMap state; it cannot recover the implementation that prepared a
+MIG claim, so restarting after an undrained change remains unsafe. This
+implementation does not persist the previously applied profile or reject every
+config change while claims are active.
+A label or explicit default that names a missing or invalid profile, or an
+unlabeled node without a default while profiles are configured, prevents the
+plugin from starting, which also blocks Unprepare on that node until the
+configuration is corrected.
+
+Before changing a node label, selected profile, or release-wide advertisement,
+and before upgrading, rolling back, or downgrading the chart:
+
+1. Cordon and drain the node:
+
+   ```bash
+   kubectl cordon <node>
+   kubectl drain <node> --ignore-daemonsets --delete-emptydir-data
+   ```
+
+2. Wait for GPU ResourceClaim workloads to terminate and for their resources to
+   be unprepared. Do not proceed while the node has active prepared claims.
+3. Update the label or ConfigMap. For example:
+
+   ```bash
+   kubectl label node <node> --overwrite \
+       resource.nvidia.com/kubelet-plugin.config=passthrough
+   ```
+
+4. Find and delete the kubelet-plugin DaemonSet pod on that node so it restarts
+   with the new startup profile:
+
+   ```bash
+   kubectl -n <driver-namespace> get pods -o wide
+   kubectl -n <driver-namespace> delete pod <kubelet-plugin-pod-on-node>
+   ```
+
+   Changing `gpuDriverConfig.default` or `resources.gpus.advertisement` through
+   Helm updates the pod template and restarts all plugin pods according to the
+   DaemonSet strategy. Before making that change, cordon and drain every
+   affected node, not just one node.
+5. Verify the node's `gpu.nvidia.com` ResourceSlices advertise the expected
+   device types, then run `kubectl uncordon <node>`.
+
+Draining remains mandatory because this initial implementation has no complete
+active-claim transition guard.
+
+Profiles are decoded strictly: a field that the running release does not know
+fails plugin startup rather than being ignored. Before rolling back or
+downgrading the chart or plugin image, return the profiles to content that the
+older release accepts. The chart reverts an inline `gpuDriverConfig.map`
+together with the release; an `existingConfigMap` must be reverted by its owner
+first. A release without per-node profiles publishes every device type its
+feature gates allow, so drain the nodes before a rollback as well.
+
+If a label, profile, or release-wide advertisement changed while claims were
+still prepared, Unprepare can fail for claims on device types that the new
+configuration no longer discovers. To recover, restore the previous label,
+profile, or Helm values; restart the kubelet-plugin pod on the node; drain the
+node until its claims are unprepared; then apply the new configuration again.
+
 ## ComputeDomain IMEX
 
 | Value | Default | Description |

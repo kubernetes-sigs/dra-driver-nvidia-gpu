@@ -68,6 +68,11 @@ type Flags struct {
 	klogVerbosity                 int
 	additionalXidsToIgnore        string
 	consumableShares              string
+	defaultConfig                 string
+	advertisementSet              bool
+	fullGPU                       bool
+	migMode                       string
+	vfio                          bool
 }
 
 type Config struct {
@@ -75,6 +80,7 @@ type Config struct {
 	clientsets           pkgflags.ClientSets
 	imagePullSecretNames []string
 	imagePullPolicy      string
+	driverConfig         *DriverConfig
 }
 
 func (c Config) DriverPluginPath() string {
@@ -220,6 +226,32 @@ func newApp() *cli.App {
 			Destination: &flags.consumableShares,
 			EnvVars:     []string{"CONSUMABLE_SHARES"},
 		},
+		&cli.StringFlag{
+			Name:        "default-config",
+			Usage:       "The profile to use if no node label is set. Without profiles, empty applies the release-wide advertisement; with profiles, an unlabeled node then fails startup.",
+			Destination: &flags.defaultConfig,
+			EnvVars:     []string{"DEFAULT_CONFIG"},
+		},
+		// Setting any of full-gpu, mig-mode, or vfio selects the release-wide
+		// advertisement; the unset ones then disable their device type.
+		&cli.BoolFlag{
+			Name:        "full-gpu",
+			Usage:       "Release-wide advertisement of full GPUs.",
+			Destination: &flags.fullGPU,
+			EnvVars:     []string{"FULL_GPU"},
+		},
+		&cli.StringFlag{
+			Name:        "mig-mode",
+			Usage:       "Release-wide MIG mode ('none', 'static', or 'dynamic'). It selects the MIG implementation regardless of the DynamicMIG feature gate.",
+			Destination: &flags.migMode,
+			EnvVars:     []string{"MIG_MODE"},
+		},
+		&cli.BoolFlag{
+			Name:        "vfio",
+			Usage:       "Release-wide advertisement of VFIO passthrough devices.",
+			Destination: &flags.vfio,
+			EnvVars:     []string{"VFIO"},
+		},
 	}
 	cliFlags = append(cliFlags, flags.kubeClientConfig.Flags()...)
 	cliFlags = append(cliFlags, featureGateConfig.Flags()...)
@@ -242,6 +274,7 @@ func newApp() *cli.App {
 			// later runtime inspection (it's otherwise not accessible anymore
 			// because we do not expose the raw `cliFlags`.
 			flags.klogVerbosity = int(loggingConfig.Config.Verbosity)
+			flags.advertisementSet = c.IsSet("full-gpu") || c.IsSet("mig-mode") || c.IsSet("vfio")
 			pkgflags.LogStartupConfig(flags, loggingConfig)
 			return err
 		},
@@ -259,11 +292,14 @@ func newApp() *cli.App {
 				return fmt.Errorf("create client: %w", err)
 			}
 
-			config := &Config{
-				flags:                flags,
-				clientsets:           clientSets,
-				imagePullSecretNames: strings.Fields(strings.ReplaceAll(strings.TrimSpace(flags.imagePullSecrets), ",", " ")),
-				imagePullPolicy:      strings.TrimSpace(flags.imagePullPolicy),
+			config, err := newRuntimeConfig(
+				c.Context,
+				flags,
+				clientSets,
+				driverConfigDirectory,
+			)
+			if err != nil {
+				return err
 			}
 
 			return RunPlugin(c.Context, config)
@@ -286,6 +322,53 @@ func newApp() *cli.App {
 	}
 
 	return app
+}
+
+// newRuntimeConfig resolves the node's availability profile once, before device
+// discovery. Profile changes require a deliberate plugin restart because
+// changing device representations while claims are active is not yet safe.
+func newRuntimeConfig(
+	ctx context.Context,
+	flags *Flags,
+	clientSets pkgflags.ClientSets,
+	configDirectory string,
+) (*Config, error) {
+	driverConfig := newReleaseDriverConfig(flags)
+	profileConfig, profile, err := resolveDriverConfigFromDirectory(
+		ctx,
+		clientSets.Core,
+		flags.nodeName,
+		configDirectory,
+		flags.defaultConfig,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("resolve kubelet plugin config: %w", err)
+	}
+	source := "release-wide advertisement"
+	if profileConfig != nil {
+		source = fmt.Sprintf("kubelet plugin config profile %q", profile)
+		driverConfig = profileConfig
+	}
+	if driverConfig != nil {
+		if err := driverConfig.validate(); err != nil {
+			return nil, fmt.Errorf("validate %s: %w", source, err)
+		}
+		klog.Infof("Using %s", source)
+	} else {
+		if err := validateDefaultDriverConfig(); err != nil {
+			return nil, fmt.Errorf("validate feature-gate defaults: %w", err)
+		}
+		source = fmt.Sprintf("feature gate %s default", featuregates.DynamicMIG)
+	}
+	klog.Infof("Using MIG mode %q from %s", driverConfig.migMode(), source)
+
+	return &Config{
+		flags:                flags,
+		clientsets:           clientSets,
+		imagePullSecretNames: strings.Fields(strings.ReplaceAll(strings.TrimSpace(flags.imagePullSecrets), ",", " ")),
+		imagePullPolicy:      strings.TrimSpace(flags.imagePullPolicy),
+		driverConfig:         driverConfig,
+	}, nil
 }
 
 // Input validation of CLI flags.
