@@ -38,8 +38,7 @@ const (
 	kernelIommuGroupPath         = "/sys/kernel/iommu_groups"
 	nvidiaDriver                 = "nvidia"
 	sysModulePath                = "/sys/module"
-	pciDevicesPath               = "/sys/bus/pci/devices"
-	pciDriversPath               = "/sys/bus/pci/drivers"
+	pciSysfsPath                 = "/sys/bus/pci"
 	vfioDevicesRoot              = "/dev/vfio"
 	vfioDevicesPath              = "/dev/vfio/devices"
 	iommuDevicePath              = "/dev/iommu"
@@ -56,8 +55,10 @@ type VfioPciManager struct {
 	sync.Mutex
 	containerDriverRoot string
 	hostDriverRoot      string
+	pciSysfsPath        string
 	nvlib               *deviceLib
 	nvidiaEnabled       bool
+	healthMonitor       *nvmlDeviceHealthMonitor
 
 	inflightDriverSwitches map[string]struct{}
 }
@@ -66,6 +67,7 @@ func NewVfioPciManager(containerDriverRoot string, hostDriverRoot string, nvlib 
 	vm := &VfioPciManager{
 		containerDriverRoot:    containerDriverRoot,
 		hostDriverRoot:         hostDriverRoot,
+		pciSysfsPath:           pciSysfsPath,
 		nvlib:                  nvlib,
 		nvidiaEnabled:          nvidiaEnabled,
 		inflightDriverSwitches: make(map[string]struct{}),
@@ -99,18 +101,21 @@ func (vm *VfioPciManager) Configure(ctx context.Context, config *configapi.VfioD
 		return fmt.Errorf("a driver switch is inflight for GPU %q, please check the kernel logs for more details", info.PciBusID)
 	}
 
-	driver, err := getDriver(pciDevicesPath, info.PciBusID)
+	driver, err := vm.getDriver(info.PciBusID)
 	if err != nil {
 		return fmt.Errorf("error getting driver details for GPU %q: %w", info.PciBusID, err)
 	}
 
-	vfioDriver, err := getVfioDriverName(vfioModule)
+	vfioDriver, err := getVfioDriverName(filepath.Join(vm.pciSysfsPath, "drivers"), vfioModule)
 	if err != nil {
 		return fmt.Errorf("error getting vfio driver for GPU %q: %w", info.PciBusID, err)
 	}
 
 	// Skip if the GPU is already bound to the vfio-pci (or variant) driver.
 	if driver == vfioDriver {
+		// A previous request may have timed out before the kernel completed
+		// the bind and the driver could withdraw the NVIDIA view.
+		vm.withdrawNVIDIAView(info.PciBusID)
 		return nil
 	}
 
@@ -129,34 +134,24 @@ func (vm *VfioPciManager) Configure(ctx context.Context, config *configapi.VfioD
 		return fmt.Errorf("error verifying disabled VFs: %w", err)
 	}
 
-	if driver == nvidiaDriver {
-		// Disable GPU Persistence Mode.
-		err = vm.disableGPUPersistenceMode(info.PciBusID)
-		if err != nil {
-			return fmt.Errorf("error disabling persistence mode for GPU %q: %w", info.PciBusID, err)
+	return vm.withHealthTransition(info.PciBusID, vfioDriver, func() error {
+		if driver == nvidiaDriver {
+			if err := vm.disableGPUPersistenceMode(info.PciBusID); err != nil {
+				return fmt.Errorf("error disabling persistence mode for GPU %q: %w", info.PciBusID, err)
+			}
+
+			// The health monitor is already detached, so it cannot keep
+			// this check waiting or hold up the kernel unbind.
+			if err := vm.WaitForGPUFree(ctx, info); err != nil {
+				return fmt.Errorf("error waiting for GPU %q to be free: %w", info.PciBusID, err)
+			}
 		}
 
-		// Wait for other GPU clients to evacuate.
-		err = vm.WaitForGPUFree(ctx, info)
-		if err != nil {
-			return fmt.Errorf("error waiting for GPU %q to be free: %w", info.PciBusID, err)
+		if err := vm.switchDriver(ctx, info.PciBusID, vfioDriver, driverChangeTimeout); err != nil {
+			return fmt.Errorf("error changing driver for GPU %q: %w", info.PciBusID, err)
 		}
-	}
-
-	// Change the GPU driver to vfio-pci (or variant).
-	// Run the driver change operation in a separate goroutine because the
-	// underlying kernel operation may get stuck and cannot be cancelled. The
-	// driver change holds the inflight marker until it completes so that a
-	// subsequent Configure/Unconfigure call will not attempt to change the
-	// driver again.
-	err = vm.tryChangeDriverWithTimeout(ctx, driverChangeTimeout, func() error {
-		return vm.changeDriver(info.PciBusID, vfioDriver)
+		return nil
 	})
-	if err != nil {
-		return fmt.Errorf("error changing driver for GPU %q: %w", info.PciBusID, err)
-	}
-
-	return nil
 }
 
 // WaitForGPUFree does a best effort scan of the GPU clients running on the host and
@@ -181,6 +176,8 @@ func (vm *VfioPciManager) WaitForGPUFree(ctx context.Context, info *VfioDeviceIn
 	var err error
 	for {
 		select {
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-timeout:
 			return fmt.Errorf("timed out waiting for gpu to be free: %w", err)
 		case <-ticker.C:
@@ -206,20 +203,60 @@ func (vm *VfioPciManager) Unconfigure(ctx context.Context, info *VfioDeviceInfo)
 	if !vm.nvidiaEnabled {
 		return nil
 	}
-
-	// Change the GPU driver to nvidia.
-	err := vm.changeDriver(info.PciBusID, nvidiaDriver)
-	if err != nil {
-		return fmt.Errorf("error changing driver for GPU %q: %w", info.PciBusID, err)
+	if vm.isDriverSwitchInflight(info.PciBusID) {
+		return fmt.Errorf("a driver switch is inflight for GPU %q, please check the kernel logs for more details", info.PciBusID)
 	}
 
-	// Enable GPU Persistence Mode.
-	err = vm.enableGPUPersistenceMode(info.PciBusID)
-	if err != nil {
-		return fmt.Errorf("error enabling persistence mode for GPU %q: %w", info.PciBusID, err)
-	}
+	return vm.withHealthTransition(info.PciBusID, nvidiaDriver, func() error {
+		// Bound the time monitoring is paused if the kernel stalls. Retain
+		// the synchronous Unconfigure behavior without health monitoring.
+		var timeout time.Duration
+		if vm.healthMonitor != nil {
+			timeout = driverChangeTimeout
+		}
+		if err := vm.switchDriver(ctx, info.PciBusID, nvidiaDriver, timeout); err != nil {
+			return fmt.Errorf("error changing driver for GPU %q: %w", info.PciBusID, err)
+		}
 
-	return nil
+		if err := vm.enableGPUPersistenceMode(info.PciBusID); err != nil {
+			return fmt.Errorf("error enabling persistence mode for GPU %q: %w", info.PciBusID, err)
+		}
+		return nil
+	})
+}
+
+func (vm *VfioPciManager) withdrawNVIDIAView(pciBusID PCIBusID) {
+	if monitor := vm.healthMonitor; monitor != nil && monitor.state.withdrawNVIDIAViewForVFIO(pciBusID) {
+		monitor.notifyMonitoringChanged()
+	}
+}
+
+func (vm *VfioPciManager) withHealthTransition(pciBusID PCIBusID, targetDriver string, transition func() error) error {
+	if vm.healthMonitor == nil {
+		return transition()
+	}
+	return vm.healthMonitor.vfioTransition(pciBusID, func() (bool, error) {
+		err := transition()
+		// Check the actual binding even after an error: a failed persistence
+		// change does not undo a rebind. While a switch is in the kernel,
+		// sysfs can still show the old binding, so do not use it.
+		if !vm.isDriverSwitchInflight(pciBusID) {
+			driver, statErr := vm.getDriver(pciBusID)
+			if statErr != nil {
+				klog.Warningf("Failed to check binding for GPU %q: %v", pciBusID, statErr)
+			}
+			if driver == nvidiaDriver {
+				return true, err
+			}
+		}
+		if targetDriver != nvidiaDriver {
+			// Once the NVIDIA binding is gone or uncertain, do not keep
+			// advertising the NVIDIA view until a later Prepare/Unprepare.
+			// Update the inventory before the monitor restarts.
+			vm.withdrawNVIDIAView(pciBusID)
+		}
+		return false, err
+	})
 }
 
 // Module names in the modules.alias file will only ever contain underscore
@@ -237,7 +274,7 @@ func (vm *VfioPciManager) Unconfigure(ctx context.Context, info *VfioDeviceInfo)
 // To account for this difference, we check if the module name exists in
 // /sys/bus/pci/drivers, and if not, we try again but with any underscore
 // characters converted to dashes.
-func getVfioDriverName(vfioModule string) (string, error) {
+func getVfioDriverName(pciDriversPath, vfioModule string) (string, error) {
 	vfioDriver := vfioModule
 	if _, err := os.Stat(filepath.Join(pciDriversPath, vfioDriver)); err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
@@ -261,6 +298,10 @@ func getVfioModuleName(vfioDriver string) string {
 }
 
 // Get the current driver the GPU is bound to.
+func (vm *VfioPciManager) getDriver(pciAddress string) (string, error) {
+	return getDriver(filepath.Join(vm.pciSysfsPath, "devices"), pciAddress)
+}
+
 func getDriver(pciDevicesPath, pciAddress string) (string, error) {
 	driverPath, err := os.Readlink(filepath.Join(pciDevicesPath, pciAddress, "driver"))
 	if err != nil {
@@ -303,23 +344,31 @@ func (vm *VfioPciManager) tryChangeDriverWithTimeout(ctx context.Context, timeou
 	}
 }
 
-// Change the driver the GPU is bound to.
-//
-// Here, we keep track of inflight driver switches so that we don't attempt to
-// switch the driver again while a previous driver switch for a GPU is in progress.
-// A previous driver switch if stuck for some reason is expected to be stalled
-// in the kernel and hence we error out early without reattempting it. The
-// goroutine responsible for this stuck operation will also block any attempt to
-// terminate the plugin process. Once the goroutine is freed up, we're safe to
-// reattempt the driver switch.
-func (vm *VfioPciManager) changeDriver(pciAddress, driver string) error {
-	err := vm.markDriverSwitchInflight(pciAddress)
-	if err != nil {
+func (vm *VfioPciManager) switchDriver(ctx context.Context, pciAddress, driver string, timeout time.Duration) error {
+	if timeout > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	// Set the marker before launching the goroutine. A caller whose context
+	// expires before the goroutine is scheduled must still see the switch as
+	// in flight, and must not restart monitoring for this GPU.
+	if err := vm.markDriverSwitchInflight(pciAddress); err != nil {
 		return err
 	}
-	defer vm.unmarkDriverSwitchInflight(pciAddress)
+	change := func() error {
+		defer vm.unmarkDriverSwitchInflight(pciAddress)
+		return vm.changeDriver(pciAddress, driver)
+	}
+	if timeout == 0 {
+		return change()
+	}
+	return vm.tryChangeDriverWithTimeout(ctx, timeout, change)
+}
 
-	currentDriver, err := getDriver(pciDevicesPath, pciAddress)
+// Change the driver the GPU is bound to.
+func (vm *VfioPciManager) changeDriver(pciAddress, driver string) error {
+	currentDriver, err := vm.getDriver(pciAddress)
 	if err != nil {
 		return fmt.Errorf("error getting driver details for GPU %q: %w", pciAddress, err)
 	}

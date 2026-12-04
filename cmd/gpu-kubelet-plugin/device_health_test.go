@@ -65,9 +65,8 @@ func (m *mockNVMLLibrary) DeviceGetHandleByUUID(uuid string) (nvml.Device, nvml.
 func (m *mockNVMLLibrary) SystemGetDriverVersion() (string, nvml.Return)  { return "", nvml.SUCCESS }
 func (m *mockNVMLLibrary) SystemGetCudaDriverVersion() (int, nvml.Return) { return 0, nvml.SUCCESS }
 
-// mockHealthMonitor implements deviceHealthMonitor for testing healthEventToTaint.
+// mockHealthMonitor implements deviceHealthMonitor for testing health reports.
 type mockHealthMonitor struct {
-	nonFatalXids map[uint64]bool
 	// heartbeat is returned by LastHeartbeat, in Unix nanoseconds; zero
 	// means the monitor is working. Atomic because a health watcher reads it
 	// while a test changes it.
@@ -76,7 +75,6 @@ type mockHealthMonitor struct {
 
 func (m *mockHealthMonitor) setHeartbeat(t time.Time) { m.heartbeat.Store(t.UnixNano()) }
 
-func (m *mockHealthMonitor) Start(context.Context) error          { return nil }
 func (m *mockHealthMonitor) Stop()                                {}
 func (m *mockHealthMonitor) Unhealthy() <-chan *DeviceHealthEvent { return nil }
 func (m *mockHealthMonitor) LastHeartbeat() time.Time {
@@ -84,12 +82,6 @@ func (m *mockHealthMonitor) LastHeartbeat() time.Time {
 		return time.Unix(0, ns)
 	}
 	return time.Now()
-}
-func (m *mockHealthMonitor) IsEventNonFatal(e *DeviceHealthEvent) bool {
-	if e.EventType == HealthEventXID {
-		return m.nonFatalXids[e.EventData]
-	}
-	return false
 }
 
 func TestAddOrUpdateTaint_NewTaint(t *testing.T) {
@@ -242,14 +234,9 @@ func TestPartGetDeviceIncludesHealthTaints(t *testing.T) {
 }
 
 func TestHealthEventToTaint(t *testing.T) {
-	monitor := &mockHealthMonitor{
-		nonFatalXids: map[uint64]bool{13: true, 31: true},
-	}
-
 	tests := []struct {
 		name           string
 		event          *DeviceHealthEvent
-		monitor        deviceHealthMonitor
 		expectedKey    string
 		expectedValue  string
 		expectedEffect resourceapi.DeviceTaintEffect
@@ -260,39 +247,26 @@ func TestHealthEventToTaint(t *testing.T) {
 				EventType: HealthEventXID,
 				EventData: 48,
 			},
-			monitor:        monitor,
 			expectedKey:    TaintKeyXID,
 			expectedValue:  "48",
 			expectedEffect: resourceapi.DeviceTaintEffectNoSchedule,
 		},
 		{
-			name: "non-fatal XID (skipped)",
+			name: "non-fatal XID",
 			event: &DeviceHealthEvent{
 				EventType: HealthEventXID,
 				EventData: 13,
+				nonFatal:  true,
 			},
-			monitor:        monitor,
 			expectedKey:    TaintKeyXID,
 			expectedValue:  "13",
 			expectedEffect: resourceapi.DeviceTaintEffectNone,
-		},
-		{
-			name: "XID with nil monitor defaults to fatal",
-			event: &DeviceHealthEvent{
-				EventType: HealthEventXID,
-				EventData: 13,
-			},
-			monitor:        nil,
-			expectedKey:    TaintKeyXID,
-			expectedValue:  "13",
-			expectedEffect: resourceapi.DeviceTaintEffectNoSchedule,
 		},
 		{
 			name: "GPU lost",
 			event: &DeviceHealthEvent{
 				EventType: HealthEventGPULost,
 			},
-			monitor:        monitor,
 			expectedKey:    TaintKeyGPULost,
 			expectedValue:  "",
 			expectedEffect: resourceapi.DeviceTaintEffectNoSchedule,
@@ -302,7 +276,6 @@ func TestHealthEventToTaint(t *testing.T) {
 			event: &DeviceHealthEvent{
 				EventType: HealthEventUnmonitored,
 			},
-			monitor:        monitor,
 			expectedKey:    TaintKeyUnmonitored,
 			expectedValue:  "",
 			expectedEffect: resourceapi.DeviceTaintEffectNone,
@@ -312,7 +285,6 @@ func TestHealthEventToTaint(t *testing.T) {
 			event: &DeviceHealthEvent{
 				EventType: DeviceHealthEventType("bogus"),
 			},
-			monitor:        monitor,
 			expectedKey:    TaintKeyUnmonitored,
 			expectedValue:  "",
 			expectedEffect: resourceapi.DeviceTaintEffectNone,
@@ -321,7 +293,7 @@ func TestHealthEventToTaint(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			taint := healthEventToTaint(tc.monitor, tc.event)
+			taint := healthEventToTaint(tc.event)
 			assert.Equal(t, tc.expectedKey, taint.Key)
 			assert.Equal(t, tc.expectedValue, taint.Value)
 			assert.Equal(t, tc.expectedEffect, taint.Effect)
@@ -585,7 +557,7 @@ func TestIsEventNonFatal(t *testing.T) {
 				event.Devices = []*AllocatableDevice{affectedDevice}
 			}
 
-			assert.Equal(t, tc.want, monitor.IsEventNonFatal(event))
+			assert.Equal(t, tc.want, monitor.isEventNonFatal(event))
 
 			wantHandleCalls := 0
 			wantQueryCalls := 0

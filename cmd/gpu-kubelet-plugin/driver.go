@@ -48,11 +48,8 @@ import (
 const DriverPrepUprepFlockFileName = "pu.lock"
 
 type deviceHealthMonitor interface {
-	Start(context.Context) error
 	Stop()
 	Unhealthy() <-chan *DeviceHealthEvent
-	// Allows the driver to query the HealthMonitor's health policy
-	IsEventNonFatal(event *DeviceHealthEvent) bool
 	// LastHeartbeat returns when the monitor last heard from NVML, so that
 	// health is not reported as Healthy by a monitor that has stopped working.
 	LastHeartbeat() time.Time
@@ -61,10 +58,12 @@ type deviceHealthMonitor interface {
 type driver struct {
 	client              coreclientset.Interface
 	pluginhelper        *kubeletplugin.Helper
+	publishMu           sync.Mutex
 	state               *DeviceState
 	pulock              *flock.Flock
 	healthcheck         *healthcheck
 	deviceHealthMonitor deviceHealthMonitor
+	monitoringChanged   <-chan struct{}
 	wg                  sync.WaitGroup
 	// KEP-4680 device health reporting, see device_health_status.go:
 	// one wake-up channel per active WatchHealthStatus call, and the
@@ -78,7 +77,7 @@ type driver struct {
 	useSplitResourceSlices bool
 }
 
-func NewDriver(ctx context.Context, config *Config) (*driver, error) {
+func NewDriver(ctx context.Context, config *Config) (_ *driver, retErr error) {
 	state, err := NewDeviceState(ctx, config)
 	if err != nil {
 		return nil, err
@@ -147,16 +146,25 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 	// live and emit an XID before the kubelet service is available. NVML does not
 	// retain events that occur before registration.
 	if featuregates.Enabled(featuregates.NVMLDeviceHealthCheck) {
-		deviceHealthMonitor, err := newNvmlDeviceHealthMonitor(config, state.perGPUAllocatable, state.nvdevlib)
+		deviceHealthMonitor, err := newNvmlDeviceHealthMonitor(config, state)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create NVML device health monitor: %w", err)
 		}
+		defer func() {
+			if retErr != nil {
+				deviceHealthMonitor.Stop()
+			}
+		}()
 		driver.deviceHealthMonitor = deviceHealthMonitor
-
-		// Events recorded after registration remain queued until Start begins
-		// waiting after the kubelet helper is available.
+		driver.monitoringChanged = deviceHealthMonitor.monitoringChanged
 		if err := deviceHealthMonitor.RegisterEvents(); err != nil {
 			return nil, fmt.Errorf("failed to register NVML device events: %w", err)
+		}
+		if err := deviceHealthMonitor.Start(ctx); err != nil {
+			return nil, fmt.Errorf("failed to start device health monitor: %w", err)
+		}
+		if featuregates.Enabled(featuregates.PassthroughSupport) && state.vfioPciManager != nil {
+			state.vfioPciManager.healthMonitor = deviceHealthMonitor
 		}
 	}
 
@@ -203,10 +211,7 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 	}
 
 	if featuregates.Enabled(featuregates.NVMLDeviceHealthCheck) {
-		// RegisterEvents can queue unmonitored events before this consumer
-		// starts. Publish the initial ResourceSlices first, so subsequent health
-		// updates republish tainted resources without an initial snapshot
-		// overwriting them.
+		// Publish the initial ResourceSlices before draining queued health events.
 		// TODO: NVML does not replay XIDs emitted before registration. Because
 		// health taints are not persisted, a restart can advertise a device as
 		// healthy unless the fault emits another event. Persist health state or
@@ -216,9 +221,6 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 			defer driver.wg.Done()
 			driver.deviceHealthEvents(ctx)
 		}()
-		if err := driver.deviceHealthMonitor.Start(ctx); err != nil {
-			return nil, fmt.Errorf("failed to start device health monitor: %w", err)
-		}
 	}
 
 	klog.V(4).Infof("Current kubelet plugin registration status: %s", helper.RegistrationStatus())
@@ -505,6 +507,10 @@ func (d *driver) nodeUnprepareResource(ctx context.Context, claimRef kubeletplug
 }
 
 func (d *driver) publishResources(ctx context.Context, config *Config) error {
+	// An asynchronous health update must not publish an older snapshot
+	// after a concurrent Prepare/Unprepare has published the new inventory.
+	d.publishMu.Lock()
+	defer d.publishMu.Unlock()
 
 	if featuregates.Enabled(featuregates.DynamicMIG) {
 		// From KEP 4815: "we will add client-side validation in the
@@ -556,6 +562,10 @@ func (d *driver) deviceHealthEvents(ctx context.Context) {
 		case <-ctx.Done():
 			klog.V(6).Info("Stop processing device health notifications")
 			return
+		case <-d.monitoringChanged:
+			if err := d.publishResources(ctx, d.state.config); err != nil {
+				klog.Errorf("Failed to publish resources after NVML monitoring changed: %v", err)
+			}
 		case event, ok := <-d.deviceHealthMonitor.Unhealthy():
 			if !ok {
 				// NVML based deviceHealthMonitor is expected to close only during driver Shutdown.
@@ -563,7 +573,7 @@ func (d *driver) deviceHealthEvents(ctx context.Context) {
 				return
 			}
 
-			taint := healthEventToTaint(d.deviceHealthMonitor, event)
+			taint := healthEventToTaint(event)
 			modified := false
 			for _, dev := range event.Devices {
 				klog.Warningf("Received %s health event for device %s", event.EventType, dev.CanonicalName())
