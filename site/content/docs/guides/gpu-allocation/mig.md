@@ -43,12 +43,15 @@ how to write CEL selectors, refer to
 |---|---|---|
 | `DynamicMIG` | `false` | Alpha |
 
-`DynamicMIG` is mutually exclusive with the following feature gates. The driver
-returns a validation error at startup if any of these are enabled together:
+`DynamicMIG` selects dynamic MIG on nodes without an explicit MIG mode. A
+`mig.mode` set in a GPU kubelet plugin profile or in
+`resources.gpus.advertisement` takes precedence: `static` stays static when
+`DynamicMIG` is enabled, and `dynamic` uses dynamic MIG when it is disabled. See
+[GPU availability profiles](../../reference/helm-values.md#gpu-availability-profiles).
 
-- `PassthroughSupport`
-- `NVMLDeviceHealthCheck`
-- `MPSSupport`
+Dynamic MIG cannot be combined with VFIO passthrough or MPS on the same node. A
+node that defaults to dynamic MIG fails startup when `PassthroughSupport` is
+enabled, and MPS claims are rejected on dynamic MIG nodes.
 
 Refer to the [feature gates reference](../../reference/feature-gates.md) for all
 available gates.
@@ -64,13 +67,17 @@ Static MIG support is enabled by default; no feature gate is required.
   [NVIDIA MIG User Guide](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/#supported-gpus).
 - For static MIG, create the MIG partitions on the node before the driver starts.
   Refer to [Configure static MIG](#configure-static-mig).
-- For dynamic MIG, enable the `DynamicMIG` feature gate. Refer to
+- For dynamic MIG, select `mig.mode: dynamic` or, on nodes without an explicit
+  MIG mode, enable the `DynamicMIG` feature gate. Refer to
   [Enabling dynamic MIG](#enabling-dynamic-mig).
 
 
 ## Enabling dynamic MIG
 
-Enable the `DynamicMIG` feature gate to use dynamic MIG. For how partition
+Enable the `DynamicMIG` feature gate to use dynamic MIG on nodes without an
+explicit MIG mode. On nodes that use a profile or `resources.gpus.advertisement`,
+set `mig.mode: dynamic` there instead; the feature gate does not change an
+explicit mode. For how partition
 creation and teardown work, refer to
 [How dynamic MIG works](../../concepts/gpu-allocation.md#how-dynamic-mig-works).
 
@@ -103,8 +110,7 @@ no action is required.
 - TimeSlicing has no effect on MIG devices. Setting `strategy: TimeSlicing` in a
   `MigDeviceConfig` does not affect hardware behavior. To share a MIG slice
   across containers, use Multi-Process Service (MPS) instead with the
-  `MPSSupport` feature gate. Note that `MPSSupport` is mutually exclusive with
-  `DynamicMIG`; they cannot be used together.
+  `MPSSupport` feature gate. MPS is not supported on dynamic MIG nodes.
 - Static MIG partitions must be configured before the driver starts. In static
   mode, the driver does not modify the node's MIG configuration. Partitions added
   after the driver starts are not discovered until the GPU kubelet plugin
@@ -112,7 +118,7 @@ no action is required.
 - Dynamic MIG replaces static discovery. On a MIG-capable node, the driver
   manages partitions itself and does not use pre-created static partitions.
   MIG partitions the driver did not create are destroyed when the GPU kubelet
-  plugin starts, so do not enable `DynamicMIG` on nodes with partitions you want
+  plugin starts, so do not use dynamic MIG on nodes with partitions you want
   to keep.
 - On dynamic MIG nodes, let the driver
   create and destroy partitions through workload requests. Do not run
