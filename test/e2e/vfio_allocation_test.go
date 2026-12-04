@@ -21,6 +21,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+	resourcev1 "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -77,6 +78,66 @@ var _ = Describe("VFIO Allocation", Label("vfio"), func() {
 		// switch the GPU back to the nvidia driver and republish its `gpu` view.
 		deletePod(ctx, ns, "pod1")
 		expectGPUDeviceCount(ctx, before)
+	})
+
+	It("[vfio-health] GPU monitoring follows the NVIDIA and VFIO bindings", Label("vfio-health"), func(ctx SpecContext) {
+		const unmonitored = "gpu.nvidia.com/unmonitored"
+		const pciKey = "resource.kubernetes.io/pciBusID"
+		applyVfio(ctx, "vfio-single", map[string]any{"Namespace": ns})
+		expectPodRunning(ctx, ns, "pod1")
+		claims, err := cs.ResourceV1().ResourceClaims(ns).List(ctx, metav1.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(claims.Items).To(HaveLen(1))
+		Expect(claims.Items[0].Status.Allocation).NotTo(BeNil())
+		results := claims.Items[0].Status.Allocation.Devices.Results
+		Expect(results).To(HaveLen(1))
+		result := results[0]
+		resourceID := corev1.ResourceID(strings.Join([]string{result.Driver, result.Pool, result.Device}, "/"))
+
+		// Use the actual allocation, not a device count or a name suffix;
+		// the VFIO and NVIDIA views can have different indices.
+		var pciBusID string
+		expectUnmonitoredSlice := func(g Gomega) {
+			devices, err := publishedPoolDevices(ctx, result)
+			g.Expect(err).NotTo(HaveOccurred())
+			vfio, ok := devices[result.Device]
+			g.Expect(ok).To(BeTrue(), "allocated VFIO device must be published")
+			g.Expect(vfio.Attributes[pciKey].StringValue).NotTo(BeNil())
+			pciBusID = *vfio.Attributes[pciKey].StringValue
+			g.Expect(vfio.Taints).To(ContainElement(And(
+				HaveField("Key", unmonitored), HaveField("Effect", resourcev1.DeviceTaintEffectNone))))
+			g.Expect(nvidiaView(devices, pciBusID)).To(BeNil(), "NVIDIA sibling must be hidden")
+		}
+		Eventually(expectUnmonitoredSlice, 2*time.Minute, 2*time.Second).Should(Succeed())
+
+		Eventually(func(g Gomega) {
+			pod, err := cs.CoreV1().Pods(ns).Get(ctx, "pod1", metav1.GetOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			var health []corev1.ResourceHealth
+			for _, ctr := range pod.Status.ContainerStatuses {
+				for _, status := range ctr.AllocatedResourcesStatus {
+					health = append(health, status.Resources...)
+				}
+			}
+			g.Expect(health).To(ContainElement(And(
+				HaveField("ResourceID", resourceID), HaveField("Health", corev1.ResourceHealthStatusUnknown))))
+		}, 2*time.Minute, 2*time.Second).Should(Succeed())
+
+		// Startup must recover a VFIO-bound device before NVML can see it.
+		Expect(framework.RestartKubeletPlugin(ctx, cs, podNode(ctx, ns, "pod1"), 5*time.Minute)).To(Succeed())
+		Eventually(expectUnmonitoredSlice, 2*time.Minute, 2*time.Second).Should(Succeed())
+
+		deletePod(ctx, ns, "pod1")
+		Eventually(func(g Gomega) {
+			devices, err := publishedPoolDevices(ctx, result)
+			g.Expect(err).NotTo(HaveOccurred())
+			vfio, ok := devices[result.Device]
+			g.Expect(ok).To(BeTrue(), "VFIO device must be available again after release")
+			gpu := nvidiaView(devices, pciBusID)
+			g.Expect(gpu).NotTo(BeNil(), "NVIDIA sibling must return")
+			g.Expect(gpu.Taints).NotTo(ContainElement(HaveField("Key", unmonitored)))
+			g.Expect(vfio.Taints).NotTo(ContainElement(HaveField("Key", unmonitored)))
+		}, 2*time.Minute, 2*time.Second).Should(Succeed())
 	})
 
 	It("[vfio] N-GPU passthrough claims are allocated to distinct devices", func(ctx SpecContext) {
@@ -167,6 +228,33 @@ var _ = Describe("VFIO Allocation", Label("vfio"), func() {
 		expectDistinctDevices(ctx, ns)
 	})
 })
+
+func publishedPoolDevices(ctx context.Context, result resourcev1.DeviceRequestAllocationResult) (map[string]resourcev1.Device, error) {
+	slices, err := cs.ResourceV1().ResourceSlices().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	resultDevices := make(map[string]resourcev1.Device)
+	for _, slice := range slices.Items {
+		if slice.Spec.Driver == result.Driver && slice.Spec.Pool.Name == result.Pool {
+			for _, device := range slice.Spec.Devices {
+				resultDevices[device.Name] = device
+			}
+		}
+	}
+	return resultDevices, nil
+}
+
+func nvidiaView(devices map[string]resourcev1.Device, pciBusID string) *resourcev1.Device {
+	for _, device := range devices {
+		bus := device.Attributes["resource.kubernetes.io/pciBusID"].StringValue
+		kind := device.Attributes["type"].StringValue
+		if bus != nil && *bus == pciBusID && kind != nil && *kind == "gpu" {
+			return &device
+		}
+	}
+	return nil
+}
 
 // countVfioDevices returns the number of published vfio devices across all
 // gpu.nvidia.com ResourceSlices.

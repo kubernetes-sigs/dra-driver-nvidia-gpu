@@ -29,9 +29,23 @@ surfaces it in the pod status.
 |---|---|---|---|
 | `NVMLDeviceHealthCheck` | `false` | Alpha | v0.4.0 |
 
-`NVMLDeviceHealthCheck` is mutually exclusive with the `PassthroughSupport`
-feature gate.
-Refer to the [feature gate constraints](../reference/feature-gates/#constraints) documentation for more details.
+`NVMLDeviceHealthCheck` can be enabled with `PassthroughSupport`. The monitor
+releases its NVML handles before the plugin switches a GPU to VFIO. Monitoring
+pauses on the node during the switch and resumes for GPUs bound to the NVIDIA
+driver. A GPU bound to VFIO has the informational `gpu.nvidia.com/unmonitored`
+taint; its kubelet health is `Unknown` unless a known fault makes it `Unhealthy`.
+The plugin removes the informational taint after successfully registering NVML
+events again when the GPU returns to the NVIDIA driver.
+
+The plugin pauses its NVML session before checking for open GPU handles.
+Waiting for an NVML unbind notification would be too late: the plugin checks
+that the GPU is free before asking the kernel to unbind it. Closing the
+session also releases handles that freeing the event set alone would not
+release. Events on other GPUs are not collected during the pause, and if it
+outlasts the monitor heartbeat threshold, kubelet may report otherwise healthy
+GPUs as `Unknown`. A GPU whose kernel switch is still in flight is not
+re-registered. This handoff applies to driver switches initiated by the GPU
+kubelet plugin.
 
 ## Prerequisites
 
@@ -56,7 +70,7 @@ When a health
 event occurs on a GPU, the driver updates the `ResourceSlice` for the affected device
 with a device taint.
 
-The monitor tracks three event categories:
+The driver reports these health conditions:
 
 | Event | Taint key | Default effect | Description |
 |---|---|---|---|
@@ -64,6 +78,23 @@ The monitor tracks three event categories:
 | XID error (non-fatal) | `gpu.nvidia.com/xid` | `None` | An application-level error that does not indicate hardware degradation. |
 | GPU lost | `gpu.nvidia.com/gpu-lost` | `NoSchedule` | The GPU has become inaccessible to the driver. |
 | Unmonitored | `gpu.nvidia.com/unmonitored` | `None` | The device cannot be monitored by NVML. |
+
+### Verify health reporting for VFIO
+
+On a test cluster with an IOMMU-capable GPU that supports NVML XID events,
+enable both `PassthroughSupport` and `NVMLDeviceHealthCheck` on the driver.
+Enable the Kubernetes device-taint and pod health features described above.
+To run the VFIO health scenario against the current kubeconfig context:
+
+```sh
+make test-e2e E2E_LABEL_FILTER=vfio-health
+```
+
+The test allocates a VFIO device, checks its `None`-effect `unmonitored` taint
+and `Unknown` pod health, and checks that the taint survives a plugin restart.
+It then deletes the pod and verifies that the same physical GPU is advertised
+for NVIDIA workloads again and that the `unmonitored` taint is removed from
+both device views after NVML registration succeeds.
 
 ### Taint effects
 
