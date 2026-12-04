@@ -139,11 +139,9 @@ func (m *DaemonSetManager) Start(ctx context.Context) (rerr error) {
 	)
 
 	_, err := m.informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj any) {
-			m.config.workQueue.Enqueue(obj, m.onAddOrUpdate)
-		},
+		AddFunc: m.enqueue,
 		UpdateFunc: func(objOld, objNew any) {
-			m.config.workQueue.Enqueue(objNew, m.onAddOrUpdate)
+			m.enqueue(objNew)
 		},
 	})
 	if err != nil {
@@ -368,6 +366,15 @@ func (m *DaemonSetManager) assertRemoved(ctx context.Context, cdUID string) erro
 		return fmt.Errorf("DaemonSet for ComputeDomain %s still exists", cdUID)
 	}
 	return nil
+}
+
+func (m *DaemonSetManager) enqueue(obj any) {
+	key, err := cache.MetaNamespaceKeyFunc(obj)
+	if err != nil {
+		klog.Errorf("Error getting DaemonSet key: %v", err)
+		return
+	}
+	m.config.workQueue.EnqueueWithKey(obj, "daemonset/"+key, m.onAddOrUpdate)
 }
 
 func (m *DaemonSetManager) onAddOrUpdate(ctx context.Context, obj any) error {

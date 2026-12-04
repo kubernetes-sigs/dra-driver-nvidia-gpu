@@ -140,11 +140,9 @@ func (m *ComputeDomainManager) Start(ctx context.Context) (rerr error) {
 	)
 
 	_, err = m.informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj any) {
-			m.config.workQueue.Enqueue(obj, m.onAddOrUpdate)
-		},
+		AddFunc: m.enqueue,
 		UpdateFunc: func(oldObj, newObj any) {
-			m.config.workQueue.Enqueue(newObj, m.onAddOrUpdate)
+			m.enqueue(newObj)
 		},
 	})
 	if err != nil {
@@ -344,6 +342,17 @@ func (m *ComputeDomainManager) addFinalizer(ctx context.Context, cd *nvapi.Compu
 	}
 
 	return nil
+}
+
+func (m *ComputeDomainManager) enqueue(obj any) {
+	key, err := cache.MetaNamespaceKeyFunc(obj)
+	if err != nil {
+		klog.Errorf("Error getting ComputeDomain key: %v", err)
+		return
+	}
+	// ComputeDomains and DaemonSets share a queue, so namespace/name alone
+	// would let events for different kinds supersede each other.
+	m.config.workQueue.EnqueueWithKey(obj, "computedomain/"+key, m.onAddOrUpdate)
 }
 
 func (m *ComputeDomainManager) onAddOrUpdate(ctx context.Context, obj any) error {
