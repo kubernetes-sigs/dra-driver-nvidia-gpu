@@ -18,6 +18,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -39,94 +40,98 @@ func (m *mockFileChecker) Stat(path string) error {
 	return errors.New("not found")
 }
 
-func TestSetMpsShmMountPath(t *testing.T) {
+func TestMpsUsesChroot(t *testing.T) {
 	testCases := map[string]struct {
-		existingPath      string
-		expectedMountPath string
+		existingPath string
+		expected     bool
 	}{
-		// /dev/shm exists under the driver root → daemon uses chroot → shm at <driverRootMountDir>/dev/shm.
-		"dev/shm exists under driver root": {
-			existingPath:      filepath.Join(driverRootMountDir, "dev", "shm"),
-			expectedMountPath: filepath.Join(driverRootMountDir, "dev", "shm"),
+		"sh in bin": {
+			existingPath: filepath.Join(driverRootMountDir, "bin", "sh"),
+			expected:     true,
 		},
-		// /dev/shm not present under driver root (e.g. GKE COS) → daemon runs directly
-		// in the container namespace → shm at /dev/shm.
-		"dev/shm does not exist under driver root — case for GKE COS": {
-			existingPath:      "",
-			expectedMountPath: MpsDefaultShmMountPath,
+		"sh in usr/bin": {
+			existingPath: filepath.Join(driverRootMountDir, "usr", "bin", "sh"),
+			expected:     true,
+		},
+		// dev/shm alone does not make a chroot possible.
+		"only dev/shm": {
+			existingPath: filepath.Join(driverRootMountDir, "dev", "shm"),
+			expected:     false,
+		},
+		// e.g. GKE COS, Talos Linux
+		"no shell": {
+			existingPath: "",
+			expected:     false,
 		},
 	}
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			checker := &mockFileChecker{existingPath: tc.existingPath}
-			require.Equal(t, tc.expectedMountPath, setMpsShmMountPath(checker))
+			require.Equal(t, tc.expected, mpsUsesChroot(checker))
 		})
 	}
 }
 
-func TestSetMpsPipeAndLogMountPaths(t *testing.T) {
-	testCases := map[string]struct {
-		existingPath     string
-		expectedPipePath string
-		expectedLogPath  string
-	}{
-		// The daemon runs in a chroot of the driver root, where MPS uses its default directories.
-		"dev/shm exists under driver root": {
-			existingPath:     filepath.Join(driverRootMountDir, "dev", "shm"),
-			expectedPipePath: filepath.Join(driverRootMountDir, "tmp", "nvidia-mps"),
-			expectedLogPath:  filepath.Join(driverRootMountDir, "var", "log", "nvidia-mps"),
-		},
-		// No chroot (e.g. GKE COS, Talos Linux): the driver root may be read-only and lack
-		// tmp/ and var/, so the directories are mounted outside of it.
-		"dev/shm does not exist under driver root": {
-			existingPath:     "",
-			expectedPipePath: MpsDefaultPipeMountPath,
-			expectedLogPath:  MpsDefaultLogMountPath,
-		},
-	}
+func TestMpsMountPaths(t *testing.T) {
+	shm, pipe, log := mpsMountPaths(true)
+	require.Equal(t, filepath.Join(driverRootMountDir, "dev", "shm"), shm)
+	require.Equal(t, filepath.Join(driverRootMountDir, "tmp", "nvidia-mps"), pipe)
+	require.Equal(t, filepath.Join(driverRootMountDir, "var", "log", "nvidia-mps"), log)
 
-	for name, tc := range testCases {
-		t.Run(name, func(t *testing.T) {
-			checker := &mockFileChecker{existingPath: tc.existingPath}
-			pipePath, logPath := setMpsPipeAndLogMountPaths(checker)
-			require.Equal(t, tc.expectedPipePath, pipePath)
-			require.Equal(t, tc.expectedLogPath, logPath)
-		})
-	}
+	// Without a chroot the driver root may be read-only and lack tmp/ and var/,
+	// so the directories are mounted outside of it.
+	shm, pipe, log = mpsMountPaths(false)
+	require.Equal(t, MpsDefaultShmMountPath, shm)
+	require.Equal(t, MpsDefaultPipeMountPath, pipe)
+	require.Equal(t, MpsDefaultLogMountPath, log)
 }
 
-func TestRenderMpsControlDaemonDeploymentMountPaths(t *testing.T) {
-	deployment, err := renderMpsControlDaemonDeployment(
-		filepath.Join("..", "..", "templates", "mps-control-daemon.tmpl.yaml"),
-		MpsControlDaemonTemplateData{
-			NodeName:                  "node-a",
-			MpsControlDaemonNamespace: "dra-driver-nvidia-gpu",
-			MpsControlDaemonName:      "mps-control-daemon-test",
-			CUDA_VISIBLE_DEVICES:      "GPU-0",
-			NvidiaDriverRoot:          "/usr/local",
-			MpsShmDirectory:           "/var/lib/kubelet/plugins/gpu.nvidia.com/mps/test/shm",
-			MpsPipeDirectory:          "/var/lib/kubelet/plugins/gpu.nvidia.com/mps/test/pipe",
-			MpsLogDirectory:           "/var/lib/kubelet/plugins/gpu.nvidia.com/mps/test/log",
-			MpsImageName:              "registry.example.com/dra-driver:dev",
-			MpsShmMountPath:           MpsDefaultShmMountPath,
-			MpsPipeMountPath:          MpsDefaultPipeMountPath,
-			MpsLogMountPath:           MpsDefaultLogMountPath,
-		},
-	)
-	require.NoError(t, err)
+func TestRenderMpsControlDaemonDeploymentChroot(t *testing.T) {
+	for _, chroot := range []bool{true, false} {
+		t.Run(fmt.Sprintf("chroot=%v", chroot), func(t *testing.T) {
+			data := MpsControlDaemonTemplateData{
+				NodeName:                  "node-a",
+				MpsControlDaemonNamespace: "dra-driver-nvidia-gpu",
+				MpsControlDaemonName:      "mps-control-daemon-test",
+				CUDA_VISIBLE_DEVICES:      "GPU-0",
+				NvidiaDriverRoot:          "/usr/local",
+				MpsShmDirectory:           "/var/lib/kubelet/plugins/gpu.nvidia.com/mps/test/shm",
+				MpsPipeDirectory:          "/var/lib/kubelet/plugins/gpu.nvidia.com/mps/test/pipe",
+				MpsLogDirectory:           "/var/lib/kubelet/plugins/gpu.nvidia.com/mps/test/log",
+				MpsImageName:              "registry.example.com/dra-driver:dev",
+				MpsUseChroot:              chroot,
+			}
+			data.MpsShmMountPath, data.MpsPipeMountPath, data.MpsLogMountPath = mpsMountPaths(chroot)
+			deployment, err := renderMpsControlDaemonDeployment(
+				filepath.Join("..", "..", "templates", "mps-control-daemon.tmpl.yaml"), data)
+			require.NoError(t, err)
 
-	container := deployment.Spec.Template.Spec.Containers[0]
-	mounts := map[string]string{}
-	for _, m := range container.VolumeMounts {
-		mounts[m.Name] = m.MountPath
+			container := deployment.Spec.Template.Spec.Containers[0]
+			mounts := map[string]string{}
+			for _, m := range container.VolumeMounts {
+				mounts[m.Name] = m.MountPath
+			}
+			require.Equal(t, data.MpsShmMountPath, mounts["mps-shm-directory"])
+			require.Equal(t, data.MpsPipeMountPath, mounts["mps-pipe-directory"])
+			require.Equal(t, data.MpsLogMountPath, mounts["mps-log-directory"])
+			require.Equal(t, []string{"cat", data.MpsLogMountPath + "/startup.log"}, container.StartupProbe.Exec.Command)
+
+			script := container.Args[0]
+			require.Contains(t, script, "tail -n +1 -f "+data.MpsLogMountPath+"/control.log")
+			require.NotContains(t, script, "[ -x /driver-root/bin/sh ]")
+			if chroot {
+				require.Contains(t, script, `RUN="chroot /driver-root sh -c"`)
+				require.NotContains(t, script, "LD_LIBRARY_PATH")
+				require.NotContains(t, script, "CUDA_MPS_PIPE_DIRECTORY")
+			} else {
+				require.NotContains(t, script, "chroot /driver-root")
+				require.Contains(t, script, "export CUDA_MPS_PIPE_DIRECTORY="+MpsDefaultPipeMountPath)
+				require.Contains(t, script, "export CUDA_MPS_LOG_DIRECTORY="+MpsDefaultLogMountPath)
+				require.Contains(t, script, `export LD_LIBRARY_PATH="/lib/$(uname -m)-linux-gnu:/driver-root/lib64:`)
+			}
+		})
 	}
-	require.Equal(t, MpsDefaultPipeMountPath, mounts["mps-pipe-directory"])
-	require.Equal(t, MpsDefaultLogMountPath, mounts["mps-log-directory"])
-	require.Equal(t, []string{"cat", MpsDefaultLogMountPath + "/startup.log"}, container.StartupProbe.Exec.Command)
-	require.Contains(t, container.Args[0], "export CUDA_MPS_PIPE_DIRECTORY="+MpsDefaultPipeMountPath)
-	require.NotContains(t, container.Args[0], driverRootMountDir+"/var/log/nvidia-mps")
-	require.Contains(t, container.Args[0], `export LD_LIBRARY_PATH="/lib/$(uname -m)-linux-gnu:/driver-root/lib64:`)
 }
 
 func TestRenderMpsControlDaemonDeploymentImagePullSettings(t *testing.T) {

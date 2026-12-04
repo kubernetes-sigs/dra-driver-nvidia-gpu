@@ -41,22 +41,22 @@ spec:
           set -e
           rm -f {{ .MpsLogMountPath }}/startup.log
 
-          if [ -x /driver-root/bin/sh ] || [ -x /driver-root/usr/bin/sh ]; then
-            # Use chroot to avoid library mismatch between container and host
-            # when driver root is / (default value) or /run/nvidia/driver (default location for driver installation by GPU Operator)
-            RUN="chroot /driver-root sh -c"
-          else
-            # No shell in driver root (e.g. GKE COS, Talos Linux): run directly with PATH/LD_LIBRARY_PATH
-            export PATH="/driver-root/usr/bin:/driver-root/bin:/driver-root/usr/local/bin:$PATH"
-            # The container's own libc directory comes first: a driver root may ship its own glibc
-            # (e.g. Talos Linux in /usr/local/lib64), which must not be mixed with the container's loader.
-            export LD_LIBRARY_PATH="/lib/$(uname -m)-linux-gnu:/driver-root/lib64:/driver-root/lib:/driver-root/usr/lib64:/driver-root/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-            RUN="sh -c"
+          {{- if .MpsUseChroot }}
+          # Use chroot to avoid library mismatch between container and host
+          # when driver root is / (default value) or /run/nvidia/driver (default location for driver installation by GPU Operator)
+          RUN="chroot /driver-root sh -c"
+          {{- else }}
+          # No shell in driver root (e.g. GKE COS, Talos Linux): run directly with PATH/LD_LIBRARY_PATH
+          export PATH="/driver-root/usr/bin:/driver-root/bin:/driver-root/usr/local/bin:$PATH"
+          # The container's own libc directory comes first: a driver root may ship its own glibc
+          # (e.g. Talos Linux in /usr/local/lib64), which must not be mixed with the container's loader.
+          export LD_LIBRARY_PATH="/lib/$(uname -m)-linux-gnu:/driver-root/lib64:/driver-root/lib:/driver-root/usr/lib64:/driver-root/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          RUN="sh -c"
 
-            # Point MPS to mounted paths (not set in Deployment spec as for chroot approach /driver-root/... paths don't exist inside chroot)
-            export CUDA_MPS_PIPE_DIRECTORY={{ .MpsPipeMountPath }}
-            export CUDA_MPS_LOG_DIRECTORY={{ .MpsLogMountPath }}
-          fi
+          # Point MPS to mounted paths (not set in Deployment spec as for chroot approach /driver-root/... paths don't exist inside chroot)
+          export CUDA_MPS_PIPE_DIRECTORY={{ .MpsPipeMountPath }}
+          export CUDA_MPS_LOG_DIRECTORY={{ .MpsLogMountPath }}
+          {{- end }}
 
           $RUN "nvidia-cuda-mps-control -d{{ if .MultiUser }} -M{{ end }}"
           {{- if .DefaultActiveThreadPercentage }}
