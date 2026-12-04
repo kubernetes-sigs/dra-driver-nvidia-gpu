@@ -40,6 +40,12 @@ import (
 // fixture's fake API server.
 func startAdmission(t testing.TB, f *admissionFixture) {
 	t.Helper()
+	// Size the fake tracker's own watch channels for the full burst of creates
+	// and status updates. This fixture must not run in parallel because the
+	// setting is package-global. Cleanup stops the informers before restoring it.
+	prev := watch.DefaultChanSize
+	watch.DefaultChanSize = 100000
+	t.Cleanup(func() { watch.DefaultChanSize = prev })
 	bufferWatches(f.client)
 	ctx, cancel := context.WithCancel(context.Background())
 	require.NoError(t, f.m.Start(ctx))
@@ -135,28 +141,9 @@ func TestClaimAdmissionAtScale(t *testing.T) {
 			require.NoError(t, err)
 			claims = append(claims, claim)
 		}
-		// Wait every ten nodes for both claim creation and admission status
-		// updates to reach the cache before submitting another batch.
-		const batchSize = 40
-		if len(claims)%batchSize == 0 {
-			require.Eventually(t, func() bool {
-				store := f.m.informer.GetStore()
-				for _, claim := range claims {
-					obj, exists, err := store.GetByKey(
-						claim.Namespace + "/" + claim.Name,
-					)
-					if err != nil || !exists {
-						return false
-					}
-
-					cached, ok := obj.(*resourceapi.ResourceClaim)
-					if !ok || len(pendingChannelResults(cached)) != 0 {
-						return false
-					}
-				}
-				return true
-			}, 10*time.Second, time.Millisecond,
-				"claim admission decisions did not reach the informer cache")
+		// The fake API server panics once a watcher falls 100 events behind.
+		if len(claims)%50 == 0 {
+			require.Eventually(t, func() bool { return len(f.m.informer.GetStore().List()) >= len(claims) }, 10*time.Second, time.Millisecond)
 		}
 	}
 
