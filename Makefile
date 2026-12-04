@@ -280,6 +280,7 @@ test-e2e:
 
 # Run only the VFIO passthrough e2e specs (requires IOMMU-capable GPUs and the
 # PassthroughSupport feature gate enabled on the driver).
+# Opt into vfio-health separately when NVMLDeviceHealthCheck is also enabled.
 .PHONY: test-e2e-vfio
 test-e2e-vfio:
-	$(MAKE) test-e2e E2E_LABEL_FILTER=vfio
+	$(MAKE) test-e2e E2E_LABEL_FILTER='vfio && !vfio-health'

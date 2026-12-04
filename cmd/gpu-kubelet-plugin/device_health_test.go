@@ -26,6 +26,7 @@ import (
 	nvdev "github.com/NVIDIA/go-nvlib/pkg/nvlib/device"
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	resourceapi "k8s.io/api/resource/v1"
+	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -830,6 +831,230 @@ type fakeEventSet struct {
 }
 
 func (f *fakeEventSet) Wait(uint32) (nvml.EventData, nvml.Return) { return f.wait() }
+
+type vfioHealthTestNVML struct {
+	nvml.Interface
+	initialized bool
+	eventSet    *vfioHealthTestEventSet
+	eventSets   []*vfioHealthTestEventSet
+	devices     map[string]*vfioHealthTestDevice
+	lookups     []string
+	initFlags   uint32
+	onShutdown  func()
+}
+
+func (l *vfioHealthTestNVML) InitWithFlags(flags uint32) nvml.Return {
+	l.initialized = true
+	l.initFlags = flags
+	return nvml.SUCCESS
+}
+
+func (l *vfioHealthTestNVML) EventSetCreate() (nvml.EventSet, nvml.Return) {
+	l.eventSet = &vfioHealthTestEventSet{}
+	l.eventSets = append(l.eventSets, l.eventSet)
+	return l.eventSet, nvml.SUCCESS
+}
+
+func (l *vfioHealthTestNVML) Shutdown() nvml.Return {
+	l.initialized = false
+	if l.onShutdown != nil {
+		l.onShutdown()
+	}
+	return nvml.SUCCESS
+}
+
+func (l *vfioHealthTestNVML) DeviceGetHandleByPciBusId(busID string) (nvml.Device, nvml.Return) {
+	l.lookups = append(l.lookups, busID)
+	if device, ok := l.devices[busID]; ok {
+		return device, nvml.SUCCESS
+	}
+	return nil, nvml.ERROR_NOT_FOUND
+}
+
+type vfioHealthTestEventSet struct {
+	nvml.EventSet
+	freed bool
+}
+
+func (s *vfioHealthTestEventSet) Free() nvml.Return {
+	s.freed = true
+	return nvml.SUCCESS
+}
+
+func (*vfioHealthTestEventSet) Wait(uint32) (nvml.EventData, nvml.Return) {
+	// An active event loop must let Prepare acquire the session lock.
+	time.Sleep(time.Millisecond)
+	return nvml.EventData{}, nvml.ERROR_TIMEOUT
+}
+
+type vfioHealthTestDevice struct {
+	nvml.Device
+	uuid       string
+	registerRC nvml.Return
+}
+
+func (d *vfioHealthTestDevice) GetUUID() (string, nvml.Return) { return d.uuid, nvml.SUCCESS }
+func (d *vfioHealthTestDevice) GetPersistenceMode() (nvml.EnableState, nvml.Return) {
+	return nvml.FEATURE_ENABLED, nvml.SUCCESS
+}
+func (d *vfioHealthTestDevice) GetSupportedEventTypes() (uint64, nvml.Return) {
+	return nvml.EventTypeXidCriticalError, nvml.SUCCESS
+}
+func (d *vfioHealthTestDevice) RegisterEvents(uint64, nvml.EventSet) nvml.Return {
+	return d.registerRC
+}
+
+func TestNVMLHealthDuringVfioTransitions(t *testing.T) {
+	const target, other = "0000:01:00.0", "0000:02:00.0"
+	tests := map[string]struct {
+		startOnVFIO bool
+		onNvidia    bool
+		switchErr   error
+		registerRC  nvml.Return
+	}{
+		"bind to VFIO":                  {},
+		"GPU busy before switching":     {onNvidia: true, switchErr: context.Canceled},
+		"kernel switch still in flight": {switchErr: context.DeadlineExceeded},
+		"rebind after plugin restart":   {startOnVFIO: true, onNvidia: true},
+		"rebind with registration failure": {
+			startOnVFIO: true, onNvidia: true, registerRC: nvml.ERROR_NOT_SUPPORTED,
+		},
+		"rebind with invalidated event set": {
+			startOnVFIO: true, onNvidia: true, registerRC: nvml.ERROR_UNKNOWN,
+		},
+	}
+	unmonitored := resourceapi.DeviceTaint{Key: TaintKeyUnmonitored, Effect: resourceapi.DeviceTaintEffectNone}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			gpu := &GpuInfo{UUID: "GPU-target", pciBusID: target}
+			gpuDevice := &AllocatableDevice{Gpu: gpu}
+			vfioDevice := &AllocatableDevice{Vfio: &VfioDeviceInfo{PciBusID: target}}
+			targetDevices := AllocatableDevices{vfioDevice.CanonicalName(): vfioDevice}
+			if !tc.startOnVFIO {
+				vfioDevice.Vfio.parent = gpu
+				targetDevices[gpuDevice.CanonicalName()] = gpuDevice
+			}
+			otherDevice := &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-other", pciBusID: other, minor: 1}}
+			mockGPU := &vfioHealthTestDevice{uuid: gpu.UUID}
+			lib := &vfioHealthTestNVML{devices: map[string]*vfioHealthTestDevice{
+				target: mockGPU,
+				other:  {uuid: otherDevice.Gpu.UUID},
+			}}
+			config := &Config{flags: &Flags{}}
+			state := &DeviceState{
+				vfioPciManager: &VfioPciManager{},
+				nvdevlib:       &deviceLib{nvmllib: lib},
+				perGPUAllocatable: &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{
+					target: targetDevices,
+					other:  {otherDevice.CanonicalName(): otherDevice},
+				}},
+			}
+			monitor, err := newNvmlDeviceHealthMonitor(config, state)
+			require.NoError(t, err)
+			t.Cleanup(monitor.Stop)
+			require.NoError(t, monitor.RegisterEvents())
+			require.EqualValues(t, nvml.INIT_FLAG_NO_GPUS|nvml.INIT_FLAG_NO_ATTACH, lib.initFlags)
+			if tc.startOnVFIO {
+				require.Equal(t, []string{other}, lib.lookups)
+				require.Equal(t, []resourceapi.DeviceTaint{unmonitored}, vfioDevice.Taints())
+			} else {
+				require.ElementsMatch(t, []string{target, other}, lib.lookups)
+				require.Empty(t, vfioDevice.Taints())
+			}
+
+			before := lib.eventSet
+			lib.lookups = nil
+			err = monitor.vfioTransition(target, func() (bool, error) {
+				require.True(t, before.freed, "events must be unregistered before checking for open GPU handles")
+				require.False(t, lib.initialized, "handles must be released before checking for open GPU handles")
+				require.Equal(t, []resourceapi.DeviceTaint{unmonitored}, vfioDevice.Taints())
+				health, _ := deviceHealthFromTaints(vfioDevice.Taints())
+				assert.Equal(t, kubeletplugin.HealthStatusUnknown, health)
+				mockGPU.registerRC = tc.registerRC
+				return tc.onNvidia, tc.switchErr
+			})
+			require.ErrorIs(t, err, tc.switchErr)
+			require.NotSame(t, before, lib.eventSet)
+			require.Empty(t, otherDevice.Taints(), "VFIO must not disable monitoring on other GPUs")
+			if tc.registerRC == nvml.ERROR_UNKNOWN {
+				require.Len(t, lib.eventSets, 3)
+				require.True(t, lib.eventSets[1].freed, "NVML documents the set as invalid after ERROR_UNKNOWN")
+			}
+			if tc.onNvidia {
+				require.ElementsMatch(t, []string{target, other}, lib.lookups)
+			} else {
+				require.Equal(t, []string{other}, lib.lookups, "must not reattach while bound to VFIO or switching drivers")
+			}
+			if !tc.onNvidia || tc.registerRC != nvml.SUCCESS {
+				monitor.sendHealthEventForAllDevices(HealthEventGPULost)
+				require.Len(t, monitor.unhealthy, 1)
+				require.Equal(t, []*AllocatableDevice{otherDevice}, (<-monitor.unhealthy).Devices)
+			}
+			if tc.onNvidia && tc.registerRC == nvml.SUCCESS {
+				require.Empty(t, vfioDevice.Taints())
+				resolved, err := monitor.resolveDeviceByEventAddress(gpu.UUID, mockGPU, FullGPUInstanceID, FullGPUInstanceID)
+				require.NoError(t, err)
+				require.NotNil(t, resolved)
+
+				fault := &resourceapi.DeviceTaint{Key: TaintKeyXID, Value: "79", Effect: resourceapi.DeviceTaintEffectNoSchedule}
+				require.True(t, state.AddDeviceTaint(resolved, fault))
+				require.NoError(t, state.addSiblingAllocatable(vfioDevice, &AllocatableDevice{Gpu: gpu}))
+				require.Equal(t, []resourceapi.DeviceTaint{*fault}, state.perGPUAllocatable.GetAllocatableDevice(gpuDevice.CanonicalName()).Taints())
+			} else {
+				require.Equal(t, []resourceapi.DeviceTaint{unmonitored}, vfioDevice.Taints())
+			}
+		})
+	}
+}
+
+func TestNVMLHealthRegistersStaticMIGWithVfioEnabled(t *testing.T) {
+	const busID = "0000:01:00.0"
+	gpu := &GpuInfo{UUID: "GPU-mig", pciBusID: busID}
+	mig := &AllocatableDevice{MigStatic: &MigDeviceInfo{UUID: "MIG-test", ParentUUID: gpu.UUID, parent: gpu}}
+	vfio := &AllocatableDevice{Vfio: &VfioDeviceInfo{PciBusID: busID}}
+	lib := &vfioHealthTestNVML{devices: map[string]*vfioHealthTestDevice{busID: {uuid: gpu.UUID}}}
+	state := &DeviceState{
+		vfioPciManager: &VfioPciManager{},
+		nvdevlib:       &deviceLib{nvmllib: lib},
+		perGPUAllocatable: &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{
+			busID: {mig.CanonicalName(): mig, vfio.CanonicalName(): vfio},
+		}},
+	}
+	monitor, err := newNvmlDeviceHealthMonitor(&Config{flags: &Flags{}}, state)
+	require.NoError(t, err)
+	t.Cleanup(monitor.Stop)
+	require.NoError(t, monitor.RegisterEvents())
+	require.Equal(t, []string{busID}, lib.lookups)
+	require.Empty(t, mig.Taints(), "a missing full-GPU view does not mean a static MIG GPU is bound to VFIO")
+}
+
+func TestNVMLHealthStartsWithAllGPUsBoundToVfio(t *testing.T) {
+	const busID = "0000:01:00.0"
+	device := &AllocatableDevice{Vfio: &VfioDeviceInfo{PciBusID: busID}}
+	lib := &vfioHealthTestNVML{devices: map[string]*vfioHealthTestDevice{
+		busID: {uuid: "GPU-restored"},
+	}}
+	state := &DeviceState{
+		vfioPciManager: &VfioPciManager{},
+		nvdevlib:       &deviceLib{nvmllib: lib},
+		perGPUAllocatable: &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{
+			busID: {device.CanonicalName(): device},
+		}},
+	}
+	monitor, err := newNvmlDeviceHealthMonitor(&Config{flags: &Flags{}}, state)
+	require.NoError(t, err)
+	t.Cleanup(monitor.Stop)
+	require.NoError(t, monitor.RegisterEvents())
+	require.False(t, lib.initialized, "NVML does not need to run until a GPU is rebound to NVIDIA")
+	require.Empty(t, lib.lookups)
+	health, _ := deviceHealthFromTaints(device.Taints())
+	require.Equal(t, kubeletplugin.HealthStatusUnknown, health)
+
+	require.NoError(t, monitor.vfioTransition(busID, func() (bool, error) { return true, nil }))
+	require.True(t, lib.initialized)
+	require.Equal(t, []string{busID}, lib.lookups)
+	require.Empty(t, device.Taints())
+}
 
 // TestNvmlDeviceHealthMonitor_Heartbeat checks that the heartbeat advances
 // only while NVML actually answers the event wait, so that a monitor whose
