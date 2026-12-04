@@ -137,6 +137,8 @@ func TestValidateClaimCDIDeviceNodes(t *testing.T) {
 		{name: "static MIG", deviceName: "mig-static", expectedCDICalls: 1},
 		{name: "dynamic MIG", deviceName: "mig-dynamic", expectedCDICalls: 1},
 		{name: "VFIO", deviceName: "vfio-0"},
+		// The admin device gets only the device nodes that exist.
+		{name: "admin device", deviceName: AdminDeviceName},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {

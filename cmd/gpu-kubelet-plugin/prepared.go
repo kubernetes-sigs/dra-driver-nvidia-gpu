@@ -36,8 +36,9 @@ type PreparedDevice struct {
 	Gpu *PreparedGpu `json:"gpu"`
 	// Represents a prepared MIG device, regardless of whether this was created
 	// via the 'dynamic MIG' flow or if it is a pre-created (static) MIG device.
-	Mig  *PreparedMigDevice  `json:"mig"`
-	Vfio *PreparedVfioDevice `json:"vfio,omitempty"`
+	Mig   *PreparedMigDevice   `json:"mig"`
+	Vfio  *PreparedVfioDevice  `json:"vfio,omitempty"`
+	Admin *PreparedAdminDevice `json:"admin,omitempty"`
 }
 
 type PreparedGpu struct {
@@ -59,6 +60,15 @@ type PreparedVfioDevice struct {
 	Device *CheckpointedDevice `json:"device"`
 }
 
+// PreparedAdminDevice represents the prepared admin device (AdminDeviceName).
+type PreparedAdminDevice struct {
+	// GpuUUIDs lists the GPUs that the plugin knows. The CDI spec of the claim
+	// contains the device nodes of those that are bound to the nvidia driver.
+	// Only CreateClaimSpecFile uses it, so it is not checkpointed.
+	GpuUUIDs []string            `json:"-"`
+	Device   *CheckpointedDevice `json:"device"`
+}
+
 type PreparedDeviceGroup struct {
 	Devices     PreparedDeviceList `json:"devices"`
 	ConfigState DeviceConfigState  `json:"configState"`
@@ -74,6 +84,9 @@ func (d PreparedDevice) Type() string {
 	if d.Vfio != nil {
 		return VfioDeviceType
 	}
+	if d.Admin != nil {
+		return AdminDeviceType
+	}
 	return UnknownDeviceType
 }
 
@@ -85,6 +98,8 @@ func (d *PreparedDevice) CanonicalName() string {
 		return d.Mig.Device.DeviceName
 	case VfioDeviceType:
 		return d.Vfio.Device.DeviceName
+	case AdminDeviceType:
+		return d.Admin.Device.DeviceName
 	}
 	panic("unexpected type for AllocatableDevice")
 }
@@ -106,6 +121,10 @@ func (d PreparedDevice) CheckpointedName() (DeviceName, bool) {
 	}
 	if d.Vfio != nil {
 		device = d.Vfio.Device
+		kinds++
+	}
+	if d.Admin != nil {
+		device = d.Admin.Device
 		kinds++
 	}
 	if kinds != 1 || device == nil || device.DeviceName == "" {
@@ -171,6 +190,8 @@ func (g *PreparedDeviceGroup) GetDevices() []kubeletplugin.Device {
 			devices = append(devices, kubeletplugin.Device(*device.Mig.Device))
 		case VfioDeviceType:
 			devices = append(devices, kubeletplugin.Device(*device.Vfio.Device))
+		case AdminDeviceType:
+			devices = append(devices, kubeletplugin.Device(*device.Admin.Device))
 		}
 	}
 	return devices

@@ -593,6 +593,8 @@ func TestValidateAdminAccessRequest(t *testing.T) {
 	nonAdminGpu := resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: "gpu", Device: "gpu-0"}
 	adminVfio := resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: "gpu", Device: "vfio-0", AdminAccess: ptr.To(true)}
 	adminMig := resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: "gpu", Device: "mig-0", AdminAccess: ptr.To(true)}
+	adminAdminDevice := resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: "admin", Device: AdminDeviceName, AdminAccess: ptr.To(true)}
+	nonAdminAdminDevice := resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: "admin", Device: AdminDeviceName}
 
 	tests := []struct {
 		name    string
@@ -658,6 +660,21 @@ func TestValidateAdminAccessRequest(t *testing.T) {
 			name:    "gpu admin access with config for another driver allowed",
 			results: []resourceapi.DeviceRequestAllocationResult{adminGpu},
 			configs: []resourceapi.DeviceAllocationConfiguration{otherDriverConfig("gpu")},
+		},
+		{
+			name:    "admin device with admin access allowed",
+			results: []resourceapi.DeviceRequestAllocationResult{adminAdminDevice},
+		},
+		{
+			name:    "admin device without admin access rejected",
+			results: []resourceapi.DeviceRequestAllocationResult{nonAdminAdminDevice},
+			wantErr: true,
+		},
+		{
+			name:    "admin device with config rejected",
+			results: []resourceapi.DeviceRequestAllocationResult{adminAdminDevice},
+			configs: []resourceapi.DeviceAllocationConfiguration{driverConfig("admin")},
+			wantErr: true,
 		},
 	}
 

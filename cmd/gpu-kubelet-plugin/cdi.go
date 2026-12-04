@@ -274,7 +274,8 @@ func validateGPUDeviceMinor(uuid string, minor int, devices []cdispec.Device) er
 // now and then during this program's lifetime).
 func (cdi *CDIHandler) CreateClaimSpecFile(claimUID string, preparedDevices PreparedDevices, claimContainerEdits *cdiapi.ContainerEdits) error {
 	commonEdits := &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{}}
-	if requiresNVIDIADeviceNodes(preparedDevices) {
+	nvidiaDeviceNodesRequired := requiresNVIDIADeviceNodes(preparedDevices)
+	if nvidiaDeviceNodesRequired {
 		// Generate those parts of the container spec that are not device-specific
 		// (to inject e.g. driver library mounts and meta devices). Note that
 		// `nvcdiDevice.GetCommonEdits()` may usually initialize nvsandboxutilslib
@@ -344,6 +345,16 @@ func (cdi *CDIHandler) CreateClaimSpecFile(claimUID string, preparedDevices Prep
 				}
 				klog.V(7).Infof("CDI spec: appending MIG device nodes")
 				dspec.ContainerEdits.DeviceNodes = append(dspec.ContainerEdits.DeviceNodes, devnodesForMig...)
+			}
+
+			if dev.Type() == AdminDeviceType {
+				// The common edits are in the spec already if another
+				// device of the claim requires them.
+				var err error
+				dspec, err = cdi.getAdminDeviceSpec(dev.Admin.GpuUUIDs, !nvidiaDeviceNodesRequired)
+				if err != nil {
+					return fmt.Errorf("unable to get device spec for %s: %w", dname, err)
+				}
 			}
 
 			// Associate thew newly generated spec with the claim-specific

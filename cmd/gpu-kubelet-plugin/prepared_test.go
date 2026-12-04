@@ -56,6 +56,14 @@ func newPreparedVfioDevice(deviceName, uuid string) PreparedDevice {
 	}
 }
 
+func newPreparedAdminDevice() PreparedDevice {
+	return PreparedDevice{
+		Admin: &PreparedAdminDevice{
+			Device: &CheckpointedDevice{DeviceName: AdminDeviceName},
+		},
+	}
+}
+
 // newMixedPreparedDeviceList returns a list holding two devices of every kind,
 // interleaved. The interleaving is deliberate: a filter has to skip over other
 // kinds between two matches, and returning more than one device per kind keeps
@@ -125,6 +133,10 @@ func TestPreparedDeviceType(t *testing.T) {
 			device: newPreparedVfioDevice("vfio-0", "VFIO-0000"),
 			want:   VfioDeviceType,
 		},
+		"admin device": {
+			device: newPreparedAdminDevice(),
+			want:   AdminDeviceType,
+		},
 		// A device with none of the three kinds set is not produced by the
 		// prepare flow, but it is what unmarshalling a checkpoint entry with
 		// all device fields null yields. Type() must classify that as unknown
@@ -159,6 +171,10 @@ func TestPreparedDeviceCanonicalName(t *testing.T) {
 		"vfio device": {
 			device: newPreparedVfioDevice("vfio-0", "VFIO-0000"),
 			want:   "vfio-0",
+		},
+		"admin device": {
+			device: newPreparedAdminDevice(),
+			want:   AdminDeviceName,
 		},
 		"no kind set": {
 			device:    PreparedDevice{},
@@ -197,6 +213,17 @@ func TestPreparedDeviceCheckpointedName(t *testing.T) {
 			device: newPreparedVfioDevice("vfio-0", "VFIO-0000"),
 			want:   "vfio-0",
 			wantOK: true,
+		},
+		"admin device": {
+			device: newPreparedAdminDevice(),
+			want:   AdminDeviceName,
+			wantOK: true,
+		},
+		"admin device and full GPU set": {
+			device: PreparedDevice{
+				Gpu:   newPreparedGpu("gpu-0", "GPU-0000").Gpu,
+				Admin: newPreparedAdminDevice().Admin,
+			},
 		},
 		// The kind this one is missing is what CanonicalName panics on.
 		"no kind set": {
@@ -336,6 +363,12 @@ func TestPreparedDeviceGroupGetDevices(t *testing.T) {
 		DeviceName:   "gpu-vfio-0",
 		CDIDeviceIDs: []string{"nvidia.com/pgpu=0"},
 	}
+	admin := CheckpointedDevice{
+		Requests:     []string{"req-admin"},
+		PoolName:     "pool-a",
+		DeviceName:   AdminDeviceName,
+		CDIDeviceIDs: []string{"k8s.gpu.nvidia.com/claim=uid-gpu-admin"},
+	}
 
 	tests := map[string]struct {
 		group PreparedDeviceGroup
@@ -347,12 +380,14 @@ func TestPreparedDeviceGroupGetDevices(t *testing.T) {
 					{Gpu: &PreparedGpu{Device: &gpu}},
 					{Mig: &PreparedMigDevice{Device: &mig}},
 					{Vfio: &PreparedVfioDevice{Device: &vfio}},
+					{Admin: &PreparedAdminDevice{Device: &admin}},
 				},
 			},
 			want: []kubeletplugin.Device{
 				kubeletplugin.Device(gpu),
 				kubeletplugin.Device(mig),
 				kubeletplugin.Device(vfio),
+				kubeletplugin.Device(admin),
 			},
 		},
 		"drops devices that cannot be classified": {
