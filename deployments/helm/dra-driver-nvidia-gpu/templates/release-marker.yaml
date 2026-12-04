@@ -1,0 +1,47 @@
+# Copyright The Kubernetes Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- /* Render only when lookup is demonstrably live. Offline and GitOps
+renderers must not create a marker that a later live upgrade could mistake for
+proof of a fresh install. Namespace/default predates this release and remains
+available when the target namespace is being created, making it a conservative
+cluster-scoped capability sentinel. Offline/client rendering returns empty and
+produces a false negative, never false proof. A forbidden lookup or API error
+fails rendering.
+Install evaluates only the sentinel. Upgrade looks up the release marker only
+after the sentinel succeeds, and retains it only when it already exists. */}}
+{{- $marker := include "dra-driver-nvidia-gpu.releaseMarkerName" . }}
+{{- $liveLookup := lookup "v1" "Namespace" "" "default" }}
+{{- $renderMarker := false }}
+{{- if $liveLookup }}
+{{- if .Release.IsUpgrade }}
+{{- $existingMarker := lookup "v1" "ConfigMap" .Release.Namespace $marker }}
+{{- if $existingMarker }}
+{{- $renderMarker = true }}
+{{- end }}
+{{- else }}
+{{- $renderMarker = true }}
+{{- end }}
+{{- end }}
+{{- if $renderMarker }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $marker }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "dra-driver-nvidia-gpu.labels" . | nindent 4 }}
+data:
+  purpose: "Marks a release installed fresh by chart 0.6.0 or later; read by upgrade validation."
+{{- end }}

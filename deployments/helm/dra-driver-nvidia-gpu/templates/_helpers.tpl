@@ -109,6 +109,25 @@ Create the name of the service account to use
 {{- end }}
 
 {{/*
+Create the name of the ConfigMap containing KubeletPluginConfig profiles.
+*/}}
+{{- define "dra-driver-nvidia-gpu.gpuDriverConfigMapName" -}}
+{{- printf "%s-gpu-driver-config" (include "dra-driver-nvidia-gpu.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/*
+Name of the release marker ConfigMap. It marks a release that was installed
+fresh by chart 0.6 or later; a release upgraded from an older chart never gets
+it. The name depends on the release name only, so that nameOverride,
+fullnameOverride, and namespaceOverride cannot move it between upgrades.
+Release names have at most 53 characters, so the name stays well below the
+253-character object name limit.
+*/}}
+{{- define "dra-driver-nvidia-gpu.releaseMarkerName" -}}
+{{- printf "%s-dra-driver-nvidia-gpu-release" .Release.Name }}
+{{- end }}
+
+{{/*
 Create the name of the webhook service account to use
 */}}
 {{- define "dra-driver-nvidia-gpu.webhookServiceAccountName" -}}

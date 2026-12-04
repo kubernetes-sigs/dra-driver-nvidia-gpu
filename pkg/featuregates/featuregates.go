@@ -60,7 +60,9 @@ const (
 	// NVMLDeviceHealthCheck allows Device Health Checking using NVML.
 	NVMLDeviceHealthCheck featuregate.Feature = "NVMLDeviceHealthCheck"
 
-	// Enable dynamic MIG device management.
+	// Select dynamic MIG device management as the default MIG mode on nodes
+	// without an explicit mig.mode from a profile or the release-wide
+	// advertisement.
 	DynamicMIG featuregate.Feature = "DynamicMIG"
 
 	// ComputeDomainCliques enables using ComputeDomainClique CRD objects instead of
@@ -315,14 +317,6 @@ func ValidateFeatureGates() error {
 				return fmt.Errorf("feature gate %s requires %s to also be enabled", ComputeDomainDaemonSet, required)
 			}
 		}
-	}
-
-	if Enabled(DynamicMIG) && Enabled(PassthroughSupport) {
-		return fmt.Errorf("feature gate %s is currently mutually exclusive with %s", DynamicMIG, PassthroughSupport)
-	}
-
-	if Enabled(DynamicMIG) && Enabled(MPSSupport) {
-		return fmt.Errorf("feature gate %s is currently mutually exclusive with %s", DynamicMIG, MPSSupport)
 	}
 
 	if Enabled(PassthroughSupport) && Enabled(NVMLDeviceHealthCheck) {

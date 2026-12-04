@@ -23,8 +23,6 @@ import (
 
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/klog/v2"
-
-	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 )
 
 // The device name is the canonical device name announced by us a DRA
@@ -42,6 +40,9 @@ type PCIBusID = string
 type AllocatableDevices map[DeviceName]*AllocatableDevice
 type PerGPUAllocatableDevices struct {
 	allocatablesMap map[PCIBusID]AllocatableDevices
+	driverConfig    *DriverConfig
+	// unprepareOnlyDevices keeps profile-excluded devices only to tear down claims prepared before a rollout changed the profile.
+	unprepareOnlyDevices AllocatableDevices
 }
 
 // AllocatableDevice represents an individual device that can be allocated.
@@ -131,8 +132,8 @@ func (d AllocatableDevice) UUID() string {
 	}
 	if d.MigDynamic != nil {
 		// For now, the caller must sure to never call UUID() on such a device.
-		// This method for now exists because when the DynamicMIG feature gate
-		// is disabled, `AllocatableDevices` _can_ implement UUIDProvider; and
+		// This method for now exists because outside of dynamic MIG mode,
+		// `AllocatableDevices` _can_ implement UUIDProvider; and
 		// that feature is used throughout the code base. This needs
 		// restructuring and cleanup.
 		panic("unexpected UUID() call for AllocatableDevice of type MigDynamic")
@@ -210,13 +211,14 @@ func (d AllocatableDevices) GpuUUIDs() []string {
 }
 
 // Required for implementing UUIDProvider. Meant to return MIG device UUIDs.
-// Must not be called when the DynamicMIG featuregate is enabled.
+// Must not be called for dynamic MIG devices, which have no UUID before they
+// are created.
 func (d AllocatableDevices) MigDeviceUUIDs() []string {
-	if featuregates.Enabled(featuregates.DynamicMIG) {
-		panic("MigDeviceUUIDs() unexpectedly called (DynamicMIG is enabled)")
-	}
 	var uuids []string
 	for _, dev := range d {
+		if dev.Type() == MigDynamicDeviceType {
+			panic("MigDeviceUUIDs() unexpectedly called for a dynamic MIG device")
+		}
 		if dev.Type() == MigStaticDeviceType {
 			uuids = append(uuids, dev.UUID())
 		}
@@ -237,8 +239,7 @@ func (d AllocatableDevices) VfioDeviceUUIDs() []string {
 }
 
 // Required for implementing UUIDProvider. Meant to return full GPU UUIDs and
-// MIG device UUIDs. Must not be used when the DynamicMIG featuregate is
-// enabled. Unsure what it's supposed to return for VFIO devices.
+// MIG device UUIDs. Must not be used in dynamic MIG mode. Unsure what it's supposed to return for VFIO devices.
 func (d AllocatableDevices) UUIDs() []string {
 	var uuids []string
 	for _, dev := range d {
@@ -276,6 +277,13 @@ func (d *PerGPUAllocatableDevices) AddAllocatableDevice(allocatable *Allocatable
 	if allocatable == nil {
 		return fmt.Errorf("allocatable is nil")
 	}
+	if d.driverConfig != nil && !d.driverConfig.advertises(allocatable.Type()) {
+		if d.unprepareOnlyDevices == nil {
+			d.unprepareOnlyDevices = make(AllocatableDevices)
+		}
+		d.unprepareOnlyDevices[allocatable.CanonicalName()] = allocatable
+		return nil
+	}
 	pciBusID := allocatable.GetGPUPCIBusID()
 	if _, ok := d.allocatablesMap[pciBusID]; !ok {
 		d.allocatablesMap[pciBusID] = make(AllocatableDevices)
@@ -283,6 +291,28 @@ func (d *PerGPUAllocatableDevices) AddAllocatableDevice(allocatable *Allocatable
 	klog.V(4).Infof("Adding allocatable device %q for PCI bus ID: %s", allocatable.CanonicalName(), pciBusID)
 	d.allocatablesMap[pciBusID][allocatable.CanonicalName()] = allocatable
 	return nil
+}
+
+// ApplyDriverConfig removes disallowed device types from the allocatable
+// inventory while retaining their metadata so Unprepare can finish claims
+// checkpointed before a rollout changed this node's profile.
+func (d *PerGPUAllocatableDevices) ApplyDriverConfig(config *DriverConfig) {
+	d.driverConfig = config
+	if d.unprepareOnlyDevices == nil {
+		d.unprepareOnlyDevices = make(AllocatableDevices)
+	}
+	for pciBusID, devices := range d.allocatablesMap {
+		for name, device := range devices {
+			if config.advertises(device.Type()) {
+				continue
+			}
+			d.unprepareOnlyDevices[name] = device
+			delete(devices, name)
+		}
+		if len(devices) == 0 {
+			delete(d.allocatablesMap, pciBusID)
+		}
+	}
 }
 
 func (d *PerGPUAllocatableDevices) GetAllocatableDevice(deviceName DeviceName) *AllocatableDevice {
@@ -294,6 +324,20 @@ func (d *PerGPUAllocatableDevices) GetAllocatableDevice(deviceName DeviceName) *
 	return nil
 }
 
+// GetDeviceForUnprepare includes profile-excluded devices so Unprepare can tear down claims prepared before a rollout changed the profile.
+func (d *PerGPUAllocatableDevices) GetDeviceForUnprepare(deviceName DeviceName) *AllocatableDevice {
+	if device := d.GetAllocatableDevice(deviceName); device != nil {
+		return device
+	}
+	return d.unprepareOnlyDevices[deviceName]
+}
+
+// GetFilteredDevice returns metadata retained because the current profile
+// excluded the device from allocation.
+func (d *PerGPUAllocatableDevices) GetFilteredDevice(deviceName DeviceName) *AllocatableDevice {
+	return d.unprepareOnlyDevices[deviceName]
+}
+
 func (d *PerGPUAllocatableDevices) GetAllDevices() AllocatableDevices {
 	all := make(AllocatableDevices)
 	for _, devices := range d.allocatablesMap {
@@ -303,8 +347,8 @@ func (d *PerGPUAllocatableDevices) GetAllDevices() AllocatableDevices {
 }
 
 // TODO: This needs a code comment, clarifying the complexity across device
-// types. This function is tied to PassthroughSuppert and hence for now
-// guaranteed to not be exercised when DynamicMIG is enabled.
+// types. This function is tied to VFIO devices, which a node in dynamic MIG
+// mode never publishes, and hence for now not exercised in that mode.
 func (d *PerGPUAllocatableDevices) RemoveSiblingDevices(device *AllocatableDevice) {
 	var pciBusID string
 	switch device.Type() {
