@@ -485,11 +485,10 @@ func TestValidateFeatureGates(t *testing.T) {
 			description: "should be valid with cliques, DNS names and channel reservations",
 		},
 		{
-			name:         "DynamicMIG enabled with PassthroughSupport",
-			fgMap:        map[featuregate.Feature]bool{DynamicMIG: true, PassthroughSupport: true},
-			expectError:  true,
-			errorMessage: "feature gate DynamicMIG is currently mutually exclusive with PassthroughSupport",
-			description:  "should fail when both DynamicMIG and PassthroughSupport are enabled",
+			name:        "DynamicMIG enabled with PassthroughSupport",
+			fgMap:       map[featuregate.Feature]bool{DynamicMIG: true, PassthroughSupport: true},
+			expectError: false,
+			description: "should be valid because the GPU plugin rejects dynamic MIG with VFIO per node",
 		},
 		{
 			name:        "DynamicMIG enabled with NVMLDeviceHealthCheck",
@@ -498,11 +497,10 @@ func TestValidateFeatureGates(t *testing.T) {
 			description: "should allow DynamicMIG health monitoring",
 		},
 		{
-			name:         "DynamicMIG enabled with MPSSupport",
-			fgMap:        map[featuregate.Feature]bool{DynamicMIG: true, MPSSupport: true},
-			expectError:  true,
-			errorMessage: "feature gate DynamicMIG is currently mutually exclusive with MPSSupport",
-			description:  "should fail when both DynamicMIG and MPSSupport are enabled",
+			name:        "DynamicMIG enabled with MPSSupport",
+			fgMap:       map[featuregate.Feature]bool{DynamicMIG: true, MPSSupport: true},
+			expectError: false,
+			description: "should be valid because the GPU plugin rejects MPS on dynamic MIG nodes at Prepare",
 		},
 		{
 			name:        "Only DynamicMIG enabled",

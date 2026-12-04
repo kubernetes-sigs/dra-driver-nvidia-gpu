@@ -26,6 +26,7 @@ import (
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/mount-utils"
 
+	pluginconfigapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/config/v1alpha1"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 )
 
@@ -230,19 +231,6 @@ func (d *fakeNVMLMigDevice) GetUUID() (string, nvml.Return) {
 	return d.uuid, d.getUUIDRet
 }
 
-func enableDynamicMIGForTest(t *testing.T) {
-	t.Helper()
-	previous := featuregates.Enabled(featuregates.DynamicMIG)
-	require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{
-		string(featuregates.DynamicMIG): true,
-	}))
-	t.Cleanup(func() {
-		require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{
-			string(featuregates.DynamicMIG): previous,
-		}))
-	})
-}
-
 func testMigProfile() nvdev.MigProfile {
 	return &nvdev.MigProfileInfo{
 		C:              1,
@@ -255,8 +243,6 @@ func testMigProfile() nvdev.MigProfile {
 }
 
 func TestDeviceLibGetMigDevices(t *testing.T) {
-	enableDynamicMIGForTest(t)
-
 	migDevice := &fakeNVMLMigDevice{giID: 3, ciID: 4, uuid: "MIG-1"}
 	ci := &fakeNVMLComputeInstance{info: nvml.ComputeInstanceInfo{Id: 4, ProfileId: 7}}
 	gi := &fakeNVMLGpuInstance{
@@ -275,7 +261,7 @@ func TestDeviceLibGetMigDevices(t *testing.T) {
 		migEnabled:  true,
 		migProfiles: []*MigProfileInfo{{profile: testMigProfile()}},
 	}
-	l := deviceLib{devhandleByUUID: map[string]nvml.Device{gpuInfo.UUID: gpu}}
+	l := deviceLib{dynamicMIG: true, devhandleByUUID: map[string]nvml.Device{gpuInfo.UUID: gpu}}
 
 	got, err := l.getMigDevices(gpuInfo)
 	require.NoError(t, err)
@@ -293,8 +279,6 @@ func TestDeviceLibGetMigDevices(t *testing.T) {
 }
 
 func TestDeviceLibCreateMigDevice(t *testing.T) {
-	enableDynamicMIGForTest(t)
-
 	alternate := testMigProfile().GetInfo()
 	alternate.CIProfileID = nvml.COMPUTE_INSTANCE_PROFILE_1_SLICE_REV1
 	selectedProfile := nvml.ComputeInstanceProfileInfo{Id: uint32(alternate.CIProfileID), MultiprocessorCount: 16}
@@ -315,6 +299,7 @@ func TestDeviceLibCreateMigDevice(t *testing.T) {
 	ci.info.Device = gpu
 	parent := &GpuInfo{UUID: "GPU-1", minor: 1}
 	l := deviceLib{
+		dynamicMIG:      true,
 		Interface:       fakeNVMLDeviceLib{device: fakeNVDevice{}},
 		devhandleByUUID: map[string]nvml.Device{parent.UUID: gpu},
 	}
@@ -341,8 +326,6 @@ func TestDeviceLibCreateMigDevice(t *testing.T) {
 }
 
 func TestDeviceStateRollbackAfterComputeInstanceCreationFailure(t *testing.T) {
-	enableDynamicMIGForTest(t)
-
 	var events []string
 	migDevice := &fakeNVMLMigDevice{
 		giID:                    3,
@@ -372,6 +355,7 @@ func TestDeviceStateRollbackAfterComputeInstanceCreationFailure(t *testing.T) {
 		},
 	}
 	l := &deviceLib{
+		dynamicMIG:        true,
 		Interface:         fakeNVMLDeviceLib{device: fakeNVDevice{migEnabled: true}},
 		nvmllib:           nvmllib,
 		gpuInfosByUUID:    map[string]*GpuInfo{parent.UUID: parent},
@@ -406,7 +390,10 @@ func TestDeviceStateRollbackAfterComputeInstanceCreationFailure(t *testing.T) {
 	checkpoint := &Checkpoint{V2: &CheckpointV2{PreparedClaims: PreparedClaimsByUID{
 		"claim-uid": preparedClaim,
 	}}}
+	// An explicit dynamic mode selects MIG rollback with the DynamicMIG gate off.
+	setVfioTestFeatureGate(t, featuregates.DynamicMIG, false)
 	state := &DeviceState{
+		config:   &Config{driverConfig: migModeDriverConfig(pluginconfigapi.MigModeDynamic)},
 		nvdevlib: l,
 		perGPUAllocatable: &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{
 			parent.pciBusID: {
@@ -423,14 +410,13 @@ func TestDeviceStateRollbackAfterComputeInstanceCreationFailure(t *testing.T) {
 }
 
 func TestDeviceLibDeleteMigDevice(t *testing.T) {
-	enableDynamicMIGForTest(t)
-
 	var events []string
 	ci := &fakeNVMLComputeInstance{events: &events}
 	gi := &fakeNVMLGpuInstance{ci: ci, events: &events}
 	gpu := &fakeNVMLGPU{gi: gi, events: &events}
 	parent := &GpuInfo{UUID: "GPU-1", minor: 1}
 	l := deviceLib{
+		dynamicMIG:      true,
 		devhandleByUUID: map[string]nvml.Device{parent.UUID: gpu},
 		gpuInfosByUUID:  map[string]*GpuInfo{parent.UUID: parent},
 	}
