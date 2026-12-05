@@ -63,7 +63,7 @@ Static MIG support is enabled by default; no feature gate is required.
   supported GPUs, refer to the
   [NVIDIA MIG User Guide](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/#supported-gpus).
 - For static MIG, create the MIG partitions on the node before the driver starts.
-  Refer to [Configure static MIG](#configure-static-mig).
+  Refer to [How static MIG discovery works](../../concepts/gpu-allocation.md#how-static-mig-discovery-works).
 - For dynamic MIG, enable the `DynamicMIG` feature gate. Refer to
   [Enabling dynamic MIG](#enabling-dynamic-mig).
 
