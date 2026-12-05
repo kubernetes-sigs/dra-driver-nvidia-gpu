@@ -1314,9 +1314,10 @@ func (l deviceLib) deleteMigDevice(miglt *MigLiveTuple) error {
 	// Remainder, with `gi` actually being valid.
 	var ci nvml.ComputeInstance
 	cires := nvml.ERROR_NOT_FOUND
-	// A GI-only tuple (the GI was created, its CI never was) names no compute
-	// instance, and NVML may reject CI id 0 as INVALID_ARGUMENT: skip the lookup.
-	if ciId != 0 || miglt.MigUUID != "" {
+	// CI id 0 is a valid id that NVML accepts, so ciId cannot tell whether the
+	// MIG device had a CI. MigUUID is the only identifier in the live tuple that
+	// does: it is empty for a GI whose CI was never created, so skip the lookup.
+	if miglt.MigUUID != "" {
 		ci, cires = gi.GetComputeInstanceById(ciId)
 	}
 
@@ -1502,7 +1503,7 @@ func (l deviceLib) inspectMigProfilesAndPlacements(gpuInfo *GpuInfo, device nvde
 // `MigLiveTuple` is returned. If it doesn't exist, a nil pointer is returned.
 // if an NVML API call fails along the way, a nil pointer and a non-nil error is
 // returned. A GPU instance without a compute instance also counts as a match;
-// its `MigLiveTuple` then has CIID 0 and an empty MigUUID.
+// its `MigLiveTuple` then has an empty MigUUID.
 func (l deviceLib) FindMigDevBySpec(ms *MigSpecTuple) (*MigLiveTuple, error) {
 	var parentUUID string
 	parentPCIBusID := ms.ParentPCIBusID
@@ -1648,12 +1649,6 @@ func findGpuInstanceBySpec(parent nvml.Device, ms *MigSpecTuple) (*int, error) {
 			}
 			if int(giInfo.Placement.Start) != ms.PlacementStart {
 				continue
-			}
-			// Only claim a GI that has no CI: one with a CI is a full MIG
-			// device, which the handle walk is responsible for.
-			hasCI, err := gpuInstanceHasComputeInstance(gi)
-			if err != nil || hasCI {
-				return nil, err
 			}
 			giId := int(giInfo.Id)
 			return &giId, nil
