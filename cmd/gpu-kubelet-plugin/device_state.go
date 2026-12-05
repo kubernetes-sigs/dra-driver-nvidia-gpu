@@ -2159,6 +2159,39 @@ func (s *DeviceState) notifyTaintsChanged() {
 	}
 }
 
+// knownTaintSeries returns every (key, effect) pair the health monitor can
+// produce, so the tainted_devices gauge always exposes a bounded, fixed set
+// of series.
+func knownTaintSeries() []drametrics.TaintSeries {
+	keys := []string{TaintKeyXID, TaintKeyGPULost, TaintKeyUnmonitored}
+	effects := []resourceapi.DeviceTaintEffect{
+		resourceapi.DeviceTaintEffectNone,
+		resourceapi.DeviceTaintEffectNoSchedule,
+		resourceapi.DeviceTaintEffectNoExecute,
+	}
+	series := make([]drametrics.TaintSeries, 0, len(keys)*len(effects))
+	for _, k := range keys {
+		for _, e := range effects {
+			series = append(series, drametrics.TaintSeries{Key: k, Effect: string(e)})
+		}
+	}
+	return series
+}
+
+// syncTaintedDevicesGauge recomputes nvidia_dra_tainted_devices from the
+// in-memory taint state. It must be called without taintsMu held.
+func (s *DeviceState) syncTaintedDevicesGauge(nodeName string) {
+	counts := make(map[drametrics.TaintSeries]int)
+	s.taintsMu.RLock()
+	for _, d := range s.perGPUAllocatable.GetAllDevices() {
+		for _, t := range d.Taints() {
+			counts[drametrics.TaintSeries{Key: t.Key, Effect: string(t.Effect)}]++
+		}
+	}
+	s.taintsMu.RUnlock()
+	drametrics.SetTaintedDevices(nodeName, DriverName, knownTaintSeries(), counts)
+}
+
 // Returns false on nodes where GPU hardware is not MIG capable (L4/Ada,T4/Turing)
 // Used by the driver at startup to gate the DynamicMIG-specific code paths.
 func (s *DeviceState) IsMigCapable() bool {
