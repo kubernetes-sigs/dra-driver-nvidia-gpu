@@ -203,6 +203,27 @@ func TestGetConfigResultsMap(t *testing.T) {
 		assertNoConfigResult(t, got, ComputeDomainChannelType, "class-domain")
 	})
 
+	t.Run("request configs apply to prioritized list subrequests", func(t *testing.T) {
+		state := testDeviceState()
+		status := claimStatus(
+			[]resourceapi.DeviceRequestAllocationResult{
+				allocationResult("channel-request/first", DriverName, "channel-0", nil),
+				allocationResult("daemon-request/second", DriverName, "daemon-0", nil),
+			},
+			opaqueConfig(t, resourceapi.AllocationConfigSourceClaim, DriverName, []string{"channel-request"}, channelConfig("claim-domain")),
+			opaqueConfig(t, resourceapi.AllocationConfigSourceClaim, DriverName, []string{"daemon-request/second"}, daemonConfig("daemon-domain")),
+			opaqueConfig(t, resourceapi.AllocationConfigSourceClaim, DriverName, []string{"channel-request/other"}, channelConfig("other-domain")),
+		)
+
+		got, err := state.getConfigResultsMap(&status, configapi.StrictDecoder)
+
+		require.NoError(t, err)
+		require.Len(t, got, 2)
+		assertConfigResultDevices(t, got, ComputeDomainChannelType, "claim-domain", []string{"channel-0"})
+		assertConfigResultDevices(t, got, ComputeDomainDaemonType, "daemon-domain", []string{"daemon-0"})
+		assertNoConfigResult(t, got, ComputeDomainChannelType, "other-domain")
+	})
+
 	t.Run("rejects requested devices that are not allocatable", func(t *testing.T) {
 		state := testDeviceState()
 		status := claimStatus(

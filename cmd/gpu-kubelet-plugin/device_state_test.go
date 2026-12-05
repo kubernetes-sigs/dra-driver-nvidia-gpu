@@ -1241,3 +1241,96 @@ func TestUnprepareDevicesTimeSliceReset(t *testing.T) {
 		require.Error(t, err)
 	})
 }
+
+func TestGetConfigResultsMapPrioritizedListSubrequests(t *testing.T) {
+	state := &DeviceState{
+		perGPUAllocatable: &PerGPUAllocatableDevices{
+			allocatablesMap: map[PCIBusID]AllocatableDevices{
+				"0000:00:00.0": {"gpu-0": &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000"}}},
+				"0000:00:01.0": {"gpu-1": &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0001"}}},
+			},
+		},
+	}
+	gpuConfig := func(interval string) runtime.RawExtension {
+		return runtime.RawExtension{Raw: []byte(fmt.Sprintf(
+			`{"apiVersion":"resource.nvidia.com/v1beta1","kind":"GpuConfig","sharing":{"strategy":"TimeSlicing","timeSlicingConfig":{"interval":%q}}}`,
+			interval))}
+	}
+	claimConfig := func(requests []string, interval string) resourceapi.DeviceAllocationConfiguration {
+		return resourceapi.DeviceAllocationConfiguration{
+			Source:   resourceapi.AllocationConfigSourceClaim,
+			Requests: requests,
+			DeviceConfiguration: resourceapi.DeviceConfiguration{
+				Opaque: &resourceapi.OpaqueDeviceConfiguration{Driver: DriverName, Parameters: gpuConfig(interval)},
+			},
+		}
+	}
+	// intervalFor returns the time-slice interval of the config that applies
+	// to the device, or "" for the default config.
+	intervalFor := func(t *testing.T, got map[runtime.Object][]*resourceapi.DeviceRequestAllocationResult, device string) string {
+		t.Helper()
+		for config, results := range got {
+			for _, r := range results {
+				if r.Device != device {
+					continue
+				}
+				gpu, ok := config.(*configapi.GpuConfig)
+				require.True(t, ok, "unexpected config type %T", config)
+				if gpu.Sharing == nil || gpu.Sharing.TimeSlicingConfig == nil || gpu.Sharing.TimeSlicingConfig.Interval == nil {
+					return ""
+				}
+				return string(*gpu.Sharing.TimeSlicingConfig.Interval)
+			}
+		}
+		t.Fatalf("no config for device %s", device)
+		return ""
+	}
+
+	tests := []struct {
+		name    string
+		configs []resourceapi.DeviceAllocationConfiguration
+		want    map[string]string
+	}{
+		{
+			name:    "config for the main request applies to its subrequests",
+			configs: []resourceapi.DeviceAllocationConfiguration{claimConfig([]string{"gpu"}, "Long")},
+			want:    map[string]string{"gpu-0": "Long", "gpu-1": ""},
+		},
+		{
+			name:    "config for a subrequest applies to it",
+			configs: []resourceapi.DeviceAllocationConfiguration{claimConfig([]string{"gpu/full"}, "Short")},
+			want:    map[string]string{"gpu-0": "Short", "gpu-1": ""},
+		},
+		{
+			name:    "config for another subrequest does not apply",
+			configs: []resourceapi.DeviceAllocationConfiguration{claimConfig([]string{"gpu/other"}, "Short")},
+			want:    map[string]string{"gpu-0": "", "gpu-1": ""},
+		},
+		{
+			name: "later config takes precedence",
+			configs: []resourceapi.DeviceAllocationConfiguration{
+				claimConfig([]string{"gpu/full"}, "Short"),
+				claimConfig([]string{"gpu"}, "Medium"),
+			},
+			want: map[string]string{"gpu-0": "Medium", "gpu-1": ""},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			allocation := &resourceapi.AllocationResult{
+				Devices: resourceapi.DeviceAllocationResult{
+					Results: []resourceapi.DeviceRequestAllocationResult{
+						{Request: "gpu/full", Driver: DriverName, Pool: "node", Device: "gpu-0"},
+						{Request: "other", Driver: DriverName, Pool: "node", Device: "gpu-1"},
+					},
+					Config: tc.configs,
+				},
+			}
+			got, err := state.getConfigResultsMap(allocation)
+			require.NoError(t, err)
+			for device, want := range tc.want {
+				require.Equal(t, want, intervalFor(t, got, device), "device %s", device)
+			}
+		})
+	}
+}

@@ -797,3 +797,17 @@ func TestClaimAdmissionStaticDaemon(t *testing.T) {
 	assert.NotEqual(t, f.allocation(t, "team-a", "a").Channel, f.allocation(t, "team-b", "b").Channel)
 	assert.Empty(t, f.m.inflight, "static IMEX daemons do not own nodes")
 }
+
+func TestChannelDomainIDPrioritizedListSubrequests(t *testing.T) {
+	claim := allocatedChannelClaim(t, "a", "ns", "cd-claim", "node-1", "job")
+	require.Equal(t, []string{"channel"}, claim.Status.Allocation.Devices.Config[0].Requests)
+
+	// A config for the main request applies to all of its subrequests.
+	assert.Equal(t, "cd-claim", channelDomainID(claim, "channel/first"))
+	assert.Empty(t, channelDomainID(claim, "other/channel"))
+
+	// A config for a subrequest applies to that subrequest only.
+	claim.Status.Allocation.Devices.Config[0].Requests = []string{"channel/first"}
+	assert.Equal(t, "cd-claim", channelDomainID(claim, "channel/first"))
+	assert.Empty(t, channelDomainID(claim, "channel/second"))
+}
