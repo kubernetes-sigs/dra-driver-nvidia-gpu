@@ -270,13 +270,28 @@ e2e-gcp-nvkind:
 
 # Run the Go/Ginkgo e2e suite against the current kubectl context. Assumes
 # the cluster already has GPU Operator (minimal mode) + the DRA driver
-# installed. The -tags=e2e build tag keeps this out of `make test`.
+# installed. The -tags=e2e build tag keeps this out of `make test`. Only the
+# ./test/e2e package runs; the suites in its subdirectories have their own
+# targets.
 E2E_LABEL_FILTER ?= !vfio
 .PHONY: test-e2e
 test-e2e:
 	ARTIFACTS=$${ARTIFACTS:-/tmp/test-e2e-artifacts}; mkdir -p $$ARTIFACTS; \
-	go test -mod=vendor -tags=e2e -v -timeout=30m ./test/e2e/... \
+	go test -mod=vendor -tags=e2e -v -timeout=30m ./test/e2e \
 	  -ginkgo.v -ginkgo.label-filter='$(E2E_LABEL_FILTER)' -ginkgo.junit-report=$$ARTIFACTS/junit_01.xml
+
+
+E2E_FM_LABEL_FILTER ?=
+E2E_FM_TIMEOUT ?= 24h
+TESTS_OUT ?= $(CURDIR)/tests-out
+.PHONY: test-e2e-fm-partitioning test-e2e-fm-vfio
+test-e2e-fm-partitioning: E2E_FM_SUITE = fmpartitioning
+test-e2e-fm-vfio: E2E_FM_SUITE = fmvfio
+test-e2e-fm-partitioning test-e2e-fm-vfio:
+	mkdir -p $(TESTS_OUT); \
+	TESTS_OUT=$(TESTS_OUT) go test -mod=vendor -tags=e2e -v -timeout=$(E2E_FM_TIMEOUT) ./test/e2e/$(E2E_FM_SUITE) \
+	  -ginkgo.v $(if $(E2E_FM_LABEL_FILTER),-ginkgo.label-filter='$(E2E_FM_LABEL_FILTER)') \
+	  -ginkgo.junit-report=$(TESTS_OUT)/junit-$(E2E_FM_SUITE).xml
 
 # Run only the VFIO passthrough e2e specs (requires IOMMU-capable GPUs and the
 # PassthroughSupport feature gate enabled on the driver).
