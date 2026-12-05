@@ -17,6 +17,7 @@ limitations under the License.
 package workqueue
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -28,6 +29,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientworkqueue "k8s.io/client-go/util/workqueue"
+	"k8s.io/klog/v2"
+	"k8s.io/klog/v2/textlogger"
 )
 
 func TestEnqueue(t *testing.T) {
@@ -80,9 +83,17 @@ func TestEnqueue(t *testing.T) {
 	})
 
 	t.Run("EnqueueInvalid", func(t *testing.T) {
+		// This input intentionally produces an error. Assert the diagnostic
+		// without printing it as an unexplained error in a passing test run.
+		state := klog.CaptureState()
+		defer state.Restore()
+		var logs bytes.Buffer
+		klog.SetLogger(textlogger.NewLogger(textlogger.NewConfig(textlogger.Output(&logs))))
+
 		callback := func(ctx context.Context, obj any) error { return nil }
 		wq.EnqueueWithKey("NotRuntimeObject", "invalid", callback)
 		require.NotContains(t, wq.activeOps, "invalid")
+		require.Contains(t, logs.String(), "unexpected object type string: runtime.Object required")
 	})
 
 	t.Run("NilCallback", func(t *testing.T) {

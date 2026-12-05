@@ -40,6 +40,12 @@ import (
 // fixture's fake API server.
 func startAdmission(t testing.TB, f *admissionFixture) {
 	t.Helper()
+	// Size the fake tracker's own watch channels for the full burst of creates
+	// and status updates. This fixture must not run in parallel because the
+	// setting is package-global. Cleanup stops the informers before restoring it.
+	prev := watch.DefaultChanSize
+	watch.DefaultChanSize = 100000
+	t.Cleanup(func() { watch.DefaultChanSize = prev })
 	bufferWatches(f.client)
 	ctx, cancel := context.WithCancel(context.Background())
 	require.NoError(t, f.m.Start(ctx))
