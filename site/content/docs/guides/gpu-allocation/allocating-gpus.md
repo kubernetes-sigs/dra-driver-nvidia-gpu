@@ -526,7 +526,8 @@ is useful when you need, for example, more than 40 GiB to distinguish an A100
 ## Combine attribute and capacity selectors
 
 CEL expressions can combine multiple conditions in one selector. This example
-requests a Hopper GPU with more than 80 GiB of memory:
+requests a Hopper GPU with more than 80 GB of memory.
+An H100 80GB reports 81559 MiB, which is less than 80 GiB, so the selector uses the decimal quantity `80G`:
 
 1. Create the `ResourceClaimTemplate` manifest:
 
@@ -548,7 +549,7 @@ requests a Hopper GPU with more than 80 GiB of memory:
                  expression: |
                    device.attributes['gpu.nvidia.com'].architecture == 'Hopper'
                    &&
-                   device.capacity['gpu.nvidia.com'].memory.isGreaterThan(quantity("80Gi"))
+                   device.capacity['gpu.nvidia.com'].memory.isGreaterThan(quantity("80G"))
    ```
 
    Save it as `hopper-80g-gpu.yaml`.
@@ -599,7 +600,7 @@ requests a Hopper GPU with more than 80 GiB of memory:
    kubectl apply -f hopper-80g-pod.yaml
    ```
 
-5. Verify that the pod was allocated a Hopper GPU with more than 80 GiB of memory:
+5. Verify that the pod was allocated a Hopper GPU with more than 80 GB of memory:
 
    ```bash
    kubectl exec -n gpu-example hopper-80g-pod -- nvidia-smi -L
