@@ -87,6 +87,12 @@ func (d fakeNVDevice) GetPCIBusID() (string, error)                      { retur
 func (d fakeNVDevice) GetAddressingModeAsString() (string, error)        { return "", nil }
 func (d fakeNVDevice) GetModuleId() (int, nvml.Return)                   { return 0, nvml.ERROR_NOT_SUPPORTED }
 
+// GetArchitecture reports Ampere, where maybeDisableMigMode leaves MIG mode
+// alone, so a teardown walk that finds no MIG device stops there.
+func (d fakeNVDevice) GetArchitecture() (nvml.DeviceArchitecture, nvml.Return) {
+	return nvml.DEVICE_ARCH_AMPERE, nvml.SUCCESS
+}
+
 func (d fakeNVDevice) VisitMigProfiles(visit func(nvdev.MigProfile) error) error {
 	for _, profile := range d.profiles {
 		if err := visit(profile); err != nil {
@@ -106,11 +112,16 @@ func (d fakeNVDevice) GetGpuInstancePossiblePlacements(*nvml.GpuInstanceProfileI
 
 type fakeNVMLGPU struct {
 	nvml.Device
-	migDevice       nvml.Device
-	gi              nvml.GpuInstance
-	giProfile       nvml.GpuInstanceProfileInfo
+	migDevice nvml.Device
+	gi        nvml.GpuInstance
+	giProfile nvml.GpuInstanceProfileInfo
+	// giProfiles maps a GPU instance profile index to its info. When nil,
+	// index 0 maps to giProfile. Unmapped indices yield ERROR_NOT_SUPPORTED.
+	giProfiles      map[int]nvml.GpuInstanceProfileInfo
 	setMigModeCalls []int
 	events          *[]string
+	// getGpuInstancesRet is returned by GetGpuInstances when not SUCCESS.
+	getGpuInstancesRet nvml.Return
 }
 
 func (*fakeNVMLGPU) GetMaxMigDeviceCount() (int, nvml.Return) {
@@ -128,8 +139,31 @@ func (d *fakeNVMLGPU) GetGpuInstanceById(int) (nvml.GpuInstance, nvml.Return) {
 	return d.gi, nvml.SUCCESS
 }
 
-func (d *fakeNVMLGPU) GetGpuInstanceProfileInfo(int) (nvml.GpuInstanceProfileInfo, nvml.Return) {
-	return d.giProfile, nvml.SUCCESS
+// GetGpuInstances models NVML listing the GPU instances of a profile,
+// including ones that have no compute instance (and hence no MIG handle).
+func (d *fakeNVMLGPU) GetGpuInstances(info *nvml.GpuInstanceProfileInfo) ([]nvml.GpuInstance, nvml.Return) {
+	if d.getGpuInstancesRet != nvml.SUCCESS {
+		return nil, d.getGpuInstancesRet
+	}
+	if d.gi == nil || info.Id != d.giProfile.Id {
+		return nil, nvml.SUCCESS
+	}
+	if gi, ok := d.gi.(*fakeNVMLGpuInstance); ok && gi.destroyed {
+		return nil, nvml.SUCCESS
+	}
+	return []nvml.GpuInstance{d.gi}, nvml.SUCCESS
+}
+
+func (d *fakeNVMLGPU) GetGpuInstanceProfileInfo(index int) (nvml.GpuInstanceProfileInfo, nvml.Return) {
+	profiles := d.giProfiles
+	if profiles == nil {
+		profiles = map[int]nvml.GpuInstanceProfileInfo{0: d.giProfile}
+	}
+	info, ok := profiles[index]
+	if !ok {
+		return nvml.GpuInstanceProfileInfo{}, nvml.ERROR_NOT_SUPPORTED
+	}
+	return info, nvml.SUCCESS
 }
 
 func (d *fakeNVMLGPU) CreateGpuInstanceWithPlacement(*nvml.GpuInstanceProfileInfo, *nvml.GpuInstancePlacement) (nvml.GpuInstance, nvml.Return) {
@@ -159,7 +193,11 @@ type fakeNVMLGpuInstance struct {
 	createdCIProfile         *nvml.ComputeInstanceProfileInfo
 	createComputeInstanceRet nvml.Return
 	getComputeInstanceRet    nvml.Return
-	events                   *[]string
+	// computeInstances is what GetComputeInstances lists, keyed by CI
+	// profile ID.
+	computeInstances map[uint32][]nvml.ComputeInstance
+	events           *[]string
+	destroyed        bool
 }
 
 func (g *fakeNVMLGpuInstance) GetInfo() (nvml.GpuInstanceInfo, nvml.Return) {
@@ -168,6 +206,18 @@ func (g *fakeNVMLGpuInstance) GetInfo() (nvml.GpuInstanceInfo, nvml.Return) {
 
 func (g *fakeNVMLGpuInstance) GetComputeInstanceById(int) (nvml.ComputeInstance, nvml.Return) {
 	return g.ci, g.getComputeInstanceRet
+}
+
+// GetComputeInstances lists computeInstances when set, else `ci` until it is
+// destroyed.
+func (g *fakeNVMLGpuInstance) GetComputeInstances(info *nvml.ComputeInstanceProfileInfo) ([]nvml.ComputeInstance, nvml.Return) {
+	if g.computeInstances != nil {
+		return g.computeInstances[info.Id], nvml.SUCCESS
+	}
+	if ci, ok := g.ci.(*fakeNVMLComputeInstance); ok && !ci.destroyed {
+		return []nvml.ComputeInstance{ci}, nvml.SUCCESS
+	}
+	return nil, nvml.SUCCESS
 }
 
 func (g *fakeNVMLGpuInstance) GetComputeInstanceProfileInfo(profileID, engineID int) (nvml.ComputeInstanceProfileInfo, nvml.Return) {
@@ -186,6 +236,7 @@ func (g *fakeNVMLGpuInstance) CreateComputeInstance(profile *nvml.ComputeInstanc
 }
 
 func (g *fakeNVMLGpuInstance) Destroy() nvml.Return {
+	g.destroyed = true
 	if g.events != nil {
 		*g.events = append(*g.events, "destroy-gi")
 	}
@@ -194,8 +245,9 @@ func (g *fakeNVMLGpuInstance) Destroy() nvml.Return {
 
 type fakeNVMLComputeInstance struct {
 	nvml.ComputeInstance
-	info   nvml.ComputeInstanceInfo
-	events *[]string
+	info      nvml.ComputeInstanceInfo
+	events    *[]string
+	destroyed bool
 }
 
 func (c *fakeNVMLComputeInstance) GetInfo() (nvml.ComputeInstanceInfo, nvml.Return) {
@@ -203,6 +255,7 @@ func (c *fakeNVMLComputeInstance) GetInfo() (nvml.ComputeInstanceInfo, nvml.Retu
 }
 
 func (c *fakeNVMLComputeInstance) Destroy() nvml.Return {
+	c.destroyed = true
 	if c.events != nil {
 		*c.events = append(*c.events, "destroy-ci")
 	}
@@ -435,10 +488,49 @@ func TestDeviceLibDeleteMigDevice(t *testing.T) {
 		gpuInfosByUUID:  map[string]*GpuInfo{parent.UUID: parent},
 	}
 
-	err := l.deleteMigDevice(&MigLiveTuple{ParentUUID: parent.UUID, GIID: 3, CIID: 4})
+	err := l.deleteMigDevice(&MigLiveTuple{ParentUUID: parent.UUID, GIID: 3, CIID: 4, MigUUID: "MIG-1"})
 	require.NoError(t, err)
 	require.Equal(t, []string{"destroy-ci", "destroy-gi", "set-mig-mode"}, events)
 	require.Equal(t, []int{nvml.DEVICE_MIG_DISABLE}, gpu.setMigModeCalls)
+}
+
+// The MIG UUID is what tells deleteMigDevice that a compute instance exists:
+// CI id 0 is a valid id, so a tuple without a UUID names no compute instance
+// whatever its CIID, and only the GPU instance is destroyed.
+func TestDeviceLibDeleteMigDeviceCIDecidedByMigUUID(t *testing.T) {
+	enableDynamicMIGForTest(t)
+
+	tests := map[string]struct {
+		live       MigLiveTuple
+		wantEvents []string
+	}{
+		"no UUID, CI id 0: GI only":               {live: MigLiveTuple{GIID: 3, CIID: 0}, wantEvents: []string{"destroy-gi"}},
+		"no UUID, nonzero CI id: GI only":         {live: MigLiveTuple{GIID: 3, CIID: 7}, wantEvents: []string{"destroy-gi"}},
+		"UUID, CI id 0 is a valid CI: CI then GI": {live: MigLiveTuple{GIID: 3, CIID: 0, MigUUID: "MIG-1"}, wantEvents: []string{"destroy-ci", "destroy-gi"}},
+		"UUID, nonzero CI id: CI then GI":         {live: MigLiveTuple{GIID: 3, CIID: 7, MigUUID: "MIG-1"}, wantEvents: []string{"destroy-ci", "destroy-gi"}},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			var events []string
+			ci := &fakeNVMLComputeInstance{events: &events}
+			gi := &fakeNVMLGpuInstance{
+				info:   nvml.GpuInstanceInfo{Id: 3, ProfileId: 19, Placement: nvml.GpuInstancePlacement{Start: 2, Size: 1}},
+				ci:     ci,
+				events: &events,
+			}
+			gpu := &fakeNVMLGPU{gi: gi, giProfile: nvml.GpuInstanceProfileInfo{Id: 19}}
+			parent := &GpuInfo{UUID: "GPU-1", minor: 1}
+			l := deviceLib{
+				devhandleByUUID: map[string]nvml.Device{parent.UUID: gpu},
+				gpuInfosByUUID:  map[string]*GpuInfo{parent.UUID: parent},
+			}
+
+			live := tc.live
+			live.ParentUUID = parent.UUID
+			require.NoError(t, l.deleteMigDevice(&live))
+			require.Equal(t, tc.wantEvents, events)
+		})
+	}
 }
 
 func withoutMigDeviceRuntimeFields(info *MigDeviceInfo) *MigDeviceInfo {
@@ -526,4 +618,87 @@ func TestDeviceLibInspectMigProfilesAndPlacements(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeviceLibFindMigDevBySpecGPUInstanceWithoutComputeInstance(t *testing.T) {
+	enableDynamicMIGForTest(t)
+
+	tests := map[string]struct {
+		profileID          int
+		placementStart     int
+		wantGIID           int
+		wantFound          bool
+		getGpuInstancesRet nvml.Return
+	}{
+		"orphan GI matching profile and placement is found": {profileID: 19, placementStart: 2, wantGIID: 3, wantFound: true},
+		"orphan GI at another placement is not matched":     {profileID: 19, placementStart: 4},
+		"orphan GI of another profile is not matched":       {profileID: 14, placementStart: 2},
+		"MIG disabled: no GPU instances is not an error":    {profileID: 19, placementStart: 2, getGpuInstancesRet: nvml.ERROR_NOT_SUPPORTED},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			// Prepare created the GI, then CI creation failed: the GI exists
+			// but no MIG device handle does (GetMigDeviceHandleByIndex yields
+			// ERROR_NOT_FOUND for every index).
+			var events []string
+			gi := &fakeNVMLGpuInstance{
+				info:      nvml.GpuInstanceInfo{Id: 3, ProfileId: 19, Placement: nvml.GpuInstancePlacement{Start: 2, Size: 1}},
+				ciProfile: nvml.ComputeInstanceProfileInfo{Id: 7},
+				events:    &events,
+			}
+			gpu := &fakeNVMLGPU{gi: gi, giProfile: nvml.GpuInstanceProfileInfo{Id: 19}, getGpuInstancesRet: tc.getGpuInstancesRet, events: &events}
+			parent := &GpuInfo{UUID: "GPU-1", minor: 1, pciBusID: "0000:01:00.0"}
+			l := deviceLib{
+				nvmllib: &mockNVMLLibrary{
+					deviceGetHandleByUUIDFunc: func(string) (nvml.Device, nvml.Return) { return gpu, nvml.SUCCESS },
+				},
+				gpuInfosByUUID:    map[string]*GpuInfo{parent.UUID: parent},
+				gpuUUIDbyPCIBusID: map[PCIBusID]string{parent.pciBusID: parent.UUID},
+				devhandleByUUID:   make(map[string]nvml.Device),
+			}
+
+			got, err := l.FindMigDevBySpec(&MigSpecTuple{
+				ParentMinor:    parent.minor,
+				ProfileID:      tc.profileID,
+				PlacementStart: tc.placementStart,
+			})
+			require.NoError(t, err)
+			require.Empty(t, events, "a lookup must not change MIG state")
+			if !tc.wantFound {
+				require.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			require.Equal(t, tc.wantGIID, got.GIID)
+			require.Equal(t, parent.UUID, got.ParentUUID)
+		})
+	}
+}
+
+// Rollback after CI creation failed: the GI is left without a CI and without a
+// MIG device handle, and must still be destroyed.
+func TestDeviceStateRollbackDestroysGPUInstanceWithoutComputeInstance(t *testing.T) {
+	enableDynamicMIGForTest(t)
+
+	var events []string
+	gi := &fakeNVMLGpuInstance{
+		info:                  nvml.GpuInstanceInfo{Id: 3, ProfileId: 19, Placement: nvml.GpuInstancePlacement{Start: 2, Size: 1}},
+		getComputeInstanceRet: nvml.ERROR_NOT_FOUND,
+		events:                &events,
+	}
+	gpu := &fakeNVMLGPU{gi: gi, giProfile: nvml.GpuInstanceProfileInfo{Id: 19}, events: &events}
+	parent := &GpuInfo{UUID: "GPU-1", minor: 1, pciBusID: "0000:01:00.0"}
+	state := &DeviceState{nvdevlib: &deviceLib{
+		nvmllib: &mockNVMLLibrary{
+			deviceGetHandleByUUIDFunc: func(string) (nvml.Device, nvml.Return) { return gpu, nvml.SUCCESS },
+		},
+		gpuInfosByUUID:    map[string]*GpuInfo{parent.UUID: parent},
+		gpuUUIDbyPCIBusID: map[PCIBusID]string{parent.pciBusID: parent.UUID},
+		devhandleByUUID:   make(map[string]nvml.Device),
+	}}
+
+	err := state.deleteMigDevIfExistsAndNotUsedByCompletedClaim(
+		&MigSpecTuple{ParentMinor: parent.minor, ProfileID: 19, PlacementStart: 2}, "gpu-1-mig-1g10gb-19-2", nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"destroy-gi", "set-mig-mode"}, events)
 }
