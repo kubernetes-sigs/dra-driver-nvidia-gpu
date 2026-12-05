@@ -60,6 +60,15 @@
 {{- fail $error }}
 {{- end }}
 
+{{- range .Values.kubeletPlugin.containers.computeDomains.env }}
+{{- if eq .name "ADDITIONAL_NAMESPACES" }}
+{{- $error := "" }}
+{{- $error = printf "%s\nkubeletPlugin.containers.computeDomains.env sets ADDITIONAL_NAMESPACES." $error }}
+{{- $error = printf "%s\nSet resources.computeDomains.additionalNamespaces instead." $error }}
+{{- fail $error }}
+{{- end }}
+{{- end }}
+
 {{- if .Values.webhook.enabled }}
 {{- if not .Values.webhook.tls }}
 {{- $error := "" }}

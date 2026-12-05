@@ -81,6 +81,11 @@ resources:
     enabled: true
   computeDomains:
     enabled: true
+    # additionalNamespaces lists namespaces of earlier driver installs that may
+    # still run ComputeDomain daemons, for example after an upgrade into a new
+    # namespace. The controller, kubelet plugin and webhook accept daemons and
+    # their claims in these namespaces as well as the driver namespace.
+    additionalNamespaces: []
     # Changing `imex.daemonLifecycle` on a cluster with active ComputeDomain workloads
     # is not supported and is not enforced by the driver, drain and remove existing ComputeDomains first.
     imex:

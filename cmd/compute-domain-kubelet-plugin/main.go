@@ -72,6 +72,7 @@ type Flags struct {
 	imexMode                      string
 	imexIsolation                 string
 	imexHostSocketPath            string
+	additionalNamespaces          cli.StringSlice
 }
 
 type Config struct {
@@ -106,10 +107,16 @@ func newApp() *cli.App {
 		},
 		&cli.StringFlag{
 			Name:        "namespace",
-			Usage:       "The namespace used for the custom resources.",
+			Usage:       "The namespace of the pod this plugin is running in, set through the downward API.",
 			Value:       "default",
 			Destination: &flags.namespace,
 			EnvVars:     []string{"NAMESPACE"},
+		},
+		&cli.StringSliceFlag{
+			Name:        "additional-namespaces",
+			Usage:       "Additional namespaces where the driver can manage resources.",
+			Destination: &flags.additionalNamespaces,
+			EnvVars:     []string{"ADDITIONAL_NAMESPACES"},
 		},
 		&cli.StringFlag{
 			Name:        "http-endpoint",
