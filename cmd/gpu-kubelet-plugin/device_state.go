@@ -1065,6 +1065,12 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 		}
 	}
 
+	if featuregates.Enabled(featuregates.DynamicMIG) && featuregates.Enabled(featuregates.MPSSupport) {
+		if err := s.validateNoMpsOnDynamicMigDevices(configResultsMap); err != nil {
+			return nil, fmt.Errorf("claim %s: %w", ResourceClaimToString(claim), err)
+		}
+	}
+
 	if s.fabricManagerPartitioningEnabled() {
 		if err := s.activateFabricPartition(claim); err != nil {
 			return nil, err
@@ -1476,11 +1482,11 @@ func (s *DeviceState) applySharingConfig(ctx context.Context, config configapi.S
 		if isConsumableSharesEnabled(s.config) {
 			return nil, fmt.Errorf("MPS sharing is not supported when consumable shares is enabled")
 		}
-		if featuregates.Enabled(featuregates.DynamicMIG) {
+		if len(requestedDevices.GetMigDynamicDevices()) > 0 {
 			// TODO: create MIG device first, get its UUID, and then enable MPS
 			// for that device -- probably based on a `PreparedDevicesList`, and
 			// not based on `AllocatableDevices`.
-			return nil, fmt.Errorf("MPS is not yet supported when using featureGates.DynamicMIG=true")
+			return nil, fmt.Errorf("MPS sharing is not supported for dynamic MIG devices (requests: %v)", requests)
 		}
 		mpsc, err := config.GetMpsConfig()
 		if err != nil {
@@ -1780,6 +1786,33 @@ func (s *DeviceState) requestedNonAdminDevices(claim *resourceapi.ResourceClaim)
 		requested[r.Device] = struct{}{}
 	}
 	return requested
+}
+
+// validateNoMpsOnDynamicMigDevices rejects MPS sharing on dynamic MIG devices.
+// An MPS control daemon is started for the UUIDs of the devices it serves, but
+// a dynamic MIG device only gets its UUID when it is created, which happens
+// after sharing configs are applied. Run this before prepareDevices mutates any
+// device or sharing state, so that a rejected claim does not start an MPS
+// daemon or activate a Fabric Manager partition for its other device groups.
+func (s *DeviceState) validateNoMpsOnDynamicMigDevices(configResultsMap map[runtime.Object][]*resourceapi.DeviceRequestAllocationResult) error {
+	for c, results := range configResultsMap {
+		migConfig, ok := c.(*configapi.MigDeviceConfig)
+		if !ok || !migConfig.Sharing.IsMps() {
+			continue
+		}
+		var requests []string
+		for _, r := range results {
+			device := s.perGPUAllocatable.GetAllocatableDevice(r.Device)
+			if device != nil && device.Type() == MigDynamicDeviceType {
+				requests = append(requests, r.Request)
+			}
+		}
+		if len(requests) > 0 {
+			slices.Sort(requests)
+			return fmt.Errorf("MPS sharing is not supported for dynamic MIG devices (requests: %v)", slices.Compact(requests))
+		}
+	}
+	return nil
 }
 
 // validateNoOverlappingPreparedDevices checks whether the given claim requests any device that is

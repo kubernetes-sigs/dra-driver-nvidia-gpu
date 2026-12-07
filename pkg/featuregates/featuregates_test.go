@@ -498,11 +498,10 @@ func TestValidateFeatureGates(t *testing.T) {
 			description: "should allow DynamicMIG health monitoring",
 		},
 		{
-			name:         "DynamicMIG enabled with MPSSupport",
-			fgMap:        map[featuregate.Feature]bool{DynamicMIG: true, MPSSupport: true},
-			expectError:  true,
-			errorMessage: "feature gate DynamicMIG is currently mutually exclusive with MPSSupport",
-			description:  "should fail when both DynamicMIG and MPSSupport are enabled",
+			name:        "DynamicMIG enabled with MPSSupport",
+			fgMap:       map[featuregate.Feature]bool{DynamicMIG: true, MPSSupport: true},
+			expectError: false,
+			description: "should allow MPS on full GPUs while DynamicMIG is enabled",
 		},
 		{
 			name:        "Only DynamicMIG enabled",

@@ -57,7 +57,6 @@ The following feature gate combinations are mutually exclusive and cannot be ena
 | Combination | Reason |
 | --- | --- |
 | `DynamicMIG` + `PassthroughSupport` | Mutually exclusive |
-| `DynamicMIG` + `MPSSupport` | Mutually exclusive |
 | `PassthroughSupport` + `NVMLDeviceHealthCheck` | Mutually exclusive |
 
 The feature gates below have the following dependencies:
