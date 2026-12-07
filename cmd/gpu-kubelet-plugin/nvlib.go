@@ -1611,7 +1611,7 @@ func (l deviceLib) enableGPUPersistenceMode(pciAddress string) error {
 	}
 
 	// Check if persistence mode is already enabled.
-	mode, ret := device.GetPersistenceMode()
+	mode, ret := nvml.DeviceGetPersistenceMode(device)
 	if ret != nvml.SUCCESS {
 		return fmt.Errorf("error getting persistence mode: %w", ret)
 	}
