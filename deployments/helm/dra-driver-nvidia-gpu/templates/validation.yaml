@@ -69,6 +69,17 @@
 {{- end }}
 {{- end }}
 
+{{- if .Values.resources.computeDomains.additionalNamespaces }}
+{{- range .Values.controller.containers.computeDomain.env }}
+{{- if eq .name "ADDITIONAL_NAMESPACES" }}
+{{- $error := "" }}
+{{- $error = printf "%s\nBoth resources.computeDomains.additionalNamespaces and ADDITIONAL_NAMESPACES in controller.containers.computeDomain.env are set." $error }}
+{{- $error = printf "%s\nMove the namespaces to resources.computeDomains.additionalNamespaces and remove the env entry." $error }}
+{{- fail $error }}
+{{- end }}
+{{- end }}
+{{- end }}
+
 {{- if .Values.webhook.enabled }}
 {{- if not .Values.webhook.tls }}
 {{- $error := "" }}
