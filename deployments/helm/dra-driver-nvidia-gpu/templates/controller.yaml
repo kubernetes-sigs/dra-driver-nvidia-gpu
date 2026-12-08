@@ -128,6 +128,12 @@ spec:
         - name: IMEX_CONFIG_OVERRIDES
           value: "{{ range $key, $value := .Values.resources.computeDomains.imex.config }}{{ $key }}={{ $value }},{{ end }}"
         {{- end }}
+        {{- if .Values.resources.computeDomains.additionalNamespaces }}
+        {{- with include "dra-driver-nvidia-gpu.additionalNamespaces" . }}
+        - name: ADDITIONAL_NAMESPACES
+          value: {{ . | quote }}
+        {{- end }}
+        {{- end }}
         {{- with .Values.controller.containers.computeDomain.env }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
