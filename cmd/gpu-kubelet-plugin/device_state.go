@@ -379,6 +379,12 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 		return nil, fmt.Errorf("unable to prepare claim %v: %w", claimUID, err)
 	}
 
+	if featuregates.Enabled(featuregates.MPSSupport) {
+		if err := s.validateMpsClaim(claim); err != nil {
+			return nil, fmt.Errorf("unable to prepare claim %v: %w", claimUID, err)
+		}
+	}
+
 	tucp0 := time.Now()
 	err = s.updateCheckpoint(ctx, func(cp *Checkpoint) {
 		cp.V2.PreparedClaims[claimUID] = PreparedClaim{
@@ -1062,12 +1068,6 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 		}
 		if vfioGroups > 1 {
 			return nil, fmt.Errorf("claim %s contains %d VFIO device groups, but at most one is supported per claim", ResourceClaimToString(claim), vfioGroups)
-		}
-	}
-
-	if featuregates.Enabled(featuregates.DynamicMIG) && featuregates.Enabled(featuregates.MPSSupport) {
-		if err := s.validateNoMpsOnDynamicMigDevices(configResultsMap); err != nil {
-			return nil, fmt.Errorf("claim %s: %w", ResourceClaimToString(claim), err)
 		}
 	}
 
@@ -1788,31 +1788,82 @@ func (s *DeviceState) requestedNonAdminDevices(claim *resourceapi.ResourceClaim)
 	return requested
 }
 
-// validateNoMpsOnDynamicMigDevices rejects MPS sharing on dynamic MIG devices.
-// An MPS control daemon is started for the UUIDs of the devices it serves, but
-// a dynamic MIG device only gets its UUID when it is created, which happens
-// after sharing configs are applied. Run this before prepareDevices mutates any
-// device or sharing state, so that a rejected claim does not start an MPS
-// daemon or activate a Fabric Manager partition for its other device groups.
-func (s *DeviceState) validateNoMpsOnDynamicMigDevices(configResultsMap map[runtime.Object][]*resourceapi.DeviceRequestAllocationResult) error {
+// validateMpsClaim rejects MPS configurations that cannot be prepared. Run it
+// before the claim is checkpointed as PrepareStarted, so that a rejected claim
+// is never recorded and starts no MPS daemon or Fabric Manager partition.
+//
+// Prepare starts one MPS daemon per MPS sharing config, serving only the
+// devices that config applies to, and a CUDA process with the MPS settings can
+// only use those devices. A dynamic MIG device gets its UUID only when it is
+// created, after the MPS daemon must already be started for it.
+//
+// A claim with MPS sharing must put all of its non-admin devices in MPS
+// groups, since a container receiving the whole claim could not use the others
+// through CUDA. A claim with MIG devices must use a single MPS group. Claims
+// with only full GPUs may still use several MPS groups, which only works if
+// each container references the requests of one group.
+func (s *DeviceState) validateMpsClaim(claim *resourceapi.ResourceClaim) error {
+	configResultsMap, err := s.getConfigResultsMap(claim.Status.Allocation)
+	if err != nil {
+		return err
+	}
+
+	var mpsGroups int
+	var hasMig bool
+	var mpsRequests, nonMpsRequests, dynMigRequests []string
 	for c, results := range configResultsMap {
-		migConfig, ok := c.(*configapi.MigDeviceConfig)
-		if !ok || !migConfig.Sharing.IsMps() {
-			continue
+		isMps := isMpsConfig(c)
+		if isMps {
+			mpsGroups++
 		}
-		var requests []string
 		for _, r := range results {
+			if ptr.Deref(r.AdminAccess, false) {
+				continue
+			}
 			device := s.perGPUAllocatable.GetAllocatableDevice(r.Device)
-			if device != nil && device.Type() == MigDynamicDeviceType {
-				requests = append(requests, r.Request)
+			if device.IsStaticOrDynMigDevice() {
+				hasMig = true
+			}
+			if !isMps {
+				nonMpsRequests = append(nonMpsRequests, r.Request)
+				continue
+			}
+			mpsRequests = append(mpsRequests, r.Request)
+			if device.Type() == MigDynamicDeviceType {
+				dynMigRequests = append(dynMigRequests, r.Request)
 			}
 		}
-		if len(requests) > 0 {
-			slices.Sort(requests)
-			return fmt.Errorf("MPS sharing is not supported for dynamic MIG devices (requests: %v)", slices.Compact(requests))
-		}
+	}
+
+	if mpsGroups == 0 {
+		return nil
+	}
+	if len(dynMigRequests) > 0 {
+		return fmt.Errorf("MPS sharing is not supported for dynamic MIG devices (requests: %v)", sortedUnique(dynMigRequests))
+	}
+	if hasMig && mpsGroups > 1 {
+		return fmt.Errorf("a claim with MIG devices can use at most one MPS sharing config (MPS requests: %v)", sortedUnique(mpsRequests))
+	}
+	if len(nonMpsRequests) > 0 {
+		return fmt.Errorf("a claim with MPS sharing cannot contain devices that its MPS daemon does not serve (MPS requests: %v, other requests: %v)", sortedUnique(mpsRequests), sortedUnique(nonMpsRequests))
 	}
 	return nil
+}
+
+func sortedUnique(s []string) []string {
+	slices.Sort(s)
+	return slices.Compact(s)
+}
+
+func isMpsConfig(c runtime.Object) bool {
+	switch config := c.(type) {
+	case *configapi.GpuConfig:
+		return config.Sharing.IsMps()
+	case *configapi.MigDeviceConfig:
+		return config.Sharing.IsMps()
+	default:
+		return false
+	}
 }
 
 // validateNoOverlappingPreparedDevices checks whether the given claim requests any device that is

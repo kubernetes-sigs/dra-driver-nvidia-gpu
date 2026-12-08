@@ -315,66 +315,199 @@ func TestApplySharingConfigMpsDisallowedWithConsumableShares(t *testing.T) {
 	})
 }
 
-func TestValidateNoMpsOnDynamicMigDevices(t *testing.T) {
+func TestValidateMpsClaim(t *testing.T) {
 	perGPU := &PerGPUAllocatableDevices{
 		allocatablesMap: map[PCIBusID]AllocatableDevices{
 			"0000:00:00.0": {
 				"gpu-0": &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000"}},
 			},
 			"0000:00:01.0": {
-				"gpu-1-mig-0": &AllocatableDevice{MigDynamic: &MigSpec{Parent: &GpuInfo{UUID: "GPU-0001"}}},
-				"gpu-1-mig-1": &AllocatableDevice{MigDynamic: &MigSpec{Parent: &GpuInfo{UUID: "GPU-0001"}}},
+				"gpu-1": &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0001"}},
+			},
+			"0000:00:02.0": {
+				"gpu-2-mig-dynamic-0": &AllocatableDevice{MigDynamic: &MigSpec{Parent: &GpuInfo{UUID: "GPU-0002"}}},
+				"gpu-2-mig-dynamic-1": &AllocatableDevice{MigDynamic: &MigSpec{Parent: &GpuInfo{UUID: "GPU-0002"}}},
+			},
+			"0000:00:03.0": {
+				"gpu-3-mig-static-0": &AllocatableDevice{MigStatic: &MigDeviceInfo{UUID: "MIG-0003-0"}},
+				"gpu-3-mig-static-1": &AllocatableDevice{MigStatic: &MigDeviceInfo{UUID: "MIG-0003-1"}},
 			},
 		},
 	}
 	state := &DeviceState{perGPUAllocatable: perGPU}
 
-	gpuMps := &configapi.GpuConfig{Sharing: &configapi.GpuSharing{Strategy: configapi.MpsStrategy}}
-	migMps := &configapi.MigDeviceConfig{Sharing: &configapi.MigDeviceSharing{Strategy: configapi.MpsStrategy}}
-	migDefault := configapi.DefaultMigDeviceConfig()
-
-	gpuResult := &resourceapi.DeviceRequestAllocationResult{Request: "gpu", Device: "gpu-0"}
-	migResult0 := &resourceapi.DeviceRequestAllocationResult{Request: "mig", Device: "gpu-1-mig-0"}
-	migResult1 := &resourceapi.DeviceRequestAllocationResult{Request: "mig", Device: "gpu-1-mig-1"}
+	sharing := func(kind, strategy string, requests ...string) resourceapi.DeviceAllocationConfiguration {
+		return resourceapi.DeviceAllocationConfiguration{
+			Source:   resourceapi.AllocationConfigSourceClaim,
+			Requests: requests,
+			DeviceConfiguration: resourceapi.DeviceConfiguration{
+				Opaque: &resourceapi.OpaqueDeviceConfiguration{
+					Driver: DriverName,
+					Parameters: runtime.RawExtension{Raw: []byte(fmt.Sprintf(`{
+						"apiVersion": "resource.nvidia.com/v1beta1",
+						"kind": %q,
+						"sharing": {"strategy": %q}
+					}`, kind, strategy))},
+				},
+			},
+		}
+	}
+	gpuMps := func(requests ...string) resourceapi.DeviceAllocationConfiguration {
+		return sharing(configapi.GpuConfigKind, string(configapi.MpsStrategy), requests...)
+	}
+	gpuTimeSlicing := func(requests ...string) resourceapi.DeviceAllocationConfiguration {
+		return sharing(configapi.GpuConfigKind, string(configapi.TimeSlicingStrategy), requests...)
+	}
+	migMps := func(requests ...string) resourceapi.DeviceAllocationConfiguration {
+		return sharing(configapi.MigDeviceConfigKind, string(configapi.MpsStrategy), requests...)
+	}
+	result := func(request, device string) resourceapi.DeviceRequestAllocationResult {
+		return resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Pool: "node", Request: request, Device: device}
+	}
+	adminResult := func(request, device string) resourceapi.DeviceRequestAllocationResult {
+		r := result(request, device)
+		r.AdminAccess = ptr.To(true)
+		return r
+	}
 
 	tests := map[string]struct {
-		configResults map[runtime.Object][]*resourceapi.DeviceRequestAllocationResult
+		configs       []resourceapi.DeviceAllocationConfiguration
+		results       []resourceapi.DeviceRequestAllocationResult
 		expectedError string
 	}{
+		"MIG devices without MPS": {
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("dyn", "gpu-2-mig-dynamic-0"),
+				result("static", "gpu-3-mig-static-0"),
+			},
+		},
 		"MPS on full GPU": {
-			configResults: map[runtime.Object][]*resourceapi.DeviceRequestAllocationResult{
-				gpuMps: {gpuResult},
+			configs: []resourceapi.DeviceAllocationConfiguration{gpuMps("gpu")},
+			results: []resourceapi.DeviceRequestAllocationResult{result("gpu", "gpu-0")},
+		},
+		"MPS on full GPU with another full GPU": {
+			configs: []resourceapi.DeviceAllocationConfiguration{gpuMps("mps")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("mps", "gpu-0"),
+				result("plain", "gpu-1"),
+			},
+			expectedError: "a claim with MPS sharing cannot contain devices that its MPS daemon does not serve (MPS requests: [mps], other requests: [plain])",
+		},
+		"MPS on full GPU with time-sliced full GPU": {
+			configs: []resourceapi.DeviceAllocationConfiguration{gpuMps("mps"), gpuTimeSlicing("ts")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("mps", "gpu-0"),
+				result("ts", "gpu-1"),
+			},
+			expectedError: "a claim with MPS sharing cannot contain devices that its MPS daemon does not serve (MPS requests: [mps], other requests: [ts])",
+		},
+		"MPS on full GPU with admin access to another full GPU": {
+			configs: []resourceapi.DeviceAllocationConfiguration{gpuMps("mps")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("mps", "gpu-0"),
+				adminResult("admin", "gpu-1"),
 			},
 		},
-		"dynamic MIG without sharing": {
-			configResults: map[runtime.Object][]*resourceapi.DeviceRequestAllocationResult{
-				migDefault: {migResult0},
+		"MPS on full GPUs in two groups": {
+			configs: []resourceapi.DeviceAllocationConfiguration{gpuMps("gpu-a"), gpuMps("gpu-b")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("gpu-a", "gpu-0"),
+				result("gpu-b", "gpu-1"),
 			},
 		},
-		"MPS on full GPU and dynamic MIG without sharing in the same claim": {
-			configResults: map[runtime.Object][]*resourceapi.DeviceRequestAllocationResult{
-				gpuMps:     {gpuResult},
-				migDefault: {migResult0},
+		"MPS on static MIG devices in one group": {
+			configs: []resourceapi.DeviceAllocationConfiguration{migMps("mig")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("mig", "gpu-3-mig-static-0"),
+				result("mig", "gpu-3-mig-static-1"),
+			},
+		},
+		"MPS on static MIG device with admin access to a full GPU": {
+			configs: []resourceapi.DeviceAllocationConfiguration{migMps("mig")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("mig", "gpu-3-mig-static-0"),
+				adminResult("admin", "gpu-0"),
 			},
 		},
 		"MPS on dynamic MIG": {
-			configResults: map[runtime.Object][]*resourceapi.DeviceRequestAllocationResult{
-				migMps: {migResult0, migResult1},
+			configs: []resourceapi.DeviceAllocationConfiguration{migMps("mig")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("mig", "gpu-2-mig-dynamic-0"),
+				result("mig", "gpu-2-mig-dynamic-1"),
 			},
 			expectedError: "MPS sharing is not supported for dynamic MIG devices (requests: [mig])",
 		},
-		"MPS on full GPU and on dynamic MIG in the same claim": {
-			configResults: map[runtime.Object][]*resourceapi.DeviceRequestAllocationResult{
-				gpuMps: {gpuResult},
-				migMps: {migResult0},
+		"MPS on full GPU and on dynamic MIG": {
+			configs: []resourceapi.DeviceAllocationConfiguration{gpuMps("gpu"), migMps("mig")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("gpu", "gpu-0"),
+				result("mig", "gpu-2-mig-dynamic-0"),
 			},
 			expectedError: "MPS sharing is not supported for dynamic MIG devices (requests: [mig])",
+		},
+		"MPS on full GPU with dynamic MIG device": {
+			configs: []resourceapi.DeviceAllocationConfiguration{gpuMps("gpu")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("gpu", "gpu-0"),
+				result("mig", "gpu-2-mig-dynamic-0"),
+			},
+			expectedError: "a claim with MPS sharing cannot contain devices that its MPS daemon does not serve (MPS requests: [gpu], other requests: [mig])",
+		},
+		"MPS on full GPU with static MIG device": {
+			configs: []resourceapi.DeviceAllocationConfiguration{gpuMps("gpu")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("gpu", "gpu-0"),
+				result("mig", "gpu-3-mig-static-0"),
+			},
+			expectedError: "a claim with MPS sharing cannot contain devices that its MPS daemon does not serve (MPS requests: [gpu], other requests: [mig])",
+		},
+		"MPS on static MIG device with full GPU": {
+			configs: []resourceapi.DeviceAllocationConfiguration{migMps("mig")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("mig", "gpu-3-mig-static-0"),
+				result("gpu", "gpu-0"),
+			},
+			expectedError: "a claim with MPS sharing cannot contain devices that its MPS daemon does not serve (MPS requests: [mig], other requests: [gpu])",
+		},
+		"MPS on static MIG device with another static MIG device": {
+			configs: []resourceapi.DeviceAllocationConfiguration{migMps("mps-mig")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("mps-mig", "gpu-3-mig-static-0"),
+				result("plain-mig", "gpu-3-mig-static-1"),
+			},
+			expectedError: "a claim with MPS sharing cannot contain devices that its MPS daemon does not serve (MPS requests: [mps-mig], other requests: [plain-mig])",
+		},
+		"MPS on full GPU with MPS on static MIG device": {
+			configs: []resourceapi.DeviceAllocationConfiguration{gpuMps("gpu"), migMps("mig")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("gpu", "gpu-0"),
+				result("mig", "gpu-3-mig-static-0"),
+			},
+			expectedError: "a claim with MIG devices can use at most one MPS sharing config (MPS requests: [gpu mig])",
+		},
+		"MPS on static MIG devices in two groups": {
+			configs: []resourceapi.DeviceAllocationConfiguration{migMps("mig-a"), migMps("mig-b")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("mig-a", "gpu-3-mig-static-0"),
+				result("mig-b", "gpu-3-mig-static-1"),
+			},
+			expectedError: "a claim with MIG devices can use at most one MPS sharing config (MPS requests: [mig-a mig-b])",
 		},
 	}
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			err := state.validateNoMpsOnDynamicMigDevices(tc.configResults)
+			claim := &resourceapi.ResourceClaim{
+				Status: resourceapi.ResourceClaimStatus{
+					Allocation: &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{
+							Results: tc.results,
+							Config:  tc.configs,
+						},
+					},
+				},
+			}
+			err := state.validateMpsClaim(claim)
 			if tc.expectedError == "" {
 				require.NoError(t, err)
 				return

@@ -104,7 +104,10 @@ no action is required.
   across containers, use Multi-Process Service (MPS) instead with the
   `MPSSupport` feature gate. MPS on MIG devices requires static MIG. With
   `DynamicMIG` enabled, MPS is supported on full GPUs only, and a claim that
-  sets `strategy: MPS` in a `MigDeviceConfig` fails to prepare.
+  sets `strategy: MPS` in a `MigDeviceConfig` fails to prepare. A claim that
+  uses MPS and contains MIG devices also fails to prepare unless a single MPS
+  sharing configuration applies to all of its devices, including any full
+  GPUs.
 - Static MIG partitions must be configured before the driver starts. In static
   mode, the driver does not modify the node's MIG configuration. Partitions added
   after the driver starts are not discovered until the GPU kubelet plugin
