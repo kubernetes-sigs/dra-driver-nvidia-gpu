@@ -884,8 +884,14 @@ func (l deviceLib) enumerateGpuVfioDevices(perGPUAllocatable *PerGPUAllocatableD
 	for idx, pci := range gpuPciDevices {
 		klog.Infof("Adding VFIO device for discovered GPU PCI device: %s", pci.Address)
 
-		parent := perGPUAllocatable.GetGPUDeviceByPCIBusID(pci.Address)
-		if parent != nil && !parent.Gpu.vfioEnabled {
+		var parentGpuInfo *GpuInfo
+		if parentUUID, ok := l.gpuUUIDbyPCIBusID[pci.Address]; ok {
+			if info, ok := l.gpuInfosByUUID[parentUUID]; ok {
+				parentGpuInfo = info
+			}
+
+		}
+		if parentGpuInfo != nil && !parentGpuInfo.vfioEnabled {
 			klog.Infof("Skipping VFIO device for discovered GPU PCI device: %s, vfio is not enabled", pci.Address)
 			continue
 		}
@@ -906,8 +912,8 @@ func (l deviceLib) enumerateGpuVfioDevices(perGPUAllocatable *PerGPUAllocatableD
 			return fmt.Errorf("error getting GPU info from PCI device: %w", err)
 		}
 
-		if parent != nil {
-			vfioDeviceInfo.parent = parent.Gpu
+		if parentGpuInfo != nil {
+			vfioDeviceInfo.parent = parentGpuInfo
 		} else {
 			// Its likely that the parent is nil because the GPU is prepared in passthrough mode.
 			klog.V(4).Infof("Skipping association with parent GPU device for VFIO device: %s", pci.Address)
