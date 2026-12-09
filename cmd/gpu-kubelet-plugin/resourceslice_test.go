@@ -19,10 +19,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"github.com/stretchr/testify/require"
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/dynamic-resource-allocation/resourceslice"
@@ -81,6 +83,7 @@ func TestGenerateSliceForGPU(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			setVfioTestFeatureGate(t, featuregates.DynamicMIG, true)
 			setVfioTestFeatureGate(t, featuregates.PassthroughSupport, tc.passthrough)
 			inventory := map[PCIBusID]AllocatableDevices{}
 			if tc.devices != nil {
@@ -90,6 +93,43 @@ func TestGenerateSliceForGPU(t *testing.T) {
 			require.Equal(t, tc.want, state.generateSliceForGPU(tc.checkpoint, pci))
 		})
 	}
+
+	t.Run("It publishes static MIG devices without partition counters", func(t *testing.T) {
+		setVfioTestFeatureGate(t, featuregates.DynamicMIG, false)
+		setVfioTestFeatureGate(t, featuregates.PassthroughSupport, true)
+		parent := newTestGpuInfo(nil)
+		parent.migEnabled = true
+		parent.pciBusID = pci
+		devices := AllocatableDevices{}
+		uuids := []string{"MIG-a", "MIG-b"}
+		for start, uuid := range uuids {
+			device := &AllocatableDevice{MigStatic: &MigDeviceInfo{
+				parent:         parent,
+				ParentUUID:     parent.UUID,
+				UUID:           uuid,
+				Profile:        "1g.10gb",
+				GiProfileID:    19,
+				PlacementStart: start,
+				PlacementSize:  1,
+				giProfileInfo:  &nvml.GpuInstanceProfileInfo{MemorySizeMB: 10240},
+			}}
+			devices[device.CanonicalName()] = device
+		}
+		state := &DeviceState{perGPUAllocatable: &PerGPUAllocatableDevices{
+			allocatablesMap: map[PCIBusID]AllocatableDevices{pci: devices},
+		}}
+
+		slice := state.generateSliceForGPU(nil, pci)
+		require.Empty(t, slice.SharedCounters)
+		require.Len(t, slice.Devices, len(uuids))
+		for start, device := range slice.Devices {
+			require.Equal(t, fmt.Sprintf("gpu-0-mig-1g10gb-19-%d", start), device.Name)
+			require.Equal(t, &uuids[start], device.Attributes["uuid"].StringValue)
+			placement := resourceapi.QualifiedName(fmt.Sprintf("memorySlice%d", start))
+			require.Equal(t, int64(1), capValue(t, device.Capacity, placement))
+			require.Empty(t, device.ConsumesCounters)
+		}
+	})
 }
 
 func newSliceCheckpointTestState(t *testing.T) *DeviceState {
