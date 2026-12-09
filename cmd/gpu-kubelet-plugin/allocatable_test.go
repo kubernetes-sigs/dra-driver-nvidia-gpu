@@ -268,15 +268,15 @@ func TestPerGPUAddGPUAllocatables(t *testing.T) {
 	gpu := &AllocatableDevice{Gpu: &GpuInfo{index: 0, minor: 0, UUID: "GPU-a", pciBusID: "0000:01:00.0"}}
 	require.NoError(t, p.AddGPUAllocatables("0000:01:00.0", AllocatableDevices{"gpu-0": gpu}))
 
-	got := p.GetGPUDeviceByPCIBusID("0000:01:00.0")
+	got := p.GetAllocatableDevice("gpu-0")
 	require.NotNil(t, got)
 	assert.Equal(t, "GPU-a", got.UUID())
 
-	assert.Nil(t, p.GetGPUDeviceByPCIBusID("0000:99:00.0"), "unknown bus id returns nil")
-
 	require.NoError(t, p.AddGPUAllocatables("0000:02:00.0",
 		AllocatableDevices{"vfio-0": {Vfio: &VfioDeviceInfo{index: 0, PciBusID: "0000:02:00.0"}}}))
-	assert.Nil(t, p.GetGPUDeviceByPCIBusID("0000:02:00.0"))
+	got = p.GetAllocatableDevice("vfio-0")
+	require.NotNil(t, got)
+	assert.Equal(t, "0000:02:00.0", got.Vfio.PciBusID)
 }
 
 func TestPerGPUAddAllocatableDevice(t *testing.T) {

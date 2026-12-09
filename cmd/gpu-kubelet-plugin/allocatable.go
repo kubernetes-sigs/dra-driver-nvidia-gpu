@@ -250,20 +250,6 @@ func (d AllocatableDevices) UUIDs() []string {
 	return uuids
 }
 
-func (d *PerGPUAllocatableDevices) GetGPUDeviceByPCIBusID(pciBusID string) *AllocatableDevice {
-	d.Lock()
-	defer d.Unlock()
-	if devices, ok := d.allocatablesMap[pciBusID]; ok {
-		for _, device := range devices {
-			if device.Type() != GpuDeviceType {
-				continue
-			}
-			return device
-		}
-	}
-	return nil
-}
-
 func (d *PerGPUAllocatableDevices) AddGPUAllocatables(pciBusID string, allocatables AllocatableDevices) error {
 	d.Lock()
 	defer d.Unlock()
