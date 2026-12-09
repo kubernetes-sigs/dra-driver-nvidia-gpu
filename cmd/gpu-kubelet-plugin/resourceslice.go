@@ -60,10 +60,16 @@ func (s *DeviceState) generateSliceForGPU(checkpointedSlices map[string]resource
 			}
 		}
 
-		// Add all allocatable devices for this physical GPU to this slice.
-		// This includes not-yet-manifested MIG devices, and the physical
-		// GPU itself.
-		slice.Devices = append(slice.Devices, device.PartGetDevice(s.config))
+		if device.Type() != MigStaticDeviceType {
+			// Add all allocatable devices for this physical GPU to this slice.
+			// This includes not-yet-manifested MIG devices, and the physical
+			// GPU itself.
+			slice.Devices = append(slice.Devices, device.PartGetDevice(s.config))
+		} else {
+			// Static MIG devices don't support partitionable devices.
+			// Add them without any counter consumption.
+			slice.Devices = append(slice.Devices, device.GetDevice(s.config))
+		}
 	}
 
 	if gpuInfo != nil {
