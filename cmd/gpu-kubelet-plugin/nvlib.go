@@ -423,7 +423,7 @@ func (l deviceLib) discoverMigDevicesByGPU(gpuInfo *GpuInfo) ([]*AllocatableDevi
 }
 
 // TODO: Need go-nvlib util for this.
-func (l deviceLib) DiscoverGPUByPCIBusID(pciBusID string) (*AllocatableDevice, []*AllocatableDevice, error) {
+func (l deviceLib) DiscoverGPUByPCIBusID(index int, pciBusID string) (*AllocatableDevice, []*AllocatableDevice, error) {
 	shutdown, ret := l.ensureNVML()
 	if ret != nvml.SUCCESS {
 		return nil, nil, fmt.Errorf("ensureNVML failed: %w", ret)
@@ -435,14 +435,14 @@ func (l deviceLib) DiscoverGPUByPCIBusID(pciBusID string) (*AllocatableDevice, [
 	err := l.VisitDevices(func(i int, d nvdev.Device) error {
 		gpuPCIBusID, err := d.GetPCIBusID()
 		if err != nil {
-			return fmt.Errorf("error getting PCI bus ID for device %d: %w", i, err)
+			return fmt.Errorf("error getting PCI bus ID for nvml device %d: %w", i, err)
 		}
 		if gpuPCIBusID != pciBusID {
 			return nil
 		}
-		gpuInfo, err := l.getGpuInfo(i, d)
+		gpuInfo, err := l.getGpuInfo(index, d)
 		if err != nil {
-			return fmt.Errorf("error getting info for GPU %d: %w", i, err)
+			return fmt.Errorf("error getting info for GPU %d: %w", index, err)
 		}
 		// Store gpuInfo object for later re-use (lookup by UUID).
 		l.gpuInfosByUUID[gpuInfo.UUID] = gpuInfo
@@ -455,7 +455,7 @@ func (l deviceLib) DiscoverGPUByPCIBusID(pciBusID string) (*AllocatableDevice, [
 		if featuregates.Enabled(featuregates.DynamicMIG) {
 			dynamicMIGCapable, err := isDynamicMIGCapable(gpuInfo, d)
 			if err != nil {
-				return fmt.Errorf("error determining DynamicMIG support for GPU %v: %w", i, err)
+				return fmt.Errorf("error determining DynamicMIG support for GPU %v: %w", index, err)
 			}
 
 			// gpuInfo.migEnabled is captured once during enumeration and is
@@ -472,7 +472,7 @@ func (l deviceLib) DiscoverGPUByPCIBusID(pciBusID string) (*AllocatableDevice, [
 				// capacities as reported by individual MIG profiles).
 				migspecs, err := l.inspectMigProfilesAndPlacements(gpuInfo, d)
 				if err != nil {
-					return fmt.Errorf("error getting MIG info for GPU %v: %w", i, err)
+					return fmt.Errorf("error getting MIG info for GPU %v: %w", index, err)
 				}
 
 				// When migEnabled is true, parentdev is intentionally NOT added
@@ -593,9 +593,13 @@ func (l deviceLib) ObliterateStaleMIGDevices(expectedDeviceNames []DeviceName) e
 		// During plugin startup, we would've already reserved the index for the GPU
 		// (either during checkpoint restore or during device enumeration),
 		// so we don't expect to receive a -1 index here.
-		gpuIndex := i
-		if idx := l.gpuIndexer.Get(pciBusID); idx != -1 {
-			gpuIndex = idx
+		gpuIndex := l.gpuIndexer.Get(pciBusID)
+		if gpuIndex == -1 {
+			minor, ret := d.GetMinorNumber()
+			if ret != nvml.SUCCESS {
+				return fmt.Errorf("error getting minor number for nvml device %d: %w", i, ret)
+			}
+			gpuIndex = int(minor)
 		}
 		ginfo, err := l.getGpuInfo(gpuIndex, d)
 		if err != nil {
