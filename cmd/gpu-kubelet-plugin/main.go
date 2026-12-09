@@ -75,6 +75,7 @@ type Config struct {
 	clientsets           pkgflags.ClientSets
 	imagePullSecretNames []string
 	imagePullPolicy      string
+	gpuProfile           *gpuProfile
 }
 
 func (c Config) DriverPluginPath() string {

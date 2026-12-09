@@ -143,12 +143,19 @@ func newFabricManager(nvdevlib *deviceLib, driver *root.Driver) (*fabricmanager.
 	return fmManager, nil
 }
 
+func (s *DeviceState) gpuProfile() *gpuProfile {
+	if s.config == nil {
+		return nil
+	}
+	return s.config.gpuProfile
+}
+
 func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 	driver := root.New(root.WithDriverRoot(config.flags.containerDriverRoot))
 	devRoot := driver.DevRoot
 	klog.Infof("Using devRoot=%v", devRoot)
 
-	nvdevlib, err := newDeviceLib(driver, config.flags.hostRoot)
+	nvdevlib, err := newDeviceLib(driver, config.flags.hostRoot, config.gpuProfile)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create device library: %w", err)
 	}
@@ -660,7 +667,7 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 // device configuration is idempotent.
 func (s *DeviceState) rollbackPartiallyPreparedClaim(ctx context.Context, cuid string, pc PreparedClaim, checkpoint *Checkpoint) error {
 	// Attempt rollback of MIG devices if DynamicMIG is enabled.
-	if featuregates.Enabled(featuregates.DynamicMIG) {
+	if s.gpuProfile().dynamicMIG() {
 		allocDevsForClaim := s.getAllocatableDevicesForClaim(cuid, pc)
 		migDevices := allocDevsForClaim.GetMigDynamicDevices()
 		if len(migDevices) > 0 {
@@ -691,7 +698,7 @@ func (s *DeviceState) unpreparePartiallyPreparedClaim(ctx context.Context, cuid 
 	allocDevsForClaim := s.getAllocatableDevicesForClaim(cuid, pc)
 
 	// Attempt rollback of MIG devices if DynamicMIG is enabled.
-	if featuregates.Enabled(featuregates.DynamicMIG) {
+	if s.gpuProfile().dynamicMIG() {
 		migDevices := allocDevsForClaim.GetMigDynamicDevices()
 		if len(migDevices) > 0 {
 			klog.V(2).Infof("unprepare: MIG rollback for partially prepared claim %s (devices: %d)", PreparedClaimToString(&pc, cuid), len(migDevices))
@@ -1227,7 +1234,7 @@ func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, dev
 			case GpuDeviceType:
 				klog.V(4).Infof("Unprepare: regular GPU: noop (GPU %s)", device.Gpu.Info.String())
 			case PreparedMigDeviceType:
-				if featuregates.Enabled(featuregates.DynamicMIG) {
+				if s.gpuProfile().dynamicMIG() {
 					mig := device.Mig.Concrete
 					if isConsumableSharesEnabled(s.config) && isMigDeviceInUseByOtherClaims(checkpoint, claimUID, mig.MigUUID, device.Mig.Device.DeviceName) {
 						klog.V(4).Infof("Unprepare: dynamic MIG device '%s' still in use by other claims, skipping deletion", mig.MigUUID)
@@ -1365,11 +1372,10 @@ func (s *DeviceState) discoverSiblingAllocatables(device *AllocatableDevice) err
 	return nil
 }
 
-// validateClaimCDIDeviceNodes verifies that nvcdi can discover the common and
-// per-GPU device nodes needed by a claim before prepareDevices mutates device
-// state. MIG allocations use their physical parent GPU as the parent
-// node is injected into the workload. VFIO allocations are skipped because
-// they use /dev/vfio instead of NVIDIA device nodes.
+// validateClaimCDIDeviceNodes rejects allocations from stale ResourceSlices
+// and verifies that nvcdi can discover the common and per-GPU device nodes
+// before prepareDevices mutates device state. MIG allocations use their
+// physical parent's GPU nodes. VFIO allocations do not need NVIDIA nodes.
 func (s *DeviceState) validateClaimCDIDeviceNodes(claim *resourceapi.ResourceClaim) error {
 	if claim.Status.Allocation == nil {
 		return nil
@@ -1383,6 +1389,9 @@ func (s *DeviceState) validateClaimCDIDeviceNodes(claim *resourceapi.ResourceCla
 		device := s.perGPUAllocatable.GetAllocatableDevice(result.Device)
 		if device == nil {
 			return fmt.Errorf("allocatable not found for device %q", result.Device)
+		}
+		if !s.gpuProfile().advertises(device) {
+			return fmt.Errorf("device %q is excluded by the active GPU profile", result.Device)
 		}
 		switch device.Type() {
 		case GpuDeviceType:
