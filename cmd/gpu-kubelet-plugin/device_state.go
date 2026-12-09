@@ -207,10 +207,8 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 		tsManager = NewTimeSlicingManager(nvdevlib)
 	}
 
-	var mpsManager *MpsManager
-	if featuregates.Enabled(featuregates.MPSSupport) {
-		mpsManager = NewMpsManager(config, nvdevlib, hostDriverRoot, MpsControlDaemonTemplatePath)
-	}
+	// Always initialize so previously started MPS daemons can be stopped if the gate is disabled.
+	mpsManager := NewMpsManager(config, nvdevlib, hostDriverRoot, MpsControlDaemonTemplatePath)
 
 	var vfioPciManager *VfioPciManager
 	if featuregates.Enabled(featuregates.PassthroughSupport) && nvdevlib.IsVfioEnabled() {
@@ -723,7 +721,7 @@ func (s *DeviceState) unpreparePartiallyPreparedClaim(ctx context.Context, cuid 
 	}
 
 	// Stop any MPS control daemon started by the incomplete Prepare().
-	if featuregates.Enabled(featuregates.MPSSupport) {
+	if s.mpsManager != nil {
 		if err := s.stopMpsControlDaemonsForPartiallyPreparedClaim(ctx, cuid, pc); err != nil {
 			return fmt.Errorf("failed to stop MPS control daemon of partially prepared claim: %w", err)
 		}
@@ -769,19 +767,11 @@ func (s *DeviceState) getAllocatableDevicesForClaim(claimUID string, pc Prepared
 	return allocDevsForClaim
 }
 
-// stopMpsControlDaemonsForPartiallyPreparedClaim stops the MPS control daemons
-// that an incomplete Prepare() may have started for the claim.
-//
-// The daemon ID is checkpointed only once prepare completes, so it is derived
-// here the same way applySharingConfig() derives it: from the claim's MPS
-// configs and the devices each of them applies to. Stop() is a noop for a
-// daemon that was never started.
+// stopMpsControlDaemonsForPartiallyPreparedClaim derives and stops any MPS
+// control daemons started before Prepare() completed.
 func (s *DeviceState) stopMpsControlDaemonsForPartiallyPreparedClaim(ctx context.Context, cuid string, pc PreparedClaim) error {
 	configResultsMap, err := s.getConfigResultsMap(pc.Status.Allocation)
 	if err != nil {
-		// Prepare() maps configs to results the same way before it starts a
-		// daemon, so most likely no daemon was started. Do not fail here, or
-		// the unprepare would be retried forever.
 		klog.V(4).Infof("Partial unprepare: skipping MPS teardown for claim %s: %v", PreparedClaimToString(&pc, cuid), err)
 		return nil
 	}
@@ -792,10 +782,20 @@ func (s *DeviceState) stopMpsControlDaemonsForPartiallyPreparedClaim(ctx context
 		}
 
 		devices := make(AllocatableDevices)
+		skip := false
 		for _, r := range results {
-			if device := s.perGPUAllocatable.GetAllocatableDevice(r.Device); device != nil {
-				devices[r.Device] = device
+			device := s.perGPUAllocatable.GetAllocatableDevice(r.Device)
+			if device == nil {
+				continue
 			}
+			if device.Type() == MigDynamicDeviceType {
+				skip = true
+				break
+			}
+			devices[r.Device] = device
+		}
+		if skip || len(devices) == 0 {
+			continue
 		}
 
 		klog.V(2).Infof("unprepare: MPS rollback for partially prepared claim %s (devices: %d)", PreparedClaimToString(&pc, cuid), len(devices))

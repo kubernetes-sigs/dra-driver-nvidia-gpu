@@ -1516,86 +1516,146 @@ func TestUnprepareDevicesTimeSliceReset(t *testing.T) {
 	})
 }
 
-// A claim whose MPS control daemon never became ready stays in PrepareStarted.
-// Unpreparing it must still stop the daemon that Prepare() started.
 func TestUnpreparePartiallyPreparedClaimStopsMpsControlDaemon(t *testing.T) {
-	gates := map[string]bool{
-		string(featuregates.MPSSupport):         true,
-		string(featuregates.PassthroughSupport): false,
-		string(featuregates.DynamicMIG):         false,
+	original := map[string]bool{
+		string(featuregates.MPSSupport):         featuregates.Enabled(featuregates.MPSSupport),
+		string(featuregates.PassthroughSupport): featuregates.Enabled(featuregates.PassthroughSupport),
+		string(featuregates.DynamicMIG):         featuregates.Enabled(featuregates.DynamicMIG),
 	}
-	original := map[string]bool{}
-	for gate := range gates {
-		original[gate] = featuregates.Enabled(featuregate.Feature(gate))
-	}
-	require.NoError(t, featuregates.FeatureGates().SetFromMap(gates))
 	t.Cleanup(func() {
 		require.NoError(t, featuregates.FeatureGates().SetFromMap(original))
 	})
 
-	const claimUID = "claim-uid"
-	gpu := &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000"}}
-
-	clientset := k8sfake.NewSimpleClientset()
-	smi := newFakeSMI(t, 0)
-	cfg := &Config{
-		flags: &Flags{
-			nodeName:                    "node-a",
-			namespace:                   "dra-driver",
-			kubeletPluginsDirectoryPath: t.TempDir(),
+	cases := map[string]struct {
+		mpsEnabled   bool
+		started      bool
+		dynamicMIG   bool
+		failFirstSMI bool
+		wantSMICalls int
+	}{
+		"stops started daemon": {
+			mpsEnabled:   true,
+			started:      true,
+			wantSMICalls: 1,
 		},
-		clientsets: pkgflags.ClientSets{Core: clientset},
-	}
-	nvdevlib := &deviceLib{nvidiaSMIPath: smi.path, driverLibraryPath: smi.libPath}
-	state := &DeviceState{
-		config:     cfg,
-		nvdevlib:   nvdevlib,
-		mpsManager: NewMpsManager(cfg, nvdevlib, "/", MpsControlDaemonTemplatePath),
-		perGPUAllocatable: &PerGPUAllocatableDevices{
-			allocatablesMap: map[PCIBusID]AllocatableDevices{"0000:01:00.0": {"gpu-0": gpu}},
+		"stops started daemon when MPSSupport is disabled": {
+			mpsEnabled:   false,
+			started:      true,
+			wantSMICalls: 1,
+		},
+		"noop when daemon was never started": {
+			mpsEnabled:   true,
+			started:      false,
+			wantSMICalls: 0,
+		},
+		"skips dynamic MIG group without panicking": {
+			mpsEnabled:   false,
+			dynamicMIG:   true,
+			wantSMICalls: 0,
+		},
+		"retries cleanup after compute mode reset failure": {
+			mpsEnabled:   true,
+			started:      true,
+			failFirstSMI: true,
+			wantSMICalls: 1,
 		},
 	}
 
-	// What Start() left behind before AssertReady() failed.
-	daemon := state.mpsManager.NewMpsControlDaemon(claimUID, AllocatableDevices{"gpu-0": gpu})
-	require.NoError(t, os.MkdirAll(daemon.shmDir, 0o755))
-	_, err := clientset.AppsV1().Deployments(daemon.namespace).Create(
-		context.Background(),
-		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: daemon.name, Namespace: daemon.namespace}},
-		metav1.CreateOptions{},
-	)
-	require.NoError(t, err)
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{
+				string(featuregates.MPSSupport):         tc.mpsEnabled,
+				string(featuregates.PassthroughSupport): false,
+				string(featuregates.DynamicMIG):         false,
+			}))
 
-	pc := PreparedClaim{
-		CheckpointState: ClaimCheckpointStatePrepareStarted,
-		Status: resourceapi.ResourceClaimStatus{
-			Allocation: &resourceapi.AllocationResult{
-				Devices: resourceapi.DeviceAllocationResult{
-					Results: []resourceapi.DeviceRequestAllocationResult{
-						{Request: "mps-gpu", Driver: DriverName, Device: "gpu-0"},
-					},
-					Config: []resourceapi.DeviceAllocationConfiguration{{
-						Source:   resourceapi.AllocationConfigSourceClaim,
-						Requests: []string{"mps-gpu"},
-						DeviceConfiguration: resourceapi.DeviceConfiguration{
-							Opaque: &resourceapi.OpaqueDeviceConfiguration{
-								Driver: DriverName,
-								Parameters: runtime.RawExtension{Raw: []byte(
-									`{"apiVersion":"resource.nvidia.com/v1beta1","kind":"GpuConfig","sharing":{"strategy":"MPS"}}`,
-								)},
-							},
-						},
-					}},
+			const claimUID = "claim-uid"
+			deviceName := "gpu-0"
+			dev := &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000"}}
+			rawConfig := `{"apiVersion":"resource.nvidia.com/v1beta1","kind":"GpuConfig","sharing":{"strategy":"MPS"}}`
+			if tc.dynamicMIG {
+				deviceName = "gpu-0-mig-1g5gb-0-0"
+				dev = &AllocatableDevice{MigDynamic: &MigSpec{}}
+				rawConfig = `{"apiVersion":"resource.nvidia.com/v1beta1","kind":"MigDeviceConfig","sharing":{"strategy":"MPS"}}`
+			}
+
+			clientset := k8sfake.NewSimpleClientset()
+			smiExit := 0
+			if tc.failFirstSMI {
+				smiExit = 1
+			}
+			smi := newFakeSMI(t, smiExit)
+			cfg := &Config{
+				flags: &Flags{
+					nodeName:                    "node-a",
+					namespace:                   "dra-driver",
+					kubeletPluginsDirectoryPath: t.TempDir(),
 				},
-			},
-		},
+				clientsets: pkgflags.ClientSets{Core: clientset},
+			}
+			nvdevlib := &deviceLib{nvidiaSMIPath: smi.path, driverLibraryPath: smi.libPath}
+			state := &DeviceState{
+				config:     cfg,
+				nvdevlib:   nvdevlib,
+				mpsManager: NewMpsManager(cfg, nvdevlib, "/", MpsControlDaemonTemplatePath),
+				perGPUAllocatable: &PerGPUAllocatableDevices{
+					allocatablesMap: map[PCIBusID]AllocatableDevices{"0000:01:00.0": {deviceName: dev}},
+				},
+			}
+
+			var daemon *MpsControlDaemon
+			if tc.started {
+				daemon = state.mpsManager.NewMpsControlDaemon(claimUID, AllocatableDevices{deviceName: dev})
+				require.NoError(t, os.MkdirAll(daemon.shmDir, 0o755))
+				_, err := clientset.AppsV1().Deployments(daemon.namespace).Create(
+					context.Background(),
+					&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: daemon.name, Namespace: daemon.namespace}},
+					metav1.CreateOptions{},
+				)
+				require.NoError(t, err)
+			}
+
+			pc := PreparedClaim{
+				CheckpointState: ClaimCheckpointStatePrepareStarted,
+				Status: resourceapi.ResourceClaimStatus{
+					Allocation: &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{
+							Results: []resourceapi.DeviceRequestAllocationResult{
+								{Request: "mps-dev", Driver: DriverName, Device: deviceName},
+							},
+							Config: []resourceapi.DeviceAllocationConfiguration{{
+								Source:   resourceapi.AllocationConfigSourceClaim,
+								Requests: []string{"mps-dev"},
+								DeviceConfiguration: resourceapi.DeviceConfiguration{
+									Opaque: &resourceapi.OpaqueDeviceConfiguration{
+										Driver:     DriverName,
+										Parameters: runtime.RawExtension{Raw: []byte(rawConfig)},
+									},
+								},
+							}},
+						},
+					},
+				},
+			}
+
+			if tc.failFirstSMI {
+				require.Error(t, state.unpreparePartiallyPreparedClaim(context.Background(), claimUID, pc, nil))
+				require.DirExists(t, daemon.rootDir)
+				smi = newFakeSMI(t, 0)
+				nvdevlib.nvidiaSMIPath = smi.path
+			}
+
+			require.NoError(t, state.unpreparePartiallyPreparedClaim(context.Background(), claimUID, pc, nil))
+
+			if daemon != nil {
+				_, err := clientset.AppsV1().Deployments(daemon.namespace).Get(context.Background(), daemon.name, metav1.GetOptions{})
+				require.True(t, apierrors.IsNotFound(err), "MPS control daemon deployment should be deleted, got err=%v", err)
+				require.NoDirExists(t, daemon.rootDir)
+			}
+			require.Len(t, smi.invocations(t), tc.wantSMICalls)
+			if tc.wantSMICalls > 0 {
+				require.Contains(t, smi.invocations(t)[0], "-i GPU-0000 -c DEFAULT")
+			}
+		})
 	}
-
-	require.NoError(t, state.unpreparePartiallyPreparedClaim(context.Background(), claimUID, pc, nil))
-
-	_, err = clientset.AppsV1().Deployments(daemon.namespace).Get(context.Background(), daemon.name, metav1.GetOptions{})
-	require.True(t, apierrors.IsNotFound(err), "MPS control daemon deployment should be deleted, got err=%v", err)
-	require.NoDirExists(t, daemon.rootDir)
-	require.Len(t, smi.invocations(t), 1)
-	require.Contains(t, smi.invocations(t)[0], "-i GPU-0000 -c DEFAULT")
 }
