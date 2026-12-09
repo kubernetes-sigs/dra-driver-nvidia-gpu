@@ -223,7 +223,8 @@ func (l deviceLib) GetPerGpuAllocatableDevices(knownPerGPUAllocatable *PerGPUAll
 		allocatablesMap: make(map[PCIBusID]AllocatableDevices),
 	}
 	if knownPerGPUAllocatable != nil {
-		for pciBusID, allocatables := range knownPerGPUAllocatable.allocatablesMap {
+		for _, pciBusID := range knownPerGPUAllocatable.GetPCIBusIDs() {
+			allocatables := knownPerGPUAllocatable.GetAllDevices(pciBusID)
 			err := perGPUAllocatable.AddGPUAllocatables(pciBusID, allocatables)
 			if err != nil {
 				return nil, fmt.Errorf("failed to add known allocatables for GPU PCI bus ID %q: %w", pciBusID, err)

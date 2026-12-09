@@ -814,9 +814,7 @@ func TestSendHealthEventForAllDevices(t *testing.T) {
 }
 
 func TestResolveDeviceByEventAddressUnknownPCIBus(t *testing.T) {
-	// Parent GPU is in the UUID index but its PCI bus is absent from the
-	// allocatable inventory: an inconsistent inventory must surface an error.
-	parent := &GpuInfo{UUID: "GPU-parent-1", pciBusID: "0000:01:00.0"}
+	parent := &GpuInfo{index: 0, UUID: "GPU-parent-1", pciBusID: "0000:01:00.0"}
 	monitor := &nvmlDeviceHealthMonitor{
 		perGPUAllocatable: &PerGPUAllocatableDevices{
 			allocatablesMap: map[PCIBusID]AllocatableDevices{},

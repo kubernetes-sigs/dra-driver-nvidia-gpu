@@ -323,6 +323,15 @@ func (d *PerGPUAllocatableDevices) GetAllDevices(pciBusIDs ...string) Allocatabl
 	return all
 }
 
+func (d *PerGPUAllocatableDevices) GetPCIBusIDs() []string {
+	d.Lock()
+	defer d.Unlock()
+	pciBusIDs := make([]string, 0, len(d.allocatablesMap))
+	// Iterate through `perGPUAllocatable` map in predictable order.
+	pciBusIDs = append(pciBusIDs, slices.Sorted(maps.Keys(d.allocatablesMap))...)
+	return pciBusIDs
+}
+
 // Taints returns a copy of the device's taints to prevent data races
 // when being read concurrently by the ResourceSlice builder.
 func (d *AllocatableDevice) Taints() []resourceapi.DeviceTaint {
