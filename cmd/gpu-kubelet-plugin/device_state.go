@@ -663,7 +663,7 @@ func (s *DeviceState) unpreparePartiallyPreparedClaim(ctx context.Context, cuid 
 
 	// Stop any MPS control daemon started by the incomplete Prepare().
 	if featuregates.Enabled(featuregates.MPSSupport) {
-		if err := s.stopMpsControlDaemonsForPartiallyPreparedClaim(ctx, cuid, pc); err != nil {
+		if err := s.stopMpsControlDaemonsForPartiallyPreparedClaim(ctx, cuid, pc, checkpoint); err != nil {
 			return fmt.Errorf("failed to stop MPS control daemon of partially prepared claim: %w", err)
 		}
 	}
@@ -710,7 +710,7 @@ func (s *DeviceState) getAllocatableDevicesForClaim(claimUID string, pc Prepared
 
 // stopMpsControlDaemonsForPartiallyPreparedClaim derives and stops any MPS
 // control daemons started before Prepare() completed.
-func (s *DeviceState) stopMpsControlDaemonsForPartiallyPreparedClaim(ctx context.Context, cuid string, pc PreparedClaim) error {
+func (s *DeviceState) stopMpsControlDaemonsForPartiallyPreparedClaim(ctx context.Context, cuid string, pc PreparedClaim, checkpoint *Checkpoint) error {
 	configResultsMap, err := s.getConfigResultsMap(pc.Status.Allocation)
 	if err != nil {
 		// Do not fail here, or the unprepare would be retried forever.
@@ -737,8 +737,19 @@ func (s *DeviceState) stopMpsControlDaemonsForPartiallyPreparedClaim(ctx context
 			continue
 		}
 
+		// Overlap validation skips partial claims, so a completed claim may run
+		// its own MPS daemon on these GPUs; leave their mode to its teardown.
+		var resetUUIDs []string
+		for _, uuid := range devices.GpuUUIDs() {
+			if isGpuUUIDInUseByOtherMpsClaims(checkpoint, cuid, uuid) {
+				klog.V(4).Infof("Partial unprepare: GPU %s used by another MPS claim, skipping compute mode reset", uuid)
+				continue
+			}
+			resetUUIDs = append(resetUUIDs, uuid)
+		}
+
 		klog.V(2).Infof("unprepare: MPS rollback for partially prepared claim %s (devices: %d)", PreparedClaimToString(&pc, cuid), len(devices))
-		if err := s.mpsManager.NewMpsControlDaemon(cuid, devices).Stop(ctx); err != nil {
+		if err := s.mpsManager.NewMpsControlDaemon(cuid, devices).Stop(ctx, resetUUIDs); err != nil {
 			return fmt.Errorf("error stopping MPS control daemon: %w", err)
 		}
 	}
@@ -1476,7 +1487,7 @@ func (s *DeviceState) unprepareDeviceGroups(ctx context.Context, claimUID string
 		// Stop any MPS control daemons started for each group of prepared devices.
 		if featuregates.Enabled(featuregates.MPSSupport) {
 			mpsControlDaemon := s.mpsManager.NewMpsControlDaemon(claimUID, group)
-			if err := mpsControlDaemon.Stop(ctx); err != nil {
+			if err := mpsControlDaemon.Stop(ctx, group.GpuUUIDs()); err != nil {
 				return false, fmt.Errorf("error stopping MPS control daemon: %w", err)
 			}
 		}
@@ -2639,6 +2650,25 @@ func isGpuUUIDInUseByOtherClaims(checkpoint *Checkpoint, claimUID string, gpuUUI
 				if dev.Gpu.Info.UUID == gpuUUID {
 					return true
 				}
+			}
+		}
+	}
+	return false
+}
+
+// isGpuUUIDInUseByOtherMpsClaims reports whether another completed claim runs an
+// MPS daemon on the GPU. Non-MPS claims do not count: they need DEFAULT mode.
+func isGpuUUIDInUseByOtherMpsClaims(checkpoint *Checkpoint, claimUID string, gpuUUID string) bool {
+	if checkpoint == nil || checkpoint.V3 == nil {
+		return false
+	}
+	for otherUID, otherClaim := range checkpoint.V3.PreparedClaims {
+		if otherUID == claimUID || otherClaim.CheckpointState != ClaimCheckpointStatePrepareCompleted {
+			continue
+		}
+		for _, group := range otherClaim.PreparedDevices {
+			if group.ConfigState.MpsControlDaemonID != "" && slices.Contains(group.GpuUUIDs(), gpuUUID) {
+				return true
 			}
 		}
 	}

@@ -2490,6 +2490,10 @@ func TestUnpreparePartiallyPreparedClaimStopsMpsControlDaemon(t *testing.T) {
 		started      bool
 		dynamicMIG   bool
 		failFirstSMI bool
+		// otherClaim adds a completed claim on the same GPU, with an MPS
+		// daemon if otherMps.
+		otherClaim   bool
+		otherMps     bool
 		wantSMICalls int
 	}{
 		"stops started daemon": {
@@ -2507,6 +2511,17 @@ func TestUnpreparePartiallyPreparedClaimStopsMpsControlDaemon(t *testing.T) {
 		"retries cleanup after compute mode reset failure": {
 			started:      true,
 			failFirstSMI: true,
+			wantSMICalls: 1,
+		},
+		"keeps compute mode of GPU used by another MPS claim": {
+			started:      true,
+			otherClaim:   true,
+			otherMps:     true,
+			wantSMICalls: 0,
+		},
+		"resets compute mode of GPU used by another non-MPS claim": {
+			started:      true,
+			otherClaim:   true,
 			wantSMICalls: 1,
 		},
 	}
@@ -2582,14 +2597,30 @@ func TestUnpreparePartiallyPreparedClaimStopsMpsControlDaemon(t *testing.T) {
 				},
 			}
 
+			var checkpoint *Checkpoint
+			if tc.otherClaim {
+				otherGroup := &PreparedDeviceGroup{
+					Devices: PreparedDeviceList{{Gpu: &PreparedGpu{Info: &GpuLiveTuple{UUID: "GPU-0000"}}}},
+				}
+				if tc.otherMps {
+					otherGroup.ConfigState.MpsControlDaemonID = "other-claim-uid-abcde"
+				}
+				checkpoint = &Checkpoint{V3: &CheckpointV3{PreparedClaims: PreparedClaimsByUID{
+					"other-claim-uid": {
+						CheckpointState: ClaimCheckpointStatePrepareCompleted,
+						PreparedDevices: PreparedDevices{otherGroup},
+					},
+				}}}
+			}
+
 			if tc.failFirstSMI {
-				require.Error(t, state.unpreparePartiallyPreparedClaim(context.Background(), claimUID, pc, nil))
+				require.Error(t, state.unpreparePartiallyPreparedClaim(context.Background(), claimUID, pc, checkpoint))
 				require.DirExists(t, daemon.rootDir)
 				smi = newFakeSMI(t, 0)
 				nvdevlib.nvidiaSMIPath = smi.path
 			}
 
-			require.NoError(t, state.unpreparePartiallyPreparedClaim(context.Background(), claimUID, pc, nil))
+			require.NoError(t, state.unpreparePartiallyPreparedClaim(context.Background(), claimUID, pc, checkpoint))
 
 			if daemon != nil {
 				_, err := clientset.AppsV1().Deployments(daemon.namespace).Get(context.Background(), daemon.name, metav1.GetOptions{})
