@@ -40,7 +40,8 @@ type ComputeDomain struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec ComputeDomainSpec `json:"spec,omitempty"`
+	// +kubebuilder:validation:Required
+	Spec ComputeDomainSpec `json:"spec"`
 	// Global ComputeDomain status. Can be used to guide debugging efforts.
 	// Workload however should not rely on inspecting this field at any point
 	// during its lifecycle.
