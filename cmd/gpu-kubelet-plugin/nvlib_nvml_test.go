@@ -151,6 +151,7 @@ func (d fakeNVDevice) GetGpuInstancePossiblePlacements(*nvml.GpuInstanceProfileI
 
 type fakeNVMLGPU struct {
 	nvml.Device
+	minor     int
 	migDevice nvml.Device
 	gi        nvml.GpuInstance
 	giProfile nvml.GpuInstanceProfileInfo
@@ -161,6 +162,10 @@ type fakeNVMLGPU struct {
 	events          *[]string
 	// getGpuInstancesRet is returned by GetGpuInstances when not SUCCESS.
 	getGpuInstancesRet nvml.Return
+}
+
+func (d *fakeNVMLGPU) GetMinorNumber() (int, nvml.Return) {
+	return d.minor, nvml.SUCCESS
 }
 
 func (*fakeNVMLGPU) GetMaxMigDeviceCount() (int, nvml.Return) {

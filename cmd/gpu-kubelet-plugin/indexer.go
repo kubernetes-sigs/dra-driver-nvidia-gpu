@@ -26,6 +26,8 @@ func NewGPUIndexer(capacity int) *gpuIndexer {
 	}
 }
 
+// Get the index for a given PCI bus ID.
+// If the PCI bus ID is not reserved, return -1.
 func (i *gpuIndexer) Get(pciBusID PCIBusID) int {
 	i.Lock()
 	defer i.Unlock()
