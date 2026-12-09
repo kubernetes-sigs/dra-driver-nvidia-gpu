@@ -1666,6 +1666,10 @@ func (l deviceLib) FindMigDevBySpec(ms *MigSpecTuple) (*MigLiveTuple, error) {
 	if ret != nvml.SUCCESS {
 		return nil, fmt.Errorf("error getting device handle by UUID for %s: %w", parentUUID, ret)
 	}
+	parentMinor, ret := parent.GetMinorNumber()
+	if ret != nvml.SUCCESS {
+		return nil, fmt.Errorf("error getting minor number for %s: %w", parentUUID, ret)
+	}
 
 	count, _ := parent.GetMaxMigDeviceCount()
 
@@ -1726,7 +1730,7 @@ func (l deviceLib) FindMigDevBySpec(ms *MigSpecTuple) (*MigLiveTuple, error) {
 		// deletion of a potentially partially prepared MIG device, it is OK if
 		// CIID and uuid are zero values.
 		mlt := MigLiveTuple{
-			ParentMinor:    ms.ParentMinor,
+			ParentMinor:    parentMinor,
 			ParentPCIBusID: parentPCIBusID,
 			ParentUUID:     parentUUID,
 			GIID:           giId,
