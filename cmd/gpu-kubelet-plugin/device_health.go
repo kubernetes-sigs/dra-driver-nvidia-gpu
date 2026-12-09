@@ -195,8 +195,9 @@ func (m *nvmlDeviceHealthMonitor) Start(ctx context.Context) error {
 func (m *nvmlDeviceHealthMonitor) registerEventsForDevices() {
 	eventMask := uint64(nvml.EventTypeXidCriticalError | nvml.EventTypeDoubleBitEccError | nvml.EventTypeSingleBitEccError)
 
-	for pciBusID, devices := range m.perGPUAllocatable.allocatablesMap {
-		gpu, ret := m.nvmllib.DeviceGetHandleByPciBusId(string(pciBusID))
+	for _, pciBusID := range m.perGPUAllocatable.GetPCIBusIDs() {
+		devices := m.perGPUAllocatable.GetAllDevices(pciBusID)
+		gpu, ret := m.nvmllib.DeviceGetHandleByPciBusId(pciBusID)
 		if ret != nvml.SUCCESS {
 			klog.Warningf("Unable to get device handle from PCI Bus ID[%s]: %v; marking devices as unmonitored", pciBusID, ret)
 			m.sendHealthEventForDevices(devices, HealthEventUnmonitored)
@@ -340,8 +341,8 @@ func (m *nvmlDeviceHealthMonitor) resolveDeviceByEventAddress(parentUUID string,
 		return nil, fmt.Errorf("failed to find parent GPU UUID %s in the discovered GPU inventory", parentUUID)
 	}
 
-	devices, ok := m.perGPUAllocatable.allocatablesMap[parent.pciBusID]
-	if !ok {
+	devices := m.perGPUAllocatable.GetAllDevices(parent.pciBusID)
+	if len(devices) == 0 {
 		return nil, fmt.Errorf("failed to find PCI Bus ID %s for parent GPU UUID %s in the allocatable inventory", parent.pciBusID, parent.UUID)
 	}
 

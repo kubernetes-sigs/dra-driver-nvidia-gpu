@@ -241,11 +241,10 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 	state.cdi = cdi
 
 	var fullGPUuuids []string
-	for _, devices := range perGPUAllocatable.allocatablesMap {
-		for _, dev := range devices {
-			if dev.Gpu != nil {
-				fullGPUuuids = append(fullGPUuuids, dev.Gpu.UUID)
-			}
+	devices := perGPUAllocatable.GetAllDevices()
+	for _, dev := range devices {
+		if dev.Gpu != nil {
+			fullGPUuuids = append(fullGPUuuids, dev.Gpu.UUID)
 		}
 	}
 

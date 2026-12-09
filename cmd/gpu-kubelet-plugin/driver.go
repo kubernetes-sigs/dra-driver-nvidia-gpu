@@ -19,9 +19,7 @@ package main
 import (
 	"context"
 	"fmt"
-	"maps"
 	"path/filepath"
-	"slices"
 	"sync"
 	"time"
 
@@ -253,7 +251,7 @@ func (d *driver) generateSplitResourceSlices(nodeName string, checkpointedSlices
 	var allCounterSets []resourceapi.CounterSet
 
 	// Iterate through `perGPUAllocatable` map in predictable order
-	for _, pciBusID := range slices.Sorted(maps.Keys(d.state.perGPUAllocatable.allocatablesMap)) {
+	for _, pciBusID := range d.state.perGPUAllocatable.GetPCIBusIDs() {
 		gpuSlice := d.state.generateSliceForGPU(checkpointedSlices, pciBusID)
 		allCounterSets = append(allCounterSets, gpuSlice.SharedCounters...)
 		splitSlice := resourceslice.Slice{
@@ -284,7 +282,7 @@ func (d *driver) generateCombinedResourceSlices(nodeName string, checkpointedSli
 
 	// Iterate through `perGPUAllocatable` map in predictable order so that the
 	// slices get published in predictable order.
-	for _, pciBusID := range slices.Sorted(maps.Keys(d.state.perGPUAllocatable.allocatablesMap)) {
+	for _, pciBusID := range d.state.perGPUAllocatable.GetPCIBusIDs() {
 		gpuSlice := d.state.generateSliceForGPU(checkpointedSlices, pciBusID)
 		gpuslices = append(gpuslices, gpuSlice)
 	}
@@ -466,11 +464,10 @@ func (d *driver) publishResources(ctx context.Context, config *Config) error {
 	// Enumerate the set of GPU, MIG and VFIO devices and publish them
 	var resourceSlice resourceslice.Slice
 	d.state.RLockTaints()
-	for _, devices := range d.state.perGPUAllocatable.allocatablesMap {
-		for _, device := range devices {
-			klog.V(4).Infof("About to announce device %s", device.GetDevice(config).Name)
-			resourceSlice.Devices = append(resourceSlice.Devices, device.GetDevice(config))
-		}
+	devices := d.state.perGPUAllocatable.GetAllDevices()
+	for _, device := range devices {
+		klog.V(4).Infof("About to announce device %s", device.GetDevice(config).Name)
+		resourceSlice.Devices = append(resourceSlice.Devices, device.GetDevice(config))
 	}
 	d.state.RUnlockTaints()
 
