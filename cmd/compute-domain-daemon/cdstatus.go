@@ -466,6 +466,46 @@ func (m *ComputeDomainStatusManager) updateNodeStatus(ctx context.Context, ready
 	return nil
 }
 
+// UpdatePeerStatus updates the IMEX peer status of the current node in the
+// CD status.
+func (m *ComputeDomainStatusManager) UpdatePeerStatus(ctx context.Context, status, message string) error {
+	cd, err := m.Get(m.config.computeDomainUUID)
+	if err != nil {
+		return fmt.Errorf("failed to get ComputeDomain: %w", err)
+	}
+	if cd == nil {
+		return fmt.Errorf("ComputeDomain '%s/%s' not found", m.config.computeDomainName, m.config.computeDomainUUID)
+	}
+
+	newCD := cd.DeepCopy()
+	var myNode *nvapi.ComputeDomainNode
+	for _, n := range newCD.Status.Nodes {
+		if n.Name == m.config.nodeName {
+			myNode = n
+			break
+		}
+	}
+	if myNode == nil {
+		return fmt.Errorf("node not yet listed in CD (waiting for insertion)")
+	}
+
+	if myNode.PeerStatus == status && myNode.PeerStatusMessage == message {
+		klog.V(6).Infof("UpdatePeerStatus noop: peer status not changed (%s)", status)
+		return nil
+	}
+	myNode.PeerStatus = status
+	myNode.PeerStatusMessage = message
+
+	newCD, err = m.config.clientsets.Nvidia.ResourceV1beta1().ComputeDomains(newCD.Namespace).UpdateStatus(ctx, newCD, metav1.UpdateOptions{})
+	if err != nil {
+		return fmt.Errorf("error updating ComputeDomain status: %w", err)
+	}
+	m.mutationCache.Mutation(newCD)
+
+	klog.Infof("Successfully updated node peer status in CD (new peer status: %s)", status)
+	return nil
+}
+
 func (m *ComputeDomainStatusManager) getIPSetForClique(nodeInfos []*nvapi.ComputeDomainNode) IPSet {
 	set := make(IPSet)
 	for _, n := range nodeInfos {

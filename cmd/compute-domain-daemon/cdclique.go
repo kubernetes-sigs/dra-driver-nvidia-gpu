@@ -511,6 +511,46 @@ func (m *ComputeDomainCliqueManager) updateDaemonStatus(ctx context.Context, rea
 	return nil
 }
 
+// UpdatePeerStatus updates the IMEX peer status of the current daemon in the
+// CDClique.
+func (m *ComputeDomainCliqueManager) UpdatePeerStatus(ctx context.Context, status, message string) error {
+	clique, err := m.getClique()
+	if err != nil {
+		return fmt.Errorf("failed to get CDClique: %w", err)
+	}
+	if clique == nil {
+		return fmt.Errorf("CDClique '%s' not found", m.cliqueName())
+	}
+
+	newClique := clique.DeepCopy()
+	var myDaemon *nvapi.ComputeDomainDaemonInfo
+	for _, d := range newClique.Daemons {
+		if d.NodeName == m.config.nodeName {
+			myDaemon = d
+			break
+		}
+	}
+	if myDaemon == nil {
+		return fmt.Errorf("daemon info not yet listed in CDClique (waiting for insertion)")
+	}
+
+	if myDaemon.PeerStatus == status && myDaemon.PeerStatusMessage == message {
+		klog.V(6).Infof("UpdatePeerStatus noop: peer status not changed (%s)", status)
+		return nil
+	}
+	myDaemon.PeerStatus = status
+	myDaemon.PeerStatusMessage = message
+
+	newClique, err = m.config.clientsets.Nvidia.ResourceV1beta1().ComputeDomainCliques(m.config.podNamespace).Update(ctx, newClique, metav1.UpdateOptions{})
+	if err != nil {
+		return fmt.Errorf("error updating CDClique: %w", err)
+	}
+	m.mutationCache.Mutation(newClique)
+
+	klog.Infof("Successfully updated daemon info peer status in CDClique (new peer status: %s)", status)
+	return nil
+}
+
 // ensureOwnerReference ensures this pod is listed as an owner of the clique.
 func (m *ComputeDomainCliqueManager) ensureOwnerReference(clique *nvapi.ComputeDomainClique) {
 	for _, ref := range clique.OwnerReferences {

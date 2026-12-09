@@ -25,6 +25,9 @@ const (
 	ComputeDomainStatusReady    = "Ready"
 	ComputeDomainStatusNotReady = "NotReady"
 
+	ComputeDomainPeerStatusConnected     = "Connected"
+	ComputeDomainPeerStatusPeersDisabled = "PeersDisabled"
+
 	ComputeDomainChannelAllocationModeSingle = "Single"
 	ComputeDomainChannelAllocationModeAll    = "All"
 )
@@ -181,4 +184,19 @@ type ComputeDomainNode struct {
 	// +kubebuilder:validation:Enum=Ready;NotReady
 	// +kubebuilder:default:=NotReady
 	Status string `json:"status,omitempty"`
+	// The PeerStatus field tracks whether the IMEX daemon running on this
+	// node can talk to every peer in its IMEX domain. It is set to
+	// PeersDisabled when the daemon has disabled communication with at least
+	// one peer (e.g. because that peer runs a different driver version), and
+	// to Connected otherwise. It is left unset until the daemon could query
+	// its domain once. A daemon can be Ready while its PeerStatus is
+	// PeersDisabled: restarting it would not resolve the mismatch. It is
+	// marked as optional in order to support downgrades and avoid an API bump.
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:Enum=Connected;PeersDisabled
+	PeerStatus string `json:"peerStatus,omitempty"`
+	// The PeerStatusMessage field lists the peers that communication is
+	// disabled with and why, if PeerStatus is PeersDisabled.
+	// +kubebuilder:validation:Optional
+	PeerStatusMessage string `json:"peerStatusMessage,omitempty"`
 }

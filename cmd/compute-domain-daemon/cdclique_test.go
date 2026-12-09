@@ -146,3 +146,59 @@ func TestReinsertedDaemonReportsReadiness(t *testing.T) {
 	require.Len(t, got.Daemons, 1)
 	assert.Equal(t, nvapi.ComputeDomainStatusReady, got.Daemons[0].Status, "a ready pod does not stay NotReady after its entry is inserted again")
 }
+
+func TestUpdatePeerStatusInClique(t *testing.T) {
+	ctx := context.Background()
+	m, client := newTestCliqueManager(t)
+	version := 1
+	updates := 0
+	client.PrependReactor("update", "computedomaincliques", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		update, ok := action.(k8stesting.UpdateAction)
+		if !ok {
+			return false, nil, nil
+		}
+		obj, ok := update.GetObject().(*nvapi.ComputeDomainClique)
+		if !ok {
+			return false, nil, nil
+		}
+		updates++
+		version++
+		obj.ResourceVersion = strconv.Itoa(version)
+		return false, nil, nil
+	})
+	cliques := client.ResourceV1beta1().ComputeDomainCliques("driver")
+
+	clique := m.newClique()
+	clique.ResourceVersion = "1"
+	_, err := cliques.Create(ctx, clique, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, m.informer.GetStore().Add(clique))
+	require.Error(t, m.UpdatePeerStatus(ctx, nvapi.ComputeDomainPeerStatusConnected, ""), "the daemon is not listed yet")
+
+	clique.Daemons = []*nvapi.ComputeDomainDaemonInfo{
+		{NodeName: "node-a", IPAddress: "10.0.0.1", CliqueID: "clique-a", Status: nvapi.ComputeDomainStatusReady},
+		{NodeName: "node-b", IPAddress: "10.0.0.2", CliqueID: "clique-a", Status: nvapi.ComputeDomainStatusReady},
+	}
+	clique, err = cliques.Update(ctx, clique, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, m.informer.GetStore().Update(clique))
+	updates = 0
+
+	message := "IMEX daemon (version 580.178.04) has disabled communication with 1 peer(s): node 1 (10.0.0.2): version mismatch"
+	require.NoError(t, m.UpdatePeerStatus(ctx, nvapi.ComputeDomainPeerStatusPeersDisabled, message))
+	require.NoError(t, m.UpdatePeerStatus(ctx, nvapi.ComputeDomainPeerStatusPeersDisabled, message))
+	assert.Equal(t, 1, updates, "an unchanged peer status is not written again")
+
+	got, err := cliques.Get(ctx, clique.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, nvapi.ComputeDomainPeerStatusPeersDisabled, got.Daemons[0].PeerStatus)
+	assert.Equal(t, message, got.Daemons[0].PeerStatusMessage)
+	assert.Equal(t, nvapi.ComputeDomainStatusReady, got.Daemons[0].Status, "the peer status does not change readiness")
+	assert.Empty(t, got.Daemons[1].PeerStatus, "other daemons are left alone")
+
+	require.NoError(t, m.UpdatePeerStatus(ctx, nvapi.ComputeDomainPeerStatusConnected, ""))
+	got, err = cliques.Get(ctx, clique.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, nvapi.ComputeDomainPeerStatusConnected, got.Daemons[0].PeerStatus)
+	assert.Empty(t, got.Daemons[0].PeerStatusMessage)
+}

@@ -289,3 +289,29 @@ func startStatusTestManager(t *testing.T, clients pkgflags.ClientSets) {
 	t.Cleanup(func() { require.NoError(t, manager.Stop()) })
 	require.NoError(t, manager.Start(ctx))
 }
+
+func TestBuildNodesFromCliquesCarriesPeerStatus(t *testing.T) {
+	cliques := []*nvapi.ComputeDomainClique{{
+		Daemons: []*nvapi.ComputeDomainDaemonInfo{{
+			NodeName:          "node-a",
+			IPAddress:         "10.0.0.1",
+			CliqueID:          "rack-a",
+			Index:             3,
+			Status:            nvapi.ComputeDomainStatusReady,
+			PeerStatus:        nvapi.ComputeDomainPeerStatusPeersDisabled,
+			PeerStatusMessage: "node 1 (10.0.0.2): version mismatch",
+		}},
+	}}
+
+	nodes := (&ComputeDomainStatusManager{}).buildNodesFromCliques(cliques)
+	require.Len(t, nodes, 1)
+	assert.Equal(t, nvapi.ComputeDomainNode{
+		Name:              "node-a",
+		IPAddress:         "10.0.0.1",
+		CliqueID:          "rack-a",
+		Index:             3,
+		Status:            nvapi.ComputeDomainStatusReady,
+		PeerStatus:        nvapi.ComputeDomainPeerStatusPeersDisabled,
+		PeerStatusMessage: "node 1 (10.0.0.2): version mismatch",
+	}, *nodes[0])
+}
