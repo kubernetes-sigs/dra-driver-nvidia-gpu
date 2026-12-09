@@ -1458,19 +1458,21 @@ func (s *DeviceState) discoverSiblingAllocatables(device *AllocatableDevice) err
 		return nil
 	case VfioDeviceType:
 		allocatables := make(AllocatableDevices)
-		gpu, migs, err := s.nvdevlib.DiscoverGPUByPCIBusID(device.Vfio.PciBusID)
+		gpu, migs, err := s.nvdevlib.DiscoverGPUByPCIBusID(device.Vfio.index, device.Vfio.PciBusID)
 		if err != nil {
 			return fmt.Errorf("error discovering gpu by pci bus id: %w", err)
 		}
+		// We expect to receive the gpu device from nvml since we already driver-switched
+		// at this point.
 		if gpu == nil {
 			return fmt.Errorf("gpu device not found for pci bus id %q", device.Vfio.PciBusID)
 		}
 		allocatables[gpu.CanonicalName()] = gpu
+		device.Vfio.parent = gpu.Gpu
+		allocatables[device.CanonicalName()] = device
 		for _, mig := range migs {
 			allocatables[mig.CanonicalName()] = mig
 		}
-		device.Vfio.parent = gpu.Gpu
-		allocatables[device.CanonicalName()] = device
 		// Replace all existing allocatable devices for the PCI Bus ID.
 		err = s.perGPUAllocatable.AddGPUAllocatables(device.GetGPUPCIBusID(), allocatables)
 		if err != nil {
