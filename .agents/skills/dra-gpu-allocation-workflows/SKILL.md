@@ -92,7 +92,7 @@ Optional sharing has separate gates and constraints:
 
 - `ConsumableShares` makes supported GPU or MIG devices multi-allocatable and lets Kubernetes account across independent claims.
 - `TimeSlicingSettings` applies CUDA time-slice settings to full GPUs.
-- `MPSSupport` starts a claim-specific MPS control daemon and adds its container edits. It is incompatible with consumable shares and currently with dynamic MIG.
+- `MPSSupport` starts a claim-specific MPS control daemon and adds its container edits. It is incompatible with consumable shares. With dynamic MIG, it applies to full GPUs only; Prepare rejects MPS on dynamic MIG devices.
 
 Verify the current constraints in `site/content/docs/reference/feature-gates.md` rather than assuming all sharing modes compose.
 
@@ -106,7 +106,7 @@ Scheduling chooses an existing MIG device; Prepare injects its parent and MIG ca
 
 With `DynamicMIG`, ResourceSlices advertise possible profile-and-placement devices plus per-GPU shared counters before those MIG instances exist. The scheduler can allocate an abstract partition because counters prevent physically overlapping choices. Prepare creates the GPU instance and compute instance on demand, records the concrete MIG identity in the checkpoint, and generates CDI. Unprepare destroys it when it is no longer used.
 
-Check both the driver gate and the cluster's partitionable-device support. Kubernetes 1.34 and 1.35 require the corresponding Kubernetes gate; current documentation records the exact supported versions and defaults. Dynamic MIG is mutually exclusive with passthrough support and MPS in the current implementation.
+Check both the driver gate and the cluster's partitionable-device support. Kubernetes 1.34 and 1.35 require the corresponding Kubernetes gate; current documentation records the exact supported versions and defaults. Dynamic MIG is mutually exclusive with passthrough support in the current implementation. It can be enabled with MPS, but MPS applies only to full GPUs because dynamic MIG devices are created after sharing configs are applied.
 
 Treat the node-local checkpoint as critical recovery state. Do not manually create, delete, or reshape MIG devices on a node managed by dynamic MIG while claims may be prepared.
 

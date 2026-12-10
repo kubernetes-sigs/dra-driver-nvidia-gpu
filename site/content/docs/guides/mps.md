@@ -32,8 +32,8 @@ available gates and their constraints.
 
 - The DRA Driver for NVIDIA GPUs must be installed. See [Installation](../install.md).
 - The `MPSSupport` feature gate must be enabled. See [Enabling the feature](#enabling-the-feature).
-- `MPSSupport` cannot be enabled at the same time as `DynamicMIG`.
-  These combinations are mutually exclusive.
+- With `DynamicMIG` enabled, MPS is supported on full GPUs only.
+  See [Limitations and considerations](#limitations-and-considerations).
 - To use multi-user mode (`multiUser: true`), the GPUs must be Volta
   architecture or newer.
 
@@ -255,7 +255,17 @@ GPU.
   hard throughput guarantees.
 - MPS requires the
   `EXCLUSIVE_PROCESS` compute mode; time-slicing requires `DEFAULT`.
-- `MPSSupport` cannot be enabled together with `DynamicMIG`.
+- With `DynamicMIG` enabled, MPS is supported on full GPUs only. A claim that
+  sets `strategy: MPS` in a `MigDeviceConfig` fails to prepare, because the
+  driver creates dynamic MIG devices only after it starts the MPS control
+  daemon.
+- In a claim that uses MPS, every device must use MPS sharing. Otherwise the
+  claim fails to prepare, for example an MPS full GPU together with a full GPU
+  that uses time-slicing or no sharing. CUDA processes with MPS settings can
+  only use the devices of their MPS control daemon. Request the other devices
+  in a separate claim.
+- A claim that uses MPS and contains MIG devices must apply a single MPS
+  sharing configuration to all of its devices.
 - MPS claims cannot be prepared when `ConsumableShares` is enabled with a non-disabled `consumableShares` mode.
 - Setting `multiUser: true`
   requires GPUs of Volta architecture or newer; otherwise the claim fails to

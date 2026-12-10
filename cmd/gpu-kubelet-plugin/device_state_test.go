@@ -25,9 +25,12 @@ import (
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/component-base/featuregate"
 	"k8s.io/utils/ptr"
 
@@ -309,6 +312,279 @@ func TestApplySharingConfigMpsDisallowedWithConsumableShares(t *testing.T) {
 		if err != nil {
 			require.NotContains(t, err.Error(), "MPS sharing is not supported when consumable shares is enabled")
 		}
+	})
+}
+
+func TestValidateMpsClaim(t *testing.T) {
+	perGPU := &PerGPUAllocatableDevices{
+		allocatablesMap: map[PCIBusID]AllocatableDevices{
+			"0000:00:00.0": {
+				"gpu-0": &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000"}},
+			},
+			"0000:00:01.0": {
+				"gpu-1": &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0001"}},
+			},
+			"0000:00:02.0": {
+				"gpu-2-mig-dynamic-0": &AllocatableDevice{MigDynamic: &MigSpec{Parent: &GpuInfo{UUID: "GPU-0002"}}},
+				"gpu-2-mig-dynamic-1": &AllocatableDevice{MigDynamic: &MigSpec{Parent: &GpuInfo{UUID: "GPU-0002"}}},
+			},
+			"0000:00:03.0": {
+				"gpu-3-mig-static-0": &AllocatableDevice{MigStatic: &MigDeviceInfo{UUID: "MIG-0003-0"}},
+				"gpu-3-mig-static-1": &AllocatableDevice{MigStatic: &MigDeviceInfo{UUID: "MIG-0003-1"}},
+			},
+		},
+	}
+	state := &DeviceState{perGPUAllocatable: perGPU}
+
+	sharing := func(kind, strategy string, requests ...string) resourceapi.DeviceAllocationConfiguration {
+		return resourceapi.DeviceAllocationConfiguration{
+			Source:   resourceapi.AllocationConfigSourceClaim,
+			Requests: requests,
+			DeviceConfiguration: resourceapi.DeviceConfiguration{
+				Opaque: &resourceapi.OpaqueDeviceConfiguration{
+					Driver: DriverName,
+					Parameters: runtime.RawExtension{Raw: []byte(fmt.Sprintf(`{
+						"apiVersion": "resource.nvidia.com/v1beta1",
+						"kind": %q,
+						"sharing": {"strategy": %q}
+					}`, kind, strategy))},
+				},
+			},
+		}
+	}
+	gpuMps := func(requests ...string) resourceapi.DeviceAllocationConfiguration {
+		return sharing(configapi.GpuConfigKind, string(configapi.MpsStrategy), requests...)
+	}
+	gpuTimeSlicing := func(requests ...string) resourceapi.DeviceAllocationConfiguration {
+		return sharing(configapi.GpuConfigKind, string(configapi.TimeSlicingStrategy), requests...)
+	}
+	migMps := func(requests ...string) resourceapi.DeviceAllocationConfiguration {
+		return sharing(configapi.MigDeviceConfigKind, string(configapi.MpsStrategy), requests...)
+	}
+	result := func(request, device string) resourceapi.DeviceRequestAllocationResult {
+		return resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Pool: "node", Request: request, Device: device}
+	}
+	adminResult := func(request, device string) resourceapi.DeviceRequestAllocationResult {
+		r := result(request, device)
+		r.AdminAccess = ptr.To(true)
+		return r
+	}
+
+	tests := map[string]struct {
+		configs       []resourceapi.DeviceAllocationConfiguration
+		results       []resourceapi.DeviceRequestAllocationResult
+		expectedError string
+	}{
+		"MIG devices without MPS": {
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("dyn", "gpu-2-mig-dynamic-0"),
+				result("static", "gpu-3-mig-static-0"),
+			},
+		},
+		"MPS on full GPU": {
+			configs: []resourceapi.DeviceAllocationConfiguration{gpuMps("gpu")},
+			results: []resourceapi.DeviceRequestAllocationResult{result("gpu", "gpu-0")},
+		},
+		"MPS on full GPU with another full GPU": {
+			configs: []resourceapi.DeviceAllocationConfiguration{gpuMps("mps")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("mps", "gpu-0"),
+				result("plain", "gpu-1"),
+			},
+			expectedError: "a claim with MPS sharing cannot contain devices that its MPS daemon does not serve (MPS requests: [mps], other requests: [plain])",
+		},
+		"MPS on full GPU with time-sliced full GPU": {
+			configs: []resourceapi.DeviceAllocationConfiguration{gpuMps("mps"), gpuTimeSlicing("ts")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("mps", "gpu-0"),
+				result("ts", "gpu-1"),
+			},
+			expectedError: "a claim with MPS sharing cannot contain devices that its MPS daemon does not serve (MPS requests: [mps], other requests: [ts])",
+		},
+		"MPS on full GPU with admin access to another full GPU": {
+			configs: []resourceapi.DeviceAllocationConfiguration{gpuMps("mps")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("mps", "gpu-0"),
+				adminResult("admin", "gpu-1"),
+			},
+		},
+		"MPS on full GPUs in two groups": {
+			configs: []resourceapi.DeviceAllocationConfiguration{gpuMps("gpu-a"), gpuMps("gpu-b")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("gpu-a", "gpu-0"),
+				result("gpu-b", "gpu-1"),
+			},
+		},
+		"MPS on static MIG devices in one group": {
+			configs: []resourceapi.DeviceAllocationConfiguration{migMps("mig")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("mig", "gpu-3-mig-static-0"),
+				result("mig", "gpu-3-mig-static-1"),
+			},
+		},
+		"MPS on static MIG device with admin access to a full GPU": {
+			configs: []resourceapi.DeviceAllocationConfiguration{migMps("mig")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("mig", "gpu-3-mig-static-0"),
+				adminResult("admin", "gpu-0"),
+			},
+		},
+		"MPS on dynamic MIG": {
+			configs: []resourceapi.DeviceAllocationConfiguration{migMps("mig")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("mig", "gpu-2-mig-dynamic-0"),
+				result("mig", "gpu-2-mig-dynamic-1"),
+			},
+			expectedError: "MPS sharing is not supported for dynamic MIG devices (requests: [mig])",
+		},
+		"MPS on full GPU and on dynamic MIG": {
+			configs: []resourceapi.DeviceAllocationConfiguration{gpuMps("gpu"), migMps("mig")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("gpu", "gpu-0"),
+				result("mig", "gpu-2-mig-dynamic-0"),
+			},
+			expectedError: "MPS sharing is not supported for dynamic MIG devices (requests: [mig])",
+		},
+		"MPS on full GPU with dynamic MIG device": {
+			configs: []resourceapi.DeviceAllocationConfiguration{gpuMps("gpu")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("gpu", "gpu-0"),
+				result("mig", "gpu-2-mig-dynamic-0"),
+			},
+			expectedError: "a claim with MPS sharing cannot contain devices that its MPS daemon does not serve (MPS requests: [gpu], other requests: [mig])",
+		},
+		"MPS on full GPU with static MIG device": {
+			configs: []resourceapi.DeviceAllocationConfiguration{gpuMps("gpu")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("gpu", "gpu-0"),
+				result("mig", "gpu-3-mig-static-0"),
+			},
+			expectedError: "a claim with MPS sharing cannot contain devices that its MPS daemon does not serve (MPS requests: [gpu], other requests: [mig])",
+		},
+		"MPS on static MIG device with full GPU": {
+			configs: []resourceapi.DeviceAllocationConfiguration{migMps("mig")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("mig", "gpu-3-mig-static-0"),
+				result("gpu", "gpu-0"),
+			},
+			expectedError: "a claim with MPS sharing cannot contain devices that its MPS daemon does not serve (MPS requests: [mig], other requests: [gpu])",
+		},
+		"MPS on static MIG device with another static MIG device": {
+			configs: []resourceapi.DeviceAllocationConfiguration{migMps("mps-mig")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("mps-mig", "gpu-3-mig-static-0"),
+				result("plain-mig", "gpu-3-mig-static-1"),
+			},
+			expectedError: "a claim with MPS sharing cannot contain devices that its MPS daemon does not serve (MPS requests: [mps-mig], other requests: [plain-mig])",
+		},
+		"MPS on full GPU with MPS on static MIG device": {
+			configs: []resourceapi.DeviceAllocationConfiguration{gpuMps("gpu"), migMps("mig")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("gpu", "gpu-0"),
+				result("mig", "gpu-3-mig-static-0"),
+			},
+			expectedError: "a claim with MIG devices can use at most one MPS sharing config (MPS requests: [gpu mig])",
+		},
+		"MPS on static MIG devices in two groups": {
+			configs: []resourceapi.DeviceAllocationConfiguration{migMps("mig-a"), migMps("mig-b")},
+			results: []resourceapi.DeviceRequestAllocationResult{
+				result("mig-a", "gpu-3-mig-static-0"),
+				result("mig-b", "gpu-3-mig-static-1"),
+			},
+			expectedError: "a claim with MIG devices can use at most one MPS sharing config (MPS requests: [mig-a mig-b])",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			claim := &resourceapi.ResourceClaim{
+				Status: resourceapi.ResourceClaimStatus{
+					Allocation: &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{
+							Results: tc.results,
+							Config:  tc.configs,
+						},
+					},
+				},
+			}
+			err := state.validateMpsClaim(claim)
+			if tc.expectedError == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, tc.expectedError)
+		})
+	}
+}
+
+func TestApplySharingConfigMpsWithDynamicMIG(t *testing.T) {
+	gates := map[featuregate.Feature]bool{
+		featuregates.DynamicMIG:       true,
+		featuregates.MPSSupport:       true,
+		featuregates.ConsumableShares: false,
+	}
+	previous := map[string]bool{}
+	desired := map[string]bool{}
+	for gate, enabled := range gates {
+		previous[string(gate)] = featuregates.Enabled(gate)
+		desired[string(gate)] = enabled
+	}
+	require.NoError(t, featuregates.FeatureGates().SetFromMap(desired))
+	t.Cleanup(func() {
+		require.NoError(t, featuregates.FeatureGates().SetFromMap(previous))
+	})
+
+	gpu := &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000", cudaComputeCapability: "10.0"}}
+	mig := &AllocatableDevice{MigDynamic: &MigSpec{Parent: &GpuInfo{UUID: "GPU-0001"}}}
+	perGPU := &PerGPUAllocatableDevices{
+		allocatablesMap: map[PCIBusID]AllocatableDevices{
+			"0000:00:00.0": {"gpu-0": gpu},
+			"0000:00:01.0": {"gpu-1-mig-0": mig},
+		},
+	}
+	claim := &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{UID: "test-claim-uid"}}
+
+	t.Run("MPS on dynamic MIG device is rejected", func(t *testing.T) {
+		state := &DeviceState{perGPUAllocatable: perGPU}
+		config := &configapi.MigDeviceSharing{Strategy: configapi.MpsStrategy, MpsConfig: &configapi.MpsConfig{}}
+		results := []*resourceapi.DeviceRequestAllocationResult{{Request: "mig", Device: "gpu-1-mig-0"}}
+
+		_, err := state.applySharingConfig(context.Background(), config, claim, results, nil)
+		require.EqualError(t, err, "MPS sharing is not supported for dynamic MIG devices (requests: [mig])")
+	})
+
+	t.Run("MPS on full GPU is applied", func(t *testing.T) {
+		const namespace = "dra-driver"
+		cfg := &Config{
+			flags: &Flags{nodeName: "node-a", namespace: namespace, consumableShares: "disabled"},
+		}
+		mpsManager := NewMpsManager(cfg, nil, "/", "/templates/mps-control-daemon.tmpl.yaml")
+		id := mpsManager.GetMpsControlDaemonID(string(claim.UID), AllocatableDevices{"gpu-0": gpu})
+		name := fmt.Sprintf(MpsControlDaemonNameFmt, id)
+		podLabels := map[string]string{"app": name}
+
+		// A ready daemon already exists, so Start() returns early and
+		// AssertReady() succeeds without rendering the template or touching
+		// the GPU.
+		cfg.clientsets.Core = k8sfake.NewSimpleClientset(
+			&appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+				Spec:       appsv1.DeploymentSpec{Selector: &metav1.LabelSelector{MatchLabels: podLabels}},
+				Status:     appsv1.DeploymentStatus{ReadyReplicas: 1},
+			},
+			&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: name + "-pod", Namespace: namespace, Labels: podLabels},
+				Status:     corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Ready: true}}},
+			},
+		)
+		state := &DeviceState{config: cfg, mpsManager: mpsManager, perGPUAllocatable: perGPU}
+		config := &configapi.GpuSharing{Strategy: configapi.MpsStrategy, MpsConfig: &configapi.MpsConfig{}}
+		results := []*resourceapi.DeviceRequestAllocationResult{{Request: "gpu", Device: "gpu-0"}}
+
+		configState, err := state.applySharingConfig(context.Background(), config, claim, results, nil)
+		require.NoError(t, err)
+		require.Equal(t, id, configState.MpsControlDaemonID)
+		require.NotNil(t, configState.containerEdits)
 	})
 }
 

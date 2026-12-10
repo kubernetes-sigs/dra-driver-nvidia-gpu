@@ -48,7 +48,6 @@ returns a validation error at startup if any of these are enabled together:
 
 - `PassthroughSupport`
 - `NVMLDeviceHealthCheck`
-- `MPSSupport`
 
 Refer to the [feature gates reference](../../reference/feature-gates.md) for all
 available gates.
@@ -103,8 +102,12 @@ no action is required.
 - TimeSlicing has no effect on MIG devices. Setting `strategy: TimeSlicing` in a
   `MigDeviceConfig` does not affect hardware behavior. To share a MIG slice
   across containers, use Multi-Process Service (MPS) instead with the
-  `MPSSupport` feature gate. Note that `MPSSupport` is mutually exclusive with
-  `DynamicMIG`; they cannot be used together.
+  `MPSSupport` feature gate. MPS on MIG devices requires static MIG. With
+  `DynamicMIG` enabled, MPS is supported on full GPUs only, and a claim that
+  sets `strategy: MPS` in a `MigDeviceConfig` fails to prepare. A claim that
+  uses MPS and contains MIG devices also fails to prepare unless a single MPS
+  sharing configuration applies to all of its devices, including any full
+  GPUs.
 - Static MIG partitions must be configured before the driver starts. In static
   mode, the driver does not modify the node's MIG configuration. Partitions added
   after the driver starts are not discovered until the GPU kubelet plugin

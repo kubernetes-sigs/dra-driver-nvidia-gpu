@@ -83,7 +83,7 @@ The following table lists the requirements for each capability:
 | MPS | `MPSSupport` | None |
 | Consumable capacity | `ConsumableShares`, plus a `consumableShares` Helm value | v1.34 or later, with the [`DRAConsumableCapacity`](https://kubernetes.io/docs/concepts/scheduling-eviction/dynamic-resource-allocation/#consumable-capacity) feature gate enabled on v1.34 and v1.35 |
 
-You cannot enable `MPSSupport` and `DynamicMIG` together.
+With `DynamicMIG` enabled, MPS is supported on full GPUs only.
 For all feature gate constraints, refer to [Feature gates](../reference/feature-gates.md).
 
 ## Example manifests
