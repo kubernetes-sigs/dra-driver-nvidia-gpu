@@ -88,6 +88,6 @@ For all feature gate constraints, refer to [Feature gates](../reference/feature-
 
 ## Example manifests
 
-Example manifests for user-mediated sharing are available in [`demo/specs/quickstart/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_release_tag >}}/demo/specs/quickstart).
+Example manifests for user-mediated sharing are available in [`demo/specs/quickstart/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_source_ref >}}/demo/specs/quickstart).
 
-Example manifests for system-mediated sharing are available in [`demo/specs/consumable-shares/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_release_tag >}}/demo/specs/consumable-shares).
+Example manifests for system-mediated sharing are available in [`demo/specs/consumable-shares/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_source_ref >}}/demo/specs/consumable-shares).

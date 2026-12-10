@@ -20,5 +20,5 @@ Refer to
 activate one complete NVSwitch partition.
 
 For example manifests, refer to
-[`demo/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_release_tag >}}/demo)
+[`demo/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_source_ref >}}/demo)
 in the repository.

@@ -9,6 +9,11 @@
   NODE_VERSION = "20"
   GIT_DEPTH    = "0"
 
+[context.production]
+  # Rebuild on every production branch push so Netlify picks up new tags.
+  ignore  = "exit 1"
+  command = 'git fetch --tags origin && bash scripts/build-versions.sh public "${URL%/}/"'
+
 [context.deploy-preview]
   command = "npm ci && npm run build:hugo -- --buildDrafts --buildFuture --baseURL $DEPLOY_PRIME_URL && npm run index"
 

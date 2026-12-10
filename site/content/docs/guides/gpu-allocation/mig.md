@@ -281,6 +281,6 @@ Reference it from a pod with `resourceClaimTemplateName: multi-mig`, following
 the pod pattern in [Request any MIG device](#request-any-mig-device).
 
 For additional examples, refer to the
-[`demo/specs/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_release_tag >}}/demo/specs/)
+[`demo/specs/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_source_ref >}}/demo/specs/)
 directory in the repository.
 

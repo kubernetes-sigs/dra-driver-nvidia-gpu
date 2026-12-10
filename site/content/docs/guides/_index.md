@@ -7,5 +7,5 @@ description: Task-oriented walkthroughs for common workflows.
 
 These guides walk through how to use specific features of the driver. For
 example manifests, see
-[`demo/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_release_tag >}}/demo)
+[`demo/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_source_ref >}}/demo)
 in the repository.

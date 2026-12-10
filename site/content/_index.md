@@ -9,6 +9,6 @@ outputs:
   - HTML
 ---
 
-<meta http-equiv="refresh" content="0; url=/docs/">
+<meta http-equiv="refresh" content="0; url={{< relref "/docs" >}}">
 
-Redirecting to [Docs](/docs/)…
+Redirecting to [Docs]({{< relref "/docs" >}})…

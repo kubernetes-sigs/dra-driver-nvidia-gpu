@@ -5,7 +5,7 @@ weight: 100
 description: API, feature gates, and Helm values for the latest released driver version.
 ---
 
-Reference material for driver release {{< param driver_release_tag >}}. Update `driver_version` and `driver_release_tag` in [`hugo.toml`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/blob/main/site/hugo.toml) when a new version ships.
+Reference material for the DRA Driver for NVIDIA GPUs.
 
 - [API reference](api/)
 - [Feature gates](feature-gates/)

@@ -226,7 +226,7 @@ GPU.
    Both commands return the same GPU UUID, confirming the containers share one device.
 
 For additional examples, including time-slicing with CEL selectors, refer to the
-[`demo/specs/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_release_tag >}}/demo/specs/)
+[`demo/specs/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_source_ref >}}/demo/specs/)
 directory in the repository.
 
 ## Limitations and considerations

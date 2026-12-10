@@ -10,7 +10,7 @@ Set values in a custom `values.yaml` file or pass them with `--set` at install o
 
 This page documents Helm values for the DRA Driver for NVIDIA GPUs.
 For install and upgrade steps, see [Install](../install.md) and [Upgrade](../upgrade.md). 
-The authoritative source for defaults is [`values.yaml`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/blob/{{< param driver_release_tag >}}/deployments/helm/dra-driver-nvidia-gpu/values.yaml) at that release.
+See the source [`values.yaml`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/blob/{{< param driver_source_ref >}}/deployments/helm/dra-driver-nvidia-gpu/values.yaml) for defaults.
 
 To list the full set of values for the current release:
 
