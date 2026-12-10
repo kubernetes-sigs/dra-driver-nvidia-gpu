@@ -40,6 +40,10 @@ spec:
       - name: compute-domain-daemon
         command: ["compute-domain-daemon", "-v", "$(LOG_VERBOSITY)", "run"]
         env:
+        # Use native DNS resolver to read the /etc/hosts file first for IP lookups.
+        # This avoids the continuous swarm of DNS queries for A/AAAA records.
+        - name: GRPC_DNS_RESOLVER
+          value: native
         # LOG_VERBOSITY is the source of truth, it's injected via CLI argument
         # above because of klogs limited configuration interface.
         - name: LOG_VERBOSITY
