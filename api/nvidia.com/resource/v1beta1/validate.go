@@ -132,6 +132,14 @@ func (s *MigDeviceSharing) Validate() error {
 	case featuregates.Enabled(featuregates.TimeSlicingSettings) && s.IsTimeSlicing():
 		return nil
 	case featuregates.Enabled(featuregates.MPSSupport) && s.IsMps():
+		// The MPS control daemon is started for the UUIDs of the devices it
+		// serves, but a dynamic MIG device only gets its UUID when it is
+		// created, after the daemon is started. Refuse MPS on MIG devices at
+		// admission while DynamicMIG is enabled, instead of failing every
+		// attempt to prepare the claim.
+		if featuregates.Enabled(featuregates.DynamicMIG) {
+			return fmt.Errorf("MPS sharing is not supported for MIG devices while the %q feature gate is enabled", featuregates.DynamicMIG)
+		}
 		return s.MpsConfig.Validate()
 	}
 	return fmt.Errorf("invalid MIG device sharing settings: %v", s)

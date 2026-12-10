@@ -194,3 +194,42 @@ func TestMigDeviceConfigValidateRejectsTooLowPinnedMemoryLimit(t *testing.T) {
 	require.NoError(t, config.Normalize())
 	require.ErrorIs(t, config.Validate(), configapi.ErrInvalidLimit)
 }
+
+func TestMigDeviceSharingValidateRejectsMpsWithDynamicMIG(t *testing.T) {
+	t.Cleanup(func() {
+		require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{
+			string(featuregates.DynamicMIG): false,
+		}))
+	})
+
+	newConfig := func() *configapi.MigDeviceConfig {
+		return &configapi.MigDeviceConfig{
+			Sharing: &configapi.MigDeviceSharing{Strategy: configapi.MpsStrategy},
+		}
+	}
+
+	require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{
+		string(featuregates.MPSSupport):          true,
+		string(featuregates.TimeSlicingSettings): true,
+		string(featuregates.DynamicMIG):          false,
+	}))
+	config := newConfig()
+	require.NoError(t, config.Normalize())
+	require.NoError(t, config.Validate())
+
+	require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{
+		string(featuregates.DynamicMIG): true,
+	}))
+	config = newConfig()
+	require.NoError(t, config.Normalize())
+	err := config.Validate()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "MPS sharing is not supported for MIG devices")
+
+	// Time-slicing on MIG devices is still admitted with DynamicMIG.
+	timeSlicing := &configapi.MigDeviceConfig{
+		Sharing: &configapi.MigDeviceSharing{Strategy: configapi.TimeSlicingStrategy},
+	}
+	require.NoError(t, timeSlicing.Normalize())
+	require.NoError(t, timeSlicing.Validate())
+}
