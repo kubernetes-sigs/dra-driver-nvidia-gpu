@@ -1189,25 +1189,27 @@ func (l deviceLib) createMigDevice(migspec *MigSpec) (*MigDeviceInfo, error) {
 }
 
 // getMigDeviceUUID returns the UUID of the MIG device that corresponds to the
-// GPU instance `giID` and compute instance `ciID` on the `parent` GPU. It walks
-// the parent's MIG device handles and matches on GI/CI ID.
+// GPU instance giID and compute instance ciID on the parent GPU. If enumeration
+// finds no match, it returns any NVML errors that prevented a complete search.
 func getMigDeviceUUID(parent nvml.Device, giID, ciID int) (string, error) {
 	count, ret := parent.GetMaxMigDeviceCount()
 	if ret != nvml.SUCCESS {
 		return "", fmt.Errorf("error getting max MIG device count: %w", ret)
 	}
+	var enumerationErrors []error
 	for i := range count {
 		migHandle, ret := parent.GetMigDeviceHandleByIndex(i)
 		if ret != nvml.SUCCESS {
 			if ret != nvml.ERROR_NOT_FOUND {
-				klog.Warningf("getMigDeviceUUID: GetMigDeviceHandleByIndex(%d) failed: %v", i, ret)
+				enumerationErrors = append(enumerationErrors, fmt.Errorf("GetMigDeviceHandleByIndex(%d): %w", i, ret))
 			}
-			// Slot empty or invalid.
 			continue
 		}
 		gi, ret := migHandle.GetGpuInstanceId()
 		if ret != nvml.SUCCESS {
-			klog.Warningf("getMigDeviceUUID: GetGpuInstanceId() at MIG index %d failed: %v", i, ret)
+			if ret != nvml.ERROR_NOT_FOUND {
+				enumerationErrors = append(enumerationErrors, fmt.Errorf("GetGpuInstanceId() at MIG index %d: %w", i, ret))
+			}
 			continue
 		}
 		if gi != giID {
@@ -1215,7 +1217,9 @@ func getMigDeviceUUID(parent nvml.Device, giID, ciID int) (string, error) {
 		}
 		ci, ret := migHandle.GetComputeInstanceId()
 		if ret != nvml.SUCCESS {
-			klog.Warningf("getMigDeviceUUID: GetComputeInstanceId() at MIG index %d (GI %d) failed: %v", i, gi, ret)
+			if ret != nvml.ERROR_NOT_FOUND {
+				enumerationErrors = append(enumerationErrors, fmt.Errorf("GetComputeInstanceId() at MIG index %d (GI %d): %w", i, gi, ret))
+			}
 			continue
 		}
 		if ci != ciID {
@@ -1227,7 +1231,50 @@ func getMigDeviceUUID(parent nvml.Device, giID, ciID int) (string, error) {
 		}
 		return uuid, nil
 	}
+	if len(enumerationErrors) > 0 {
+		return "", fmt.Errorf("error enumerating MIG devices for GI %d / CI %d: %w", giID, ciID, errors.Join(enumerationErrors...))
+	}
 	return "", fmt.Errorf("no MIG device found for GI %d / CI %d", giID, ciID)
+}
+
+// resolveMigDevice verifies the recorded MIG instance. Older drivers stored the
+// parent GPU's UUID, so those entries also need a live profile and placement check.
+func (l deviceLib) resolveMigDevice(spec *MigSpec, mig *MigLiveTuple) (*MigLiveTuple, error) {
+	if mig == nil {
+		return nil, fmt.Errorf("checkpoint has no MIG instance identity")
+	}
+	parent, ret := l.DeviceGetHandleByUUID(mig.ParentUUID)
+	if ret != nvml.SUCCESS {
+		return nil, fmt.Errorf("get GPU handle for %s: %w", mig.ParentUUID, ret)
+	}
+	uuid, err := getMigDeviceUUID(parent, mig.GIID, mig.CIID)
+	if err != nil {
+		return nil, err
+	}
+	if uuid == "" || uuid == mig.ParentUUID {
+		return nil, fmt.Errorf("no MIG UUID found for GI %d / CI %d", mig.GIID, mig.CIID)
+	}
+	if uuid == mig.MigUUID {
+		return mig, nil
+	}
+	if mig.MigUUID != mig.ParentUUID || mig.ParentUUID != spec.Parent.UUID {
+		return nil, fmt.Errorf("expected MIG UUID %q, found %q", mig.MigUUID, uuid)
+	}
+
+	gi, ret := parent.GetGpuInstanceById(mig.GIID)
+	if ret != nvml.SUCCESS {
+		return nil, fmt.Errorf("get GPU instance %d: %w", mig.GIID, ret)
+	}
+	info, ret := gi.GetInfo()
+	if ret != nvml.SUCCESS {
+		return nil, fmt.Errorf("get GPU instance %d info: %w", mig.GIID, ret)
+	}
+	if info.ProfileId != spec.GIProfileInfo.Id || info.Placement != spec.Placement {
+		return nil, fmt.Errorf("legacy GPU instance %d does not match requested MIG profile and placement", mig.GIID)
+	}
+	resolved := *mig
+	resolved.MigUUID = uuid
+	return &resolved, nil
 }
 
 // Select the CI profile with the highest number of multiprocessors.

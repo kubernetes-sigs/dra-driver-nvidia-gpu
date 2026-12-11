@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"path/filepath"
@@ -58,10 +59,17 @@ type deviceHealthMonitor interface {
 	LastHeartbeat() time.Time
 }
 
+// kubeletPlugin is the part of the kubelet helper used for publication and shutdown.
+type kubeletPlugin interface {
+	PublishResources(context.Context, resourceslice.DriverResources) error
+	Stop()
+}
+
 type driver struct {
 	client              coreclientset.Interface
-	pluginhelper        *kubeletplugin.Helper
+	pluginhelper        kubeletPlugin
 	state               *DeviceState
+	resourcePublishMu   sync.Mutex
 	pulock              *flock.Flock
 	healthcheck         *healthcheck
 	deviceHealthMonitor deviceHealthMonitor
@@ -480,24 +488,26 @@ func (d *driver) nodeUnprepareResource(ctx context.Context, claimRef kubeletplug
 
 	cs := claimRef.String()
 	tunprep0 := time.Now()
-	taintRemovedRepublish, err := d.state.Unprepare(ctx, claimRef)
+	taintRemoved, err := d.state.Unprepare(ctx, claimRef)
 	klog.V(6).Infof("t_unprep %.3f s (claim %s)", time.Since(tunprep0).Seconds(), cs)
 
 	if err != nil {
 		drametrics.IncNodeUnprepareError(DriverName, "unprepare_devices")
-		return fmt.Errorf("error unpreparing devices for claim %v: %w", claimRef.String(), err)
+		err = fmt.Errorf("error unpreparing devices for claim %s: %w", cs, err)
 	}
 
-	if featuregates.Enabled(featuregates.PassthroughSupport) ||
-		(featuregates.Enabled(featuregates.DynamicMIG) &&
-			featuregates.Enabled(featuregates.NVMLDeviceHealthCheck) &&
-			taintRemovedRepublish) {
-		// Re-advertise updated resourceslice after unpreparing devices
-		// or removed a Dynamic MIG XID taint.
-		if err = d.publishResources(ctx, d.state.config); err != nil {
+	if (err == nil && featuregates.Enabled(featuregates.PassthroughSupport)) ||
+		(taintRemoved && featuregates.Enabled(featuregates.DynamicMIG) &&
+			featuregates.Enabled(featuregates.NVMLDeviceHealthCheck)) {
+		// A directory sync failure can leave the claim removal visible.
+		// Queue any taint update even when returning that error to kubelet.
+		if publishErr := d.publishResources(ctx, d.state.config); publishErr != nil {
 			drametrics.IncNodeUnprepareError(DriverName, "publish_resources")
-			return fmt.Errorf("error publishing resources: %w", err)
+			return errors.Join(err, fmt.Errorf("error publishing resources: %w", publishErr))
 		}
+	}
+	if err != nil {
+		return err
 	}
 
 	drametrics.ObserveRequest(DriverName, "unprepare", time.Since(t0))
@@ -505,6 +515,10 @@ func (d *driver) nodeUnprepareResource(ctx context.Context, claimRef kubeletplug
 }
 
 func (d *driver) publishResources(ctx context.Context, config *Config) error {
+	// Keep snapshot construction and queueing in order across Unprepare and
+	// health updates so an older snapshot cannot replace a newer one.
+	d.resourcePublishMu.Lock()
+	defer d.resourcePublishMu.Unlock()
 
 	if featuregates.Enabled(featuregates.DynamicMIG) {
 		// From KEP 4815: "we will add client-side validation in the

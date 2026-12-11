@@ -34,8 +34,8 @@ import (
 	draclient "k8s.io/dynamic-resource-allocation/client"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/klog/v2/ktesting"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 
+	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flock"
 )
 

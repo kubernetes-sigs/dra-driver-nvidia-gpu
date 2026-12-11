@@ -1735,6 +1735,146 @@ func TestCheckpointedClaimThatCannotBeAccountedFor(t *testing.T) {
 	})
 }
 
+func TestPrepareReusesLegacyMIGCheckpoint(t *testing.T) {
+	enableDynamicMIGForTest(t)
+
+	parent := newPartTestGpu(nil, 0)
+	parent.pciBusID = "0000:01:00.0"
+	spec := newPartTestMigSpec(parent, 2, 1)
+	device := &AllocatableDevice{MigDynamic: spec}
+	prepared := newPreparedMigDevice(device.CanonicalName(), parent.UUID)
+	prepared.Mig.Concrete.ParentUUID = parent.UUID
+	prepared.Mig.Concrete.GIID = 3
+	prepared.Mig.Concrete.CIID = 4
+	allocation := &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{
+		Results: []resourceapi.DeviceRequestAllocationResult{{
+			Request: "mig", Driver: DriverName, Pool: "node", Device: device.CanonicalName(),
+		}},
+	}}
+	status := resourceapi.ResourceClaimStatus{Allocation: allocation}
+	v2, err := convertCheckpoint[CheckpointV2](checkpointV3Data{PreparedClaims: PreparedClaimsByUID{
+		"legacy": {
+			CheckpointState: ClaimCheckpointStatePrepareCompleted,
+			Status:          status,
+			PreparedDevices: PreparedDevices{{Devices: PreparedDeviceList{prepared}}},
+		},
+	}})
+	require.NoError(t, err)
+	legacy := &Checkpoint{V2: &v2, V1: v2.ToV1()}
+	require.NoError(t, legacy.SetChecksumV1())
+	require.NoError(t, legacy.SetChecksumV2())
+	state := newCleanupTestDeviceState(t, nil)
+	require.NoError(t, state.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFileBasename, legacyCheckpointForTest{legacy}))
+	state.perGPUAllocatable = &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{
+		parent.pciBusID: {device.CanonicalName(): device},
+	}}
+	const liveUUID = "MIG-live"
+	gi := &fakeNVMLGpuInstance{info: nvml.GpuInstanceInfo{
+		Id: uint32(prepared.Mig.Concrete.GIID), ProfileId: spec.GIProfileInfo.Id, Placement: spec.Placement,
+	}}
+	state.nvdevlib = &deviceLib{devhandleByUUID: map[string]nvml.Device{
+		parent.UUID: &fakeNVMLGPU{
+			migDevice: &fakeNVMLMigDevice{uuid: liveUUID, giID: prepared.Mig.Concrete.GIID, ciID: prepared.Mig.Concrete.CIID},
+			gi:        gi,
+		},
+	}}
+	checkpoint, err := state.getCheckpoint(t.Context())
+	require.NoError(t, err)
+	claim := &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{UID: "shared"}, Status: status}
+	reused, err := state.resolveReusedMIGDevices(claim, checkpoint)
+	require.NoError(t, err)
+	state.cdi = &CDIHandler{}
+	devices, err := state.prepareDevices(t.Context(), claim, checkpoint, reused)
+	require.NoError(t, err)
+	require.Equal(t, []string{liveUUID}, devices.MigDeviceUUIDs())
+	require.Equal(t, parent.UUID, state.getPreparedMigDevice(checkpoint, device.CanonicalName()).Concrete.MigUUID)
+
+	gi.info.Placement.Start++
+	_, err = state.resolveReusedMIGDevices(claim, checkpoint)
+	require.ErrorContains(t, err, "does not match requested MIG profile and placement")
+}
+
+func TestPrepareRejectsStaleMIGBeforeChangingTimeSlice(t *testing.T) {
+	settings := map[featuregate.Feature]bool{
+		featuregates.DynamicMIG:          true,
+		featuregates.ConsumableShares:    true,
+		featuregates.TimeSlicingSettings: true,
+		featuregates.PassthroughSupport:  false,
+		featuregates.MPSSupport:          false,
+	}
+	previous, desired := map[string]bool{}, map[string]bool{}
+	for gate, enabled := range settings {
+		previous[string(gate)] = featuregates.Enabled(gate)
+		desired[string(gate)] = enabled
+	}
+	gates := featuregates.FeatureGates()
+	require.NoError(t, gates.SetFromMap(desired))
+	t.Cleanup(func() { require.NoError(t, gates.SetFromMap(previous)) })
+
+	full := &GpuInfo{UUID: "GPU-full", pciBusID: "0000:01:00.0"}
+	parent := &GpuInfo{UUID: "GPU-parent", pciBusID: "0000:02:00.0", minor: 1}
+	mig := &AllocatableDevice{MigDynamic: newPartTestMigSpec(parent, 0, 1)}
+	migResult := resourceapi.DeviceRequestAllocationResult{Request: "mig", Driver: DriverName, Pool: "node", Device: mig.CanonicalName()}
+	const staleUUID, liveUUID = "MIG-destroyed", "MIG-recreated"
+	preparedMIG := newPreparedMigDevice(mig.CanonicalName(), staleUUID)
+	preparedMIG.Mig.Concrete.ParentUUID = parent.UUID
+	preparedMIG.Mig.Concrete.ParentMinor = parent.minor
+	preparedMIG.Mig.Concrete.GIID = 3
+	preparedMIG.Mig.Concrete.CIID = 4
+	state := newCleanupTestDeviceState(t, &Checkpoint{V3: &CheckpointV3{PreparedClaims: PreparedClaimsByUID{
+		"old": {
+			CheckpointState: ClaimCheckpointStatePrepareCompleted,
+			Status: resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{
+				Devices: resourceapi.DeviceAllocationResult{Results: []resourceapi.DeviceRequestAllocationResult{migResult}},
+			}},
+			PreparedDevices: PreparedDevices{{Devices: PreparedDeviceList{preparedMIG}}},
+		},
+	}}})
+	state.config = &Config{flags: &Flags{nodeName: "node", consumableShares: "unlimited"}}
+	state.perGPUAllocatable = &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{
+		full.pciBusID:   {full.CanonicalName(): {Gpu: full}},
+		parent.pciBusID: {mig.CanonicalName(): mig},
+	}}
+	smi := newFakeSMI(t, 0)
+	state.nvdevlib = &deviceLib{
+		nvidiaSMIPath: smi.path, driverLibraryPath: smi.libPath,
+		devhandleByUUID: map[string]nvml.Device{parent.UUID: &fakeNVMLGPU{
+			migDevice: &fakeNVMLMigDevice{uuid: liveUUID, giID: preparedMIG.Mig.Concrete.GIID, ciID: preparedMIG.Mig.Concrete.CIID},
+		}},
+	}
+	state.tsManager = NewTimeSlicingManager(state.nvdevlib)
+	cache := utilcache.NewExpiring()
+	cache.Set("commonEdits", containerEdits(), time.Minute)
+	cache.Set(full.UUID, deviceSpecs("/dev/nvidia0"), time.Minute)
+	cache.Set(parent.UUID, deviceSpecs("/dev/nvidia1"), time.Minute)
+	state.cdi = &CDIHandler{cdiRoot: t.TempDir(), specCache: cache}
+	state.localIPCManager = NewLocalIPCManager(t.TempDir(), nil)
+
+	claim := &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{UID: "mixed"},
+		Status: resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{
+			Results: []resourceapi.DeviceRequestAllocationResult{
+				{Request: "full", Driver: DriverName, Pool: "node", Device: full.CanonicalName()},
+				migResult,
+			},
+			Config: []resourceapi.DeviceAllocationConfiguration{{
+				Source:   resourceapi.AllocationConfigSourceClaim,
+				Requests: []string{"full"},
+				DeviceConfiguration: resourceapi.DeviceConfiguration{Opaque: &resourceapi.OpaqueDeviceConfiguration{
+					Driver: DriverName, Parameters: runtime.RawExtension{Raw: []byte(`{"apiVersion":"resource.nvidia.com/v1beta1","kind":"GpuConfig","sharing":{"strategy":"TimeSlicing","timeSlicingConfig":{"interval":"Long"}}}`)},
+				}},
+			}},
+		}}},
+	}
+
+	_, err := state.Prepare(t.Context(), claim)
+	require.ErrorContains(t, err, fmt.Sprintf("expected MIG UUID %q, found %q", staleUUID, liveUUID))
+	require.Empty(t, smi.invocations(t))
+	cp, err := state.getCheckpoint(t.Context())
+	require.NoError(t, err)
+	require.NotContains(t, cp.V3.PreparedClaims, string(claim.UID))
+}
+
 func TestUnprepareDevicesTimeSliceReset(t *testing.T) {
 	gates := map[string]bool{
 		string(featuregates.TimeSlicingSettings): true,

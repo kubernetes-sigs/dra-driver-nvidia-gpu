@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -37,11 +36,11 @@ import (
 	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/klog/v2"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
-	cperrors "k8s.io/kubernetes/pkg/kubelet/checkpointmanager/errors"
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
 
 	configapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager"
+	cperrors "sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager/errors"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/common"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/lookup/root"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/bootid"
@@ -286,13 +285,11 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 
 	claimUID := string(claimRef.UID)
 	pc, exists := checkpoint.V3.PreparedClaims[claimUID]
-	if !exists {
-		// Not an error: if this claim UID is not in the checkpoint then this
-		// device was never prepared or has already been unprepared (assume that
-		// Prepare+Checkpoint are done transactionally). Note that
-		// claimRef.String() contains namespace, name, UID.
-		klog.V(2).Infof("Unprepare noop: claim not found in checkpoint data: %v", claimRef.String())
-		return nil
+	if !exists || pc.CheckpointState == ClaimCheckpointStatePrepareAborted {
+		// A previous attempt can update the checkpoint and fail before removing
+		// the CDI spec. Deleting the spec by claim UID is safe to retry.
+		klog.V(2).Infof("Unprepare: checking for a remaining CDI spec for claim %s", claimRef.String())
+		return s.cdi.DeleteClaimSpecFileIfExists(claimUID)
 	}
 
 	// If pc.Status.Allocation is 'nil', attempt to pull the status from the API
@@ -332,24 +329,21 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 		if err := s.unprepareDevices(ctx, claimUID, &pc.Status, checkpoint); err != nil {
 			return fmt.Errorf("unprepare devices failed: %w", err)
 		}
+		// Periodic cleanup only retries claims in PrepareStarted.
+		if err := s.cdi.DeleteClaimSpecFileIfExists(claimUID); err != nil {
+			return err
+		}
 		// Keep a short-lived PrepareAborted entry so stale prepare retries for the
 		// same claim version cannot recreate device state after unprepare.
 		if err := s.markClaimPrepareAbortedInCheckpoint(claimRef, pc); err != nil {
 			return fmt.Errorf("error marking claim PrepareAborted in checkpoint: %w", err)
 		}
-	case ClaimCheckpointStatePrepareAborted:
-		klog.V(2).Infof("Unprepare noop: claim in PrepareAborted state: %v", claimRef.String())
 		return nil
 	default:
 		return fmt.Errorf("unsupported ClaimCheckpointState: %v", pc.CheckpointState)
 	}
 
-	// Assume that this is a retryable error. If there is any chance for this
-	// error to be permanent: drop the claim from checkpoint then regardless?
-	if err := s.cdi.DeleteClaimSpecFileIfExists(claimUID); err != nil {
-		return fmt.Errorf("unable to delete CDI spec file for claim: %w", err)
-	}
-	return nil
+	return s.cdi.DeleteClaimSpecFileIfExists(claimUID)
 }
 
 func claimMatchesPreparedClaim(pc PreparedClaim, claim *resourceapi.ResourceClaim) bool {
@@ -357,11 +351,11 @@ func claimMatchesPreparedClaim(pc PreparedClaim, claim *resourceapi.ResourceClai
 }
 
 func (s *DeviceState) createCheckpoint(cp *Checkpoint) error {
-	if err := s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFileBasename, cp); err != nil {
-		return err
+	err := s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFileBasename, cp)
+	if _, replaced := errors.AsType[*cperrors.CheckpointReplacedError](err); err == nil || replaced {
+		syncPreparedDevicesGaugeFromCheckpoint(s.config.flags.nodeName, cp)
 	}
-	syncPreparedDevicesGaugeFromCheckpoint(s.config.flags.nodeName, cp)
-	return nil
+	return err
 }
 
 func (s *DeviceState) getCheckpoint() (*Checkpoint, error) {
@@ -377,7 +371,7 @@ func (s *DeviceState) getCheckpointForBoot(currentBootID string) (*Checkpoint, e
 	if err := s.checkpointManager.GetCheckpoint(DriverPluginCheckpointFileBasename, reader); err != nil {
 		if errors.Is(err, errV3Checksum) {
 			klog.Errorf("checkpoint failed checksum verification: %v", err)
-		} else if errors.Is(err, cperrors.CorruptCheckpointError{}) {
+		} else if errors.Is(err, cperrors.ErrCorruptCheckpoint) {
 			logCheckpointDiff(s.config.DriverPluginPath(), &checkpoint.Checkpoint)
 		}
 		return nil, err
@@ -386,14 +380,14 @@ func (s *DeviceState) getCheckpointForBoot(currentBootID string) (*Checkpoint, e
 }
 
 // logCheckpointDiff is invoked when GetCheckpoint returns
-// CorruptCheckpointError: the on-disk JSON deserialized cleanly but the
+// ErrCorruptCheckpoint: the on-disk JSON deserialized cleanly but the
 // checksum recomputed at verification time disagrees with the one encoded in
 // the file. The typical cause is a backward-incompatible field addition
 // somewhere in the checkpoint type graph (see issue 1080). Emit a unified diff
 // between the on-disk bytes and what the current binary would re-marshal, so an
 // operator can spot the offending fields immediately.
 func logCheckpointDiff(driverPluginPath string, deserialized *Checkpoint) {
-	ondisk, rerr := os.ReadFile(filepath.Join(driverPluginPath, DriverPluginCheckpointFileBasename))
+	ondisk, rerr := checkpointmanager.ReadCheckpointFile(driverPluginPath, DriverPluginCheckpointFileBasename)
 	remarshaled, merr := json.Marshal(deserialized)
 	if rerr != nil || merr != nil {
 		klog.Errorf("checkpoint failed checksum verification; diagnostic dump unavailable (readErr=%v, marshalErr=%v)", rerr, merr)
@@ -430,11 +424,9 @@ func (s *DeviceState) updateCheckpoint(mutate func(*Checkpoint)) error {
 
 	mutate(checkpoint)
 
-	if err := s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFileBasename, checkpoint); err != nil {
+	if err := s.createCheckpoint(checkpoint); err != nil {
 		return fmt.Errorf("unable to create checkpoint: %w", err)
 	}
-
-	syncPreparedDevicesGaugeFromCheckpoint(s.config.flags.nodeName, checkpoint)
 	return nil
 }
 

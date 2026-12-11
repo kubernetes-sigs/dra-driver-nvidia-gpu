@@ -21,7 +21,8 @@ import (
 	"fmt"
 
 	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1beta1"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/checksum"
+
+	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager/checksum"
 )
 
 // Legacy structs and methods to help with conversion as necessary.

@@ -24,9 +24,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/checksum"
 
+	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager/checksum"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flock"
 )
 
