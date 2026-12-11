@@ -20,7 +20,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	goruntime "runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -1512,4 +1514,157 @@ func TestUnprepareDevicesTimeSliceReset(t *testing.T) {
 		_, err := newState(smi).unprepareDevices(context.Background(), "claim-uid", devices, &Checkpoint{})
 		require.Error(t, err)
 	})
+}
+
+func TestAddOrRemoveUnmonitoringTaint(t *testing.T) {
+	const busA, busB = PCIBusID("0000:01:00.0"), PCIBusID("0000:02:00.0")
+	gpu := &AllocatableDevice{Gpu: &GpuInfo{pciBusID: busA}}
+	vfio := &AllocatableDevice{Vfio: &VfioDeviceInfo{PciBusID: busA}}
+	other := &AllocatableDevice{Gpu: &GpuInfo{pciBusID: busB, minor: 1}}
+	state := &DeviceState{perGPUAllocatable: &PerGPUAllocatableDevices{
+		allocatablesMap: map[PCIBusID]AllocatableDevices{
+			busA: {"gpu-0": gpu, "gpu-vfio-0": vfio},
+			busB: {"gpu-1": other},
+		},
+	}}
+	require.True(t, state.addOrRemoveUnmonitoringTaint(busA, false))
+	require.True(t, isUnmonitored(gpu))
+	require.Empty(t, vfio.Taints(), "a GPU registration failure must not taint its VFIO sibling")
+	require.False(t, isUnmonitored(other))
+	require.False(t, state.addOrRemoveUnmonitoringTaint(busA, false), "no change")
+
+	require.True(t, state.addOrRemoveUnmonitoringTaint(busA, true))
+	require.False(t, isUnmonitored(gpu))
+	require.False(t, state.addOrRemoveUnmonitoringTaint(busA, true), "no change")
+
+	state.perGPUAllocatable.RemoveSiblingDevices(vfio)
+	require.False(t, state.addOrRemoveUnmonitoringTaint(busA, false), "an absent GPU does not prove a VFIO binding")
+	require.Empty(t, vfio.Taints())
+}
+
+// Rediscovery must not transfer taints between the GPU and VFIO views.
+func TestRestoreSiblingDevice(t *testing.T) {
+	const pciBusID = PCIBusID("0000:01:00.0")
+	unmonitored := resourceapi.DeviceTaint{Key: TaintKeyUnmonitored, Effect: resourceapi.DeviceTaintEffectNone}
+	xid := resourceapi.DeviceTaint{Key: TaintKeyXID, Value: "79", Effect: resourceapi.DeviceTaintEffectNoSchedule}
+
+	t.Run("passthrough device unprepared", func(t *testing.T) {
+		vfio := &AllocatableDevice{Vfio: &VfioDeviceInfo{PciBusID: pciBusID}}
+		vfio.AddOrUpdateTaint(&unmonitored)
+		state := &DeviceState{
+			perGPUAllocatable: &PerGPUAllocatableDevices{
+				allocatablesMap: map[PCIBusID]AllocatableDevices{pciBusID: {"gpu-vfio-0": vfio}},
+			},
+			nvdevlib: &deviceLib{gpuInfosByUUID: map[string]*GpuInfo{}},
+		}
+		gpu := &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0", pciBusID: pciBusID}}
+
+		require.NoError(t, state.restoreSiblingDevice(vfio, gpu))
+		require.Empty(t, gpu.Taints())
+		require.Empty(t, vfio.Taints(), "the device is no longer bound to vfio-pci")
+		require.Same(t, gpu, state.perGPUAllocatable.GetGPUDeviceByPCIBusID(pciBusID))
+		require.Same(t, gpu.Gpu, vfio.Vfio.parent)
+		require.Same(t, gpu.Gpu, state.nvdevlib.gpuInfosByUUID["GPU-0"])
+	})
+
+	t.Run("full GPU unprepared", func(t *testing.T) {
+		gpu := &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0", pciBusID: pciBusID}}
+		gpu.AddOrUpdateTaint(&xid)
+		gpu.AddOrUpdateTaint(&unmonitored)
+		state := &DeviceState{
+			perGPUAllocatable: &PerGPUAllocatableDevices{
+				allocatablesMap: map[PCIBusID]AllocatableDevices{pciBusID: {"gpu-0": gpu}},
+			},
+		}
+		vfio := &AllocatableDevice{Vfio: &VfioDeviceInfo{PciBusID: pciBusID}}
+
+		require.NoError(t, state.restoreSiblingDevice(gpu, vfio))
+		require.Empty(t, vfio.Taints())
+		require.Equal(t, []resourceapi.DeviceTaint{xid, unmonitored}, gpu.Taints())
+		require.Same(t, vfio, state.perGPUAllocatable.GetAllocatableDevice("gpu-vfio-0"))
+	})
+}
+
+// TestPassthroughInventoryChangesWithHealthReaders changes the devices of a GPU
+// the way passthrough Prepare and Unprepare do, while the health monitor,
+// health reporting and the taint updates read them. Run with -race.
+func TestPassthroughInventoryChangesWithHealthReaders(t *testing.T) {
+	const pciBusID = PCIBusID("0000:01:00.0")
+	parent := &GpuInfo{UUID: "GPU-0", pciBusID: pciBusID}
+	gpu := &AllocatableDevice{Gpu: parent}
+	vfio := &AllocatableDevice{Vfio: &VfioDeviceInfo{PciBusID: pciBusID, parent: parent}}
+	state := &DeviceState{
+		config: &Config{flags: &Flags{nodeName: "node-a"}},
+		perGPUAllocatable: &PerGPUAllocatableDevices{
+			allocatablesMap: map[PCIBusID]AllocatableDevices{pciBusID: {"gpu-0": gpu, "gpu-vfio-0": vfio}},
+		},
+		nvdevlib: &deviceLib{gpuInfosByUUID: map[string]*GpuInfo{parent.UUID: parent}},
+	}
+	d := &driver{state: state, deviceHealthMonitor: &mockHealthMonitor{}}
+	m := &nvmlDeviceHealthMonitor{
+		state:             state,
+		gpuInfosByUUID:    state.nvdevlib.gpuInfosByUUID,
+		unhealthy:         make(chan *DeviceHealthEvent, 1),
+		monitoringChanged: make(chan struct{}, 1),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg, started sync.WaitGroup
+	for _, read := range []func(){
+		func() { d.deviceHealthReport() },
+		func() {
+			// Prepare reads device identity without holding the taint lock.
+			state.RLockTaints()
+			dev := state.perGPUAllocatable.GetAllocatableDevice("gpu-0")
+			state.RUnlockTaints()
+			if dev != nil && (dev.IsStaticOrDynMigDevice() || dev.UUID() != parent.UUID) {
+				t.Error("unexpected GPU identity")
+			}
+		},
+		func() {
+			m.sendHealthEventForAllDevices(HealthEventGPULost)
+			// The inventory may contain only the VFIO device during Prepare.
+			select {
+			case <-m.unhealthy:
+			default:
+			}
+		},
+		func() {
+			_, _, _ = m.resolveDeviceByEventAddress(parent.UUID, nil, FullGPUInstanceID, FullGPUInstanceID)
+		},
+		func() {
+			m.setMonitored(pciBusID, false)
+			m.setMonitored(pciBusID, true)
+		},
+	} {
+		wg.Add(1)
+		started.Add(1)
+		go func() {
+			defer wg.Done()
+			read()
+			started.Done()
+			for ctx.Err() == nil {
+				read()
+			}
+		}()
+	}
+	started.Wait()
+
+	for i := range 200 {
+		// Let the readers run between the changes.
+		goruntime.Gosched()
+		if i%2 == 0 {
+			// Prepare and Unprepare the full GPU.
+			state.removeSiblingAllocatables(gpu)
+			vfio = &AllocatableDevice{Vfio: &VfioDeviceInfo{PciBusID: pciBusID, parent: parent}}
+			require.NoError(t, state.restoreSiblingDevice(gpu, vfio))
+		} else {
+			// Prepare and Unprepare the passthrough device.
+			state.removeSiblingAllocatables(vfio)
+			gpu = &AllocatableDevice{Gpu: &GpuInfo{UUID: parent.UUID, pciBusID: pciBusID}}
+			require.NoError(t, state.restoreSiblingDevice(vfio, gpu))
+		}
+	}
+	cancel()
+	wg.Wait()
 }

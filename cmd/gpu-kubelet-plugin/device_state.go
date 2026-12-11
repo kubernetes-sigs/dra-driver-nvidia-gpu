@@ -92,7 +92,10 @@ type DeviceState struct {
 	// Checkpoint read/write lock, file-based for multi-process synchronization.
 	cplock *flock.Flock
 
-	// taintsMu guards the taints of every allocatable device. It is separate
+	// taintsMu guards the taints of every allocatable device. It also guards
+	// the set of allocatable devices and nvdevlib.gpuInfosByUUID, which
+	// passthrough changes in Prepare and Unprepare while the health monitor,
+	// health reporting and publishing read them. It is separate
 	// from the DeviceState lock, which Prepare and Unprepare hold for their
 	// whole duration, so that a health event is recorded, published and
 	// reported to the kubelet even while one of them is slow or stuck. It is
@@ -417,20 +420,6 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 	klog.V(6).Infof("t_prep_core %.3f s (claim %s)", time.Since(tprep0).Seconds(), ResourceClaimToString(claim))
 	if err != nil {
 		return nil, fmt.Errorf("failed to prepare devices: %w", err)
-	}
-
-	// TODO: Remove this once partitionable device support is introduced for vfio devices.
-	if featuregates.Enabled(featuregates.PassthroughSupport) && s.nvdevlib.IsVfioEnabled() {
-		for _, device := range preparedDevices.GetDevices() {
-			allocatableDevice := s.perGPUAllocatable.GetAllocatableDevice(device.DeviceName)
-			if allocatableDevice == nil {
-				klog.Warningf("allocatable not found for device: %v", device.DeviceName)
-				continue
-			}
-			// Remove all other device types on the parent GPU of the prepared device.
-			// When vfio type is prepared, gpu type should not be advertised and vice versa.
-			s.perGPUAllocatable.RemoveSiblingDevices(allocatableDevice)
-		}
 	}
 
 	tccsf0 := time.Now()
@@ -1072,6 +1061,12 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 		if vfioGroups > 1 {
 			return nil, fmt.Errorf("claim %s contains %d VFIO device groups, but at most one is supported per claim", ResourceClaimToString(claim), vfioGroups)
 		}
+		if vfioGroups > 0 && s.vfioPciManager.healthMonitor != nil {
+			// The worker can finish before we remove the GPU sibling. Don't
+			// let a new session mark that GPU unmonitored in that window.
+			s.vfioPciManager.healthMonitor.DelayResume()
+			defer s.vfioPciManager.healthMonitor.Resume()
+		}
 	}
 
 	if s.fabricManagerPartitioningEnabled() {
@@ -1215,6 +1210,18 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 		preparedDevices = append(preparedDevices, &preparedDeviceGroup)
 	}
 
+	// TODO: Remove this once partitionable device support is introduced for vfio devices.
+	if featuregates.Enabled(featuregates.PassthroughSupport) && s.nvdevlib.IsVfioEnabled() {
+		for _, device := range preparedDevices.GetDevices() {
+			allocatableDevice := s.perGPUAllocatable.GetAllocatableDevice(device.DeviceName)
+			if allocatableDevice == nil {
+				klog.Warningf("allocatable not found for device: %v", device.DeviceName)
+				continue
+			}
+			s.removeSiblingAllocatables(allocatableDevice)
+		}
+	}
+
 	return preparedDevices, nil
 }
 
@@ -1339,7 +1346,7 @@ func (s *DeviceState) discoverSiblingAllocatables(device *AllocatableDevice) err
 		if err != nil {
 			return fmt.Errorf("error discovering vfio device: %w", err)
 		}
-		err = s.perGPUAllocatable.AddAllocatableDevice(vfioAllocatable)
+		err = s.restoreSiblingDevice(device, vfioAllocatable)
 		if err != nil {
 			return fmt.Errorf("error adding allocatable device: %w", err)
 		}
@@ -1348,11 +1355,9 @@ func (s *DeviceState) discoverSiblingAllocatables(device *AllocatableDevice) err
 		if err != nil {
 			return fmt.Errorf("error discovering gpu by pci bus id: %w", err)
 		}
-		err = s.perGPUAllocatable.AddAllocatableDevice(gpu)
-		if err != nil {
-			return fmt.Errorf("error adding allocatable device: %w", err)
+		if gpu == nil {
+			return fmt.Errorf("error discovering gpu by pci bus id: no GPU found at %q", device.Vfio.PciBusID)
 		}
-		device.Vfio.parent = gpu.Gpu
 		// Always invalidate after rebinding, even if the minor is unchanged.
 		// getDeviceSpecsByUUIDAndMinor only refreshes entries with a mismatched
 		// minor, so a same-minor cache entry could hide a stale host device node.
@@ -1360,9 +1365,14 @@ func (s *DeviceState) discoverSiblingAllocatables(device *AllocatableDevice) err
 
 		// The GPU is back on the nvidia driver: its freshly discovered parent
 		// GpuInfo already carries the gpuModuleID (resolved from NVML in
-		// getGpuInfo). Attach the FM partition mapping.
+		// getGpuInfo). Attach the FM partition mapping before the GPU is
+		// advertised, so that publishing never reads it while it changes.
 		if err := s.attachFabricManagerPartitions(gpu.Gpu); err != nil {
 			return fmt.Errorf("error attaching fabric manager partitions for gpu %q: %w", gpu.Gpu.CanonicalName(), err)
+		}
+		err = s.restoreSiblingDevice(device, gpu)
+		if err != nil {
+			return fmt.Errorf("error adding allocatable device: %w", err)
 		}
 	case MigStaticDeviceType:
 		// TODO: Implement once partitionable device is supported with PassthroughSupport feature gate.
@@ -1372,6 +1382,45 @@ func (s *DeviceState) discoverSiblingAllocatables(device *AllocatableDevice) err
 		return nil
 	}
 	return nil
+}
+
+// restoreSiblingDevice restores the GPU or VFIO device hidden during Prepare.
+// The restored device does not inherit taints from the device being released.
+func (s *DeviceState) restoreSiblingDevice(device, sibling *AllocatableDevice) error {
+	s.taintsMu.Lock()
+	defer s.taintsMu.Unlock()
+	if err := s.perGPUAllocatable.AddAllocatableDevice(sibling); err != nil {
+		return err
+	}
+	if device.Vfio != nil {
+		device.Vfio.parent = sibling.Gpu
+		// The VFIO device's own unmonitored taint lasts only while bound.
+		if _, removed := device.RemoveTaint(TaintKeyUnmonitored); removed {
+			s.taintsChanged.Store(true)
+		}
+	}
+	if sibling.Gpu != nil {
+		// A GPU that was bound to vfio-pci when the plugin started is not in
+		// the index yet, and the health monitor resolves its events by it.
+		s.nvdevlib.gpuInfosByUUID[sibling.Gpu.UUID] = sibling.Gpu
+	}
+	return nil
+}
+
+// removeSiblingAllocatables stops advertising the other devices on the same GPU.
+// With NVML health checks enabled, it also marks a bound VFIO device
+// unmonitored so the kubelet reports its health as Unknown.
+func (s *DeviceState) removeSiblingAllocatables(device *AllocatableDevice) {
+	s.taintsMu.Lock()
+	s.perGPUAllocatable.RemoveSiblingDevices(device)
+	// nodePrepareResource publishes the taint and sibling removal together.
+	if device.Vfio != nil && featuregates.Enabled(featuregates.NVMLDeviceHealthCheck) {
+		if device.AddOrUpdateTaint(healthEventToTaint(&DeviceHealthEvent{EventType: HealthEventUnmonitored})) {
+			s.taintsChanged.Store(true)
+		}
+	}
+	s.taintsMu.Unlock()
+	s.notifyTaintsChanged()
 }
 
 // validateClaimCDIDeviceNodes verifies that nvcdi can discover the common and
@@ -2214,6 +2263,16 @@ func (s *DeviceState) AddFullGPUXIDTaint(event *DeviceHealthEvent, taint *resour
 	s.taintsMu.Lock()
 	modified := false
 	for _, device := range s.perGPUAllocatable.allocatablesMap[event.GPUPCIBusID] {
+		// XIDs are errors of the nvidia driver, which a passthrough device
+		// does not use, so they do not taint it.
+		if device.Type() == VfioDeviceType {
+			continue
+		}
+		// A queued XID must not follow a PCI address through passthrough
+		// to a newly discovered GPU. MIG devices can lack a full-GPU entry.
+		if device.Gpu != nil && !slices.Contains(event.Devices, device) {
+			continue
+		}
 		if device.AddOrUpdateTaint(taint) {
 			modified = true
 		}
@@ -2223,6 +2282,34 @@ func (s *DeviceState) AddFullGPUXIDTaint(event *DeviceHealthEvent, taint *resour
 			s.fullGPUXIDs = make(map[PCIBusID]bool)
 		}
 		s.fullGPUXIDs[event.GPUPCIBusID] = true
+	}
+	if modified {
+		s.taintsChanged.Store(true)
+	}
+	s.taintsMu.Unlock()
+	s.notifyTaintsChanged()
+	return modified
+}
+
+// addOrRemoveUnmonitoringTaint marks GPU and MIG devices unmonitored when
+// registration fails and removes the taint when monitoring resumes.
+// It reports whether any taints changed.
+func (s *DeviceState) addOrRemoveUnmonitoringTaint(pciBusID PCIBusID, monitored bool) bool {
+	unmonitored := healthEventToTaint(&DeviceHealthEvent{EventType: HealthEventUnmonitored})
+	s.taintsMu.Lock()
+	modified := false
+	for _, device := range s.perGPUAllocatable.allocatablesMap[pciBusID] {
+		// VFIO monitoring status follows the driver binding, not NVML registration.
+		if device.Vfio != nil {
+			continue
+		}
+		if monitored {
+			if _, removed := device.RemoveTaint(unmonitored.Key); removed {
+				modified = true
+			}
+		} else if device.AddOrUpdateTaint(unmonitored) {
+			modified = true
+		}
 	}
 	if modified {
 		s.taintsChanged.Store(true)

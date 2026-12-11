@@ -37,6 +37,7 @@ import (
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"k8s.io/dynamic-resource-allocation/deviceattribute"
 
+	configapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/lookup/root"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 )
@@ -699,6 +700,13 @@ func (l deviceLib) enumerateGpuVfioDevices(perGPUAllocatable *PerGPUAllocatableD
 
 		allocatableDevice := &AllocatableDevice{
 			Vfio: vfioDeviceInfo,
+		}
+		// After a plugin restart, use the actual PCI binding to restore the
+		// VFIO taint. The claim may have overridden the variant with vfio-pci.
+		if featuregates.Enabled(featuregates.NVMLDeviceHealthCheck) && pci.Driver != "" &&
+			(pci.Driver == string(configapi.PassthroughDriverVfioPci) ||
+				getVfioModuleName(pci.Driver) == getVfioModuleName(vfioDeviceInfo.vfioModule)) {
+			allocatableDevice.AddOrUpdateTaint(healthEventToTaint(&DeviceHealthEvent{EventType: HealthEventUnmonitored}))
 		}
 		err = perGPUAllocatable.AddAllocatableDevice(allocatableDevice)
 		if err != nil {

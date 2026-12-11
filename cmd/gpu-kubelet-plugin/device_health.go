@@ -20,6 +20,8 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,9 +58,8 @@ const (
 // DeviceHealthEvent carries a typed health notification from the NVML health
 // monitor to the driver's event handler, enabling the driver to set the
 // appropriate DRA device taint per the Option A schema (KEP-5055).
-// Devices is a batch: for GPU_LOST and unmonitored events where all affected devices
-// are aggregated into a single event so the consumer applies one ResourceSlice
-// update instead of N.
+// GPU_LOST batches all affected devices into one ResourceSlice update.
+// An XID names at most one advertised device.
 type DeviceHealthEvent struct {
 	Devices   []*AllocatableDevice
 	EventType DeviceHealthEventType
@@ -68,16 +69,19 @@ type DeviceHealthEvent struct {
 	// GPUPCIBusID is set only for full-GPU XIDs. It identifies the GPU even
 	// when only MIG devices are advertised and Devices is empty.
 	GPUPCIBusID PCIBusID
+	// NonFatal is the classification of an XID, which the monitor makes while
+	// NVML is available. A non-fatal XID only produces an informational taint.
+	NonFatal bool
 }
 
 // healthEventToTaint maps a DeviceHealthEvent to the corresponding DRA
 // DeviceTaint using the Option A taint key schema: one key per health
 // dimension under the gpu.nvidia.com domain.
-func healthEventToTaint(monitor deviceHealthMonitor, event *DeviceHealthEvent) *resourceapi.DeviceTaint {
+func healthEventToTaint(event *DeviceHealthEvent) *resourceapi.DeviceTaint {
 	switch event.EventType {
 	case HealthEventXID:
 		effect := resourceapi.DeviceTaintEffectNoSchedule
-		if monitor != nil && monitor.IsEventNonFatal(event) {
+		if event.NonFatal {
 			effect = resourceapi.DeviceTaintEffectNone
 		}
 		return &resourceapi.DeviceTaint{
@@ -104,40 +108,68 @@ func healthEventToTaint(monitor deviceHealthMonitor, event *DeviceHealthEvent) *
 	}
 }
 
+const (
+	// eventWaitTimeout bounds one NVML event wait, in milliseconds.
+	eventWaitTimeout uint32 = 5000
+	// passthroughEventWaitTimeout is shorter, because a driver switch waits
+	// for the current event wait to return before it can close NVML.
+	passthroughEventWaitTimeout uint32 = 1000
+	// sessionRetryInterval is how long the monitor waits before it tries
+	// again to open an NVML session that it could not open.
+	sessionRetryInterval = 5 * time.Second
+)
+
 type nvmlDeviceHealthMonitor struct {
-	nvmllib           nvml.Interface
-	eventSet          nvml.EventSet
-	unhealthy         chan *DeviceHealthEvent
-	perGPUAllocatable *PerGPUAllocatableDevices
-	gpuInfosByUUID    map[string]*GpuInfo
-	skippedXids       map[uint64]bool
-	wg                sync.WaitGroup
+	nvmllib        nvml.Interface
+	eventSet       nvml.EventSet
+	unhealthy      chan *DeviceHealthEvent
+	state          *DeviceState
+	gpuInfosByUUID map[string]*GpuInfo
+	skippedXids    map[uint64]bool
+	wg             sync.WaitGroup
 	// heartbeat is when NVML last answered the event wait, in Unix
 	// nanoseconds; see LastHeartbeat.
 	heartbeat atomic.Int64
+
+	// sessionMu guards eventSet and paused. It keeps NVML loaded while the
+	// monitor waits for and classifies events. Without it, a VFIO switch on
+	// GPU 0 could shut down NVML after the monitor receives an XID on GPU 1
+	// but before it queries GPU 1's recovery action.
+	sessionMu        sync.Mutex
+	eventsRegistered bool
+	// paused counts switches and inventory updates that must finish before
+	// we reopen NVML. A timed-out switch can outlive its Prepare call.
+	paused int
+	// sessionChanged wakes the event loop to open a new session.
+	sessionChanged chan struct{}
+	// monitoringChanged signals that devices became monitored or
+	// unmonitored, so that the driver republishes its ResourceSlices.
+	monitoringChanged chan struct{}
+	waitTimeout       uint32
 }
 
-func newNvmlDeviceHealthMonitor(config *Config, perGPUAllocatable *PerGPUAllocatableDevices, nvdevlib *deviceLib) (*nvmlDeviceHealthMonitor, error) {
+func newNvmlDeviceHealthMonitor(config *Config, state *DeviceState) (*nvmlDeviceHealthMonitor, error) {
+	nvdevlib := state.nvdevlib
 	if nvdevlib.nvmllib == nil {
 		return nil, fmt.Errorf("nvml library is nil")
 	}
-	if ret := nvdevlib.nvmllib.Init(); ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("failed to initialize NVML: %w", ret)
-	}
-	defer func() {
-		_ = nvdevlib.nvmllib.Shutdown()
-	}()
-
-	if perGPUAllocatable == nil {
+	if state.perGPUAllocatable == nil {
 		return nil, fmt.Errorf("perGPUAllocatable is nil")
 	}
-	all := perGPUAllocatable.GetAllDevices()
+	all := state.perGPUAllocatable.GetAllDevices()
+	waitTimeout := eventWaitTimeout
+	if state.vfioPciManager != nil {
+		waitTimeout = passthroughEventWaitTimeout
+	}
 	m := &nvmlDeviceHealthMonitor{
 		nvmllib:           nvdevlib.nvmllib,
 		unhealthy:         make(chan *DeviceHealthEvent, len(all)),
-		perGPUAllocatable: perGPUAllocatable,
+		state:             state,
 		gpuInfosByUUID:    nvdevlib.gpuInfosByUUID,
 		skippedXids:       xidsToSkip(config.flags.additionalXidsToIgnore),
+		sessionChanged:    make(chan struct{}, 1),
+		monitoringChanged: make(chan struct{}, 1),
+		waitTimeout:       waitTimeout,
 	}
 	m.markHeartbeat()
 	return m, nil
@@ -156,20 +188,28 @@ func (m *nvmlDeviceHealthMonitor) markHeartbeat() {
 
 // RegisterEvents creates the NVML event set and starts recording events for
 // every physical parent GPU before the kubelet server accepts requests.
-func (m *nvmlDeviceHealthMonitor) RegisterEvents() (rerr error) {
-	if ret := m.nvmllib.Init(); ret != nvml.SUCCESS {
-		return fmt.Errorf("failed to initialize NVML: %w", ret)
+func (m *nvmlDeviceHealthMonitor) RegisterEvents() error {
+	if err := m.openSession(); err != nil {
+		return err
 	}
+	m.eventsRegistered = true
+	return nil
+}
 
-	defer func() {
-		if rerr != nil {
-			_ = m.nvmllib.Shutdown()
-		}
-	}()
+// openSession initializes NVML, creates the event set and registers the events
+// of every GPU that NVML finds. Only RegisterEvents can call it without
+// sessionMu, before the monitor is shared.
+func (m *nvmlDeviceHealthMonitor) openSession() error {
+	// Init does not fail when no GPU is bound to the nvidia driver, for
+	// example when all of them are bound to vfio-pci.
+	if err := m.state.nvdevlib.Init(); err != nil {
+		return err
+	}
 
 	klog.V(4).Info("creating NVML events for device health monitor")
 	eventSet, ret := m.nvmllib.EventSetCreate()
 	if ret != nvml.SUCCESS {
+		_ = m.nvmllib.Shutdown()
 		return fmt.Errorf("failed to create event set: %w", ret)
 	}
 
@@ -180,9 +220,25 @@ func (m *nvmlDeviceHealthMonitor) RegisterEvents() (rerr error) {
 	return nil
 }
 
+// closeSession frees the event set and shuts NVML down, which releases the
+// monitor's handles to all GPUs. The caller holds sessionMu.
+func (m *nvmlDeviceHealthMonitor) closeSession() error {
+	if m.eventSet == nil {
+		return nil
+	}
+	if ret := m.eventSet.Free(); ret != nvml.SUCCESS {
+		klog.Warningf("failed to unset events: %v", ret)
+	}
+	m.eventSet = nil
+	if ret := m.nvmllib.Shutdown(); ret != nvml.SUCCESS {
+		return fmt.Errorf("failed to shut down NVML: %w", ret)
+	}
+	return nil
+}
+
 // Start launches the NVML event wait loop after RegisterEvents has completed.
 func (m *nvmlDeviceHealthMonitor) Start(ctx context.Context) error {
-	if m.eventSet == nil {
+	if !m.eventsRegistered {
 		return fmt.Errorf("NVML events have not been registered")
 	}
 	m.wg.Add(1)
@@ -195,31 +251,49 @@ func (m *nvmlDeviceHealthMonitor) Start(ctx context.Context) error {
 	return nil
 }
 
+// registerEventsForDevices marks GPU and MIG devices unmonitored if NVML
+// cannot register their GPU.
+// Per-GPU registration failures are retried only when a new session opens.
 func (m *nvmlDeviceHealthMonitor) registerEventsForDevices() {
 	eventMask := uint64(nvml.EventTypeXidCriticalError | nvml.EventTypeDoubleBitEccError | nvml.EventTypeSingleBitEccError)
 
-	for pciBusID, devices := range m.perGPUAllocatable.allocatablesMap {
+	// PCI bus IDs are fixed at startup. Driver switches only change
+	// the allocatable devices within each PCI entry.
+	for pciBusID := range m.state.perGPUAllocatable.allocatablesMap {
 		gpu, ret := m.nvmllib.DeviceGetHandleByPciBusId(string(pciBusID))
 		if ret != nvml.SUCCESS {
 			klog.Warningf("Unable to get device handle from PCI Bus ID[%s]: %v; marking devices as unmonitored", pciBusID, ret)
-			m.sendHealthEventForDevices(devices, HealthEventUnmonitored)
+			m.setMonitored(pciBusID, false)
 			continue
 		}
 
 		supportedEvents, ret := gpu.GetSupportedEventTypes()
 		if ret != nvml.SUCCESS {
 			klog.Warningf("unable to determine the supported events for %s: %v; marking devices as unmonitored", pciBusID, ret)
-			m.sendHealthEventForDevices(devices, HealthEventUnmonitored)
+			m.setMonitored(pciBusID, false)
 			continue
 		}
 
 		ret = gpu.RegisterEvents(eventMask&supportedEvents, m.eventSet)
-		if ret == nvml.ERROR_NOT_SUPPORTED {
+		switch ret {
+		case nvml.SUCCESS:
+			m.setMonitored(pciBusID, true)
+		case nvml.ERROR_NOT_SUPPORTED:
 			klog.Warningf("Device %v is too old to support healthchecking.", pciBusID)
-			m.sendHealthEventForDevices(devices, HealthEventUnmonitored)
-		} else if ret != nvml.SUCCESS {
+			m.setMonitored(pciBusID, false)
+		default:
 			klog.Warningf("unable to register events for %s: %v; marking devices as unmonitored", pciBusID, ret)
-			m.sendHealthEventForDevices(devices, HealthEventUnmonitored)
+			m.setMonitored(pciBusID, false)
+		}
+	}
+}
+
+// setMonitored signals the driver to republish if a monitoring taint changed.
+func (m *nvmlDeviceHealthMonitor) setMonitored(pciBusID PCIBusID, monitored bool) {
+	if m.state.addOrRemoveUnmonitoringTaint(pciBusID, monitored) {
+		select {
+		case m.monitoringChanged <- struct{}{}:
+		default:
 		}
 	}
 }
@@ -232,13 +306,11 @@ func (m *nvmlDeviceHealthMonitor) Stop() {
 
 	m.wg.Wait()
 
-	if ret := m.eventSet.Free(); ret != nvml.SUCCESS {
-		klog.Warningf("failed to unset events: %v", ret)
+	m.sessionMu.Lock()
+	if err := m.closeSession(); err != nil {
+		klog.Warningf("Failed to close health monitor session: %v", err)
 	}
-
-	if ret := m.nvmllib.Shutdown(); ret != nvml.SUCCESS {
-		klog.Warningf("failed to shutdown NVML: %v", ret)
-	}
+	m.sessionMu.Unlock()
 	close(m.unhealthy)
 }
 
@@ -249,64 +321,143 @@ func (m *nvmlDeviceHealthMonitor) run(ctx context.Context) {
 			klog.V(6).Info("Stopping event-driven GPU health monitor...")
 			return
 		default:
-			event, ret := m.eventSet.Wait(5000) // timeout in 5000 ms.
-			if ret == nvml.SUCCESS || ret == nvml.ERROR_TIMEOUT || ret == nvml.ERROR_GPU_IS_LOST {
-				m.markHeartbeat()
-			}
-			if ret == nvml.ERROR_TIMEOUT {
-				continue
-			}
-			// not all return errors are handled as currently there is no proper way to process these errors other than marking all devices healthy.
-			// Ref doc: [https://docs.nvidia.com/deploy/nvml-api/group__nvmlEvents.html#group__nvmlEvents_1g9714b0ca9a34c7a7780f87fee16b205c].
-			if ret != nvml.SUCCESS {
-				if ret == nvml.ERROR_GPU_IS_LOST {
-					klog.Warningf("GPU is lost error: %v; Tainting all devices with %s", ret, TaintKeyGPULost)
-					m.sendHealthEventForAllDevices(HealthEventGPULost)
-					continue
-				}
-				klog.V(6).Infof("Error waiting for NVML event: %v. Retrying...", ret)
-				continue
-			}
-
-			// TODO: check why other supported types are not considered?
-			eType := event.EventType
-			xid := event.EventData
-			gi := event.GpuInstanceId
-			ci := event.ComputeInstanceId
-			if eType != nvml.EventTypeXidCriticalError {
-				klog.V(6).Infof("Skipping non-nvmlEventTypeXidCriticalError event: Data=%d, Type=%d, GI=%d, CI=%d", xid, eType, gi, ci)
-				continue
-			}
-
-			klog.V(4).Infof("Processing event XID=%d event", xid)
-			// this seems an extreme action.
-			// should we just log the error and proceed anyway.
-			// TODO: look into how to properly handle this error.
-			eventUUID, ret := event.Device.GetUUID()
-			if ret != nvml.SUCCESS {
-				klog.Warningf("Failed to determine uuid for event %v: %v; Tainting all devices with %s", event, ret, TaintKeyGPULost)
-				m.sendHealthEventForAllDevices(HealthEventGPULost)
-				continue
-			}
-			healthEvent, err := m.xidHealthEvent(eventUUID, event.Device, gi, ci, xid)
-			// An error indicates inconsistent UUID/PCI inventory. A nil event
-			// without an error means the event's GI/CI is not available.
-			if err != nil {
-				klog.Warningf("Unable to resolve XID=%d event for UUID:%s, GI:%d, CI:%d: %v", xid, eventUUID, gi, ci, err)
-				continue
-			}
-			if healthEvent == nil {
-				klog.V(6).Infof("Ignoring event for unexpected device (UUID:%s, GI:%d, CI:%d)", eventUUID, gi, ci)
-				continue
-			}
-
-			klog.V(4).Infof("Sending XID=%d health event (UUID:%s, GI:%d, CI:%d)", xid, eventUUID, gi, ci)
-			m.unhealthy <- healthEvent
-			// The send blocks while the event channel is full, i.e. while
-			// the driver is still handling earlier events; the monitor is
-			// working again once it returns.
-			m.markHeartbeat()
 		}
+		healthEvent, sessionReady := m.checkSessionAndWaitForEvent()
+		if !sessionReady {
+			// NVML stays closed while a driver switch needs it closed, or
+			// after the monitor failed to open it again.
+			select {
+			case <-ctx.Done():
+			case <-m.sessionChanged:
+			case <-time.After(sessionRetryInterval):
+			}
+			continue
+		}
+		if healthEvent == nil {
+			continue
+		}
+		m.unhealthy <- healthEvent
+		// The send blocks while the event channel is full, i.e. while
+		// the driver is still handling earlier events; the monitor is
+		// working again once it returns.
+		m.markHeartbeat()
+	}
+}
+
+// checkSessionAndWaitForEvent returns (nil, true) on timeout.
+// Only an unavailable session needs a retry delay.
+func (m *nvmlDeviceHealthMonitor) checkSessionAndWaitForEvent() (healthEvent *DeviceHealthEvent, sessionReady bool) {
+	// Prevent Suspend from closing NVML during the wait or XID classification.
+	// Release the lock before sending the event, which can block.
+	m.sessionMu.Lock()
+	defer m.sessionMu.Unlock()
+
+	if m.eventSet == nil {
+		// Reopening NVML during an unbind can attach to the GPU and stall it.
+		if m.paused > 0 {
+			return nil, false
+		}
+		klog.V(4).Info("Opening a new NVML session for the device health monitor")
+		if err := m.openSession(); err != nil {
+			klog.Warningf("Unable to resume NVML health monitoring: %v; marking devices as unmonitored", err)
+			for pciBusID := range m.state.perGPUAllocatable.allocatablesMap {
+				m.setMonitored(pciBusID, false)
+			}
+			return nil, false
+		}
+	}
+
+	event, ret := m.eventSet.Wait(m.waitTimeout)
+	if ret == nvml.SUCCESS || ret == nvml.ERROR_TIMEOUT || ret == nvml.ERROR_GPU_IS_LOST {
+		m.markHeartbeat()
+	}
+	if ret == nvml.ERROR_TIMEOUT {
+		return nil, true
+	}
+	// not all return errors are handled as currently there is no proper way to process these errors other than marking all devices healthy.
+	// Ref doc: [https://docs.nvidia.com/deploy/nvml-api/group__nvmlEvents.html#group__nvmlEvents_1g9714b0ca9a34c7a7780f87fee16b205c].
+	if ret != nvml.SUCCESS {
+		if ret == nvml.ERROR_GPU_IS_LOST {
+			klog.Warningf("NVML reported %v; tainting GPU and MIG devices with %s", ret, TaintKeyGPULost)
+			m.sendHealthEventForAllDevices(HealthEventGPULost)
+			return nil, true
+		}
+		klog.V(6).Infof("Error waiting for NVML event: %v. Retrying...", ret)
+		return nil, true
+	}
+
+	// TODO: check why other supported types are not considered?
+	eType := event.EventType
+	xid := event.EventData
+	gi := event.GpuInstanceId
+	ci := event.ComputeInstanceId
+	if eType != nvml.EventTypeXidCriticalError {
+		klog.V(6).Infof("Skipping non-nvmlEventTypeXidCriticalError event: Data=%d, Type=%d, GI=%d, CI=%d", xid, eType, gi, ci)
+		return nil, true
+	}
+
+	klog.V(4).Infof("Processing event XID=%d event", xid)
+	// this seems an extreme action.
+	// should we just log the error and proceed anyway.
+	// TODO: look into how to properly handle this error.
+	eventUUID, ret := event.Device.GetUUID()
+	if ret != nvml.SUCCESS {
+		klog.Warningf("Failed to determine UUID for event %v: %v; tainting GPU and MIG devices with %s", event, ret, TaintKeyGPULost)
+		m.sendHealthEventForAllDevices(HealthEventGPULost)
+		return nil, true
+	}
+	healthEvent, err := m.xidHealthEvent(eventUUID, event.Device, gi, ci, xid)
+	// An error indicates inconsistent UUID/PCI inventory. A nil event
+	// without an error means the event's GI/CI is not available.
+	if err != nil {
+		klog.Warningf("Unable to resolve XID=%d event for UUID:%s, GI:%d, CI:%d: %v", xid, eventUUID, gi, ci, err)
+		return nil, true
+	}
+	if healthEvent == nil {
+		klog.V(6).Infof("Ignoring event for unexpected device (UUID:%s, GI:%d, CI:%d)", eventUUID, gi, ci)
+		return nil, true
+	}
+	// Classify the XID now: a driver switch may close NVML before the driver
+	// handles the event.
+	healthEvent.NonFatal = m.IsEventNonFatal(healthEvent)
+
+	klog.V(4).Infof("Sending XID=%d health event (UUID:%s, GI:%d, CI:%d)", xid, eventUUID, gi, ci)
+	return healthEvent, true
+}
+
+// DelayResume prevents NVML from reopening without interrupting an open session.
+func (m *nvmlDeviceHealthMonitor) DelayResume() {
+	m.sessionMu.Lock()
+	m.paused++
+	m.sessionMu.Unlock()
+}
+
+// Suspend closes NVML for all GPUs until the returned function is called.
+// NVML holds GPUs open, blocking unbind, and only discovers rebound GPUs
+// when it initializes again.
+func (m *nvmlDeviceHealthMonitor) Suspend(pciBusID PCIBusID) (func(), error) {
+	m.sessionMu.Lock()
+	if err := m.closeSession(); err != nil {
+		m.sessionMu.Unlock()
+		return nil, fmt.Errorf("failed to pause health monitoring for GPU %q: %w", pciBusID, err)
+	}
+	m.paused++
+	m.sessionMu.Unlock()
+	klog.V(4).Infof("Paused NVML health monitoring for a driver switch of GPU %s", pciBusID)
+	return sync.OnceFunc(m.Resume), nil
+}
+
+// Resume releases one hold. The last release lets the event loop reopen NVML.
+func (m *nvmlDeviceHealthMonitor) Resume() {
+	m.sessionMu.Lock()
+	defer m.sessionMu.Unlock()
+	m.paused--
+	if m.paused != 0 || m.eventSet != nil {
+		return
+	}
+	select {
+	case m.sessionChanged <- struct{}{}:
+	default:
 	}
 }
 
@@ -314,17 +465,20 @@ func (m *nvmlDeviceHealthMonitor) Unhealthy() <-chan *DeviceHealthEvent {
 	return m.unhealthy
 }
 
-// sendHealthEventForAllDevices aggregates every device across all GPUs into a
-// single batched DeviceHealthEvent so the consumer makes one ResourceSlice
-// update.
+// sendHealthEventForAllDevices batches the affected devices across GPUs so
+// the consumer makes one ResourceSlice update.
 func (m *nvmlDeviceHealthMonitor) sendHealthEventForAllDevices(eventType DeviceHealthEventType) {
-	m.sendBatchedHealthEvent(m.perGPUAllocatable.GetAllDevices().List(), eventType)
-}
-
-// sendHealthEventForDevices aggregates all devices under a single parent GPU
-// into one batched DeviceHealthEvent.
-func (m *nvmlDeviceHealthMonitor) sendHealthEventForDevices(devices AllocatableDevices, eventType DeviceHealthEventType) {
-	m.sendBatchedHealthEvent(devices.List(), eventType)
+	m.state.RLockTaints()
+	devices := m.state.perGPUAllocatable.GetAllDevices().List()
+	m.state.RUnlockTaints()
+	if eventType == HealthEventGPULost {
+		// NVML cannot monitor a GPU bound to vfio-pci. An unattributed
+		// NVML failure is not evidence that a passthrough device was lost.
+		devices = slices.DeleteFunc(devices, func(device *AllocatableDevice) bool {
+			return device.Type() == VfioDeviceType
+		})
+	}
+	m.sendBatchedHealthEvent(devices, eventType)
 }
 
 // NVML identifies a MIG-scoped event by the tuple (parent UUID, GPU instance
@@ -334,14 +488,9 @@ func (m *nvmlDeviceHealthMonitor) sendHealthEventForDevices(devices AllocatableD
 // resolveDeviceByEventAddress returns the advertised device, if any. Only
 // full-GPU events also return the PCI bus ID, even if the GPU is not advertised.
 func (m *nvmlDeviceHealthMonitor) resolveDeviceByEventAddress(parentUUID string, eventDevice nvml.Device, gi, ci uint32) (*AllocatableDevice, PCIBusID, error) {
-	parent, ok := m.gpuInfosByUUID[parentUUID]
-	if !ok {
-		return nil, "", fmt.Errorf("failed to find parent GPU UUID %s in the discovered GPU inventory", parentUUID)
-	}
-
-	devices, ok := m.perGPUAllocatable.allocatablesMap[parent.pciBusID]
-	if !ok {
-		return nil, "", fmt.Errorf("failed to find PCI Bus ID %s for parent GPU UUID %s in the allocatable inventory", parent.pciBusID, parent.UUID)
+	parent, devices, err := m.getParentGPUInventorySnapshot(parentUUID)
+	if err != nil {
+		return nil, "", err
 	}
 
 	switch {
@@ -375,6 +524,24 @@ func (m *nvmlDeviceHealthMonitor) resolveDeviceByEventAddress(parentUUID string,
 		klog.V(6).Infof("Ignoring NVML event with inconsistent instance address for parent UUID %s: GI=%d, CI=%d", parentUUID, gi, ci)
 		return nil, "", nil
 	}
+}
+
+// getParentGPUInventorySnapshot returns the parent GPU and a shallow copy of its device map.
+// With passthrough, Prepare and Unprepare change both while the monitor runs,
+// so they are read under the taint lock, which guards the inventory.
+func (m *nvmlDeviceHealthMonitor) getParentGPUInventorySnapshot(parentUUID string) (*GpuInfo, AllocatableDevices, error) {
+	m.state.RLockTaints()
+	defer m.state.RUnlockTaints()
+	parent, ok := m.gpuInfosByUUID[parentUUID]
+	if !ok {
+		return nil, nil, fmt.Errorf("failed to find parent GPU UUID %s in the discovered GPU inventory", parentUUID)
+	}
+
+	devices, ok := m.state.perGPUAllocatable.allocatablesMap[parent.pciBusID]
+	if !ok {
+		return nil, nil, fmt.Errorf("failed to find PCI Bus ID %s for parent GPU UUID %s in the allocatable inventory", parent.pciBusID, parent.UUID)
+	}
+	return parent, maps.Clone(devices), nil
 }
 
 // xidHealthEvent keeps full-GPU XIDs even when only MIG devices are advertised.
@@ -537,7 +704,7 @@ func gpuRecoveryActionString(action nvml.DeviceGpuRecoveryAction) string {
 // The general recommendation is to look up the reported XID in the NVIDIA XID Catalog:
 // https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html) for diagnosis and recovery guidance.
 // An administrator-configured XID remains non-fatal, but the recovery
-// action is still queried and logged.
+// action is still queried and logged. The caller keeps the NVML session open.
 func (m *nvmlDeviceHealthMonitor) IsEventNonFatal(event *DeviceHealthEvent) bool {
 	if event.EventType != HealthEventXID {
 		return false

@@ -45,6 +45,7 @@ type PerGPUAllocatableDevices struct {
 }
 
 // AllocatableDevice represents an individual device that can be allocated.
+// Use pointer receivers because copying the device can race with taint updates.
 type AllocatableDevice struct {
 	Gpu        *GpuInfo
 	MigDynamic *MigSpec
@@ -57,7 +58,7 @@ type AllocatableDevice struct {
 	taints []resourceapi.DeviceTaint
 }
 
-func (d AllocatableDevice) Type() string {
+func (d *AllocatableDevice) Type() string {
 	if d.Gpu != nil {
 		return GpuDeviceType
 	}
@@ -73,7 +74,7 @@ func (d AllocatableDevice) Type() string {
 	return UnknownDeviceType
 }
 
-func (d AllocatableDevice) IsStaticOrDynMigDevice() bool {
+func (d *AllocatableDevice) IsStaticOrDynMigDevice() bool {
 	switch d.Type() {
 	case MigStaticDeviceType, MigDynamicDeviceType:
 		return true
@@ -122,7 +123,7 @@ func (d *AllocatableDevice) GetDevice(config *Config) resourceapi.Device {
 // allocatable devices are abstract devices that do not have a UUID before
 // actualization -- hence, the idea of `AllocatableDevices` implementing
 // UUIDProvider is brittle.
-func (d AllocatableDevice) UUID() string {
+func (d *AllocatableDevice) UUID() string {
 	if d.Gpu != nil {
 		return d.Gpu.UUID
 	}
