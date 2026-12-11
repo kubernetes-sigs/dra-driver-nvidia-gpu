@@ -10,7 +10,7 @@ The DRA Driver for NVIDIA GPUs delivers two independent Kubernetes DRA plugins:
 - `gpu.nvidia.com` - manages allocation of GPUs, including GPU sharing through MIG, Time-Slicing, and MPS, across both bare-metal and sandboxed environments.
 - `compute-domain.nvidia.com` - manages IMEX daemons and allocation of IMEX channel devices required for GPU memory sharing across OS domains on Multi-Node NVLink systems.
 
-Both are delivered by the Helm chart in [`deployments/helm/dra-driver-nvidia-gpu/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_release_tag >}}/deployments/helm/dra-driver-nvidia-gpu).
+Both are delivered by the Helm chart in [`deployments/helm/dra-driver-nvidia-gpu/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_source_ref >}}/deployments/helm/dra-driver-nvidia-gpu).
 
 ## Components
 
@@ -98,6 +98,6 @@ For available feature flags and their defaults: [Feature gates](../reference/fea
 
 For Helm configuration: [Helm chart values](../reference/helm-values/)
 
-For DeviceClasses shipped by the chart: [`deviceclass-*.yaml`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_release_tag >}}/deployments/helm/dra-driver-nvidia-gpu/templates)
+For DeviceClasses shipped by the chart: [`deviceclass-*.yaml`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_source_ref >}}/deployments/helm/dra-driver-nvidia-gpu/templates)
 
-For example workloads: [`demo/specs/quickstart/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_release_tag >}}/demo/specs/quickstart)
+For example workloads: [`demo/specs/quickstart/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_source_ref >}}/demo/specs/quickstart)

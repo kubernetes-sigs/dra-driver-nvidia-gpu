@@ -135,7 +135,7 @@ kubectl get resourceclaims -A -o yaml
 ```
 
 For a shared allocation, the allocation result records a `shareID` and its `consumedCapacity`.
-Example manifests for all three modes are available under [`demo/specs/consumable-shares/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_release_tag >}}/demo/specs/consumable-shares).
+Example manifests for all three modes are available under [`demo/specs/consumable-shares/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_source_ref >}}/demo/specs/consumable-shares).
 
 ## Limitations and considerations
 

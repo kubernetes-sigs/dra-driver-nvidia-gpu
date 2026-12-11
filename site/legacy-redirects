@@ -1,0 +1,10 @@
+# URLs published before versioned docs. A page in the stable build takes precedence.
+/contribute/proposals/0001-computedomain-channel-reservations/ /dev/contribute/proposals/0001-computedomain-channel-reservations/ 302
+/contribute/proposals/0002-static-imex-daemons/ /dev/contribute/proposals/0002-static-imex-daemons/ 302
+/contribute/style-guide/ /dev/contribute/style-guide/ 302
+/docs/concepts/gpu-sharing/ /dev/docs/concepts/gpu-sharing/ 302
+/docs/guides/gpu-allocation/consumable-capacity/ /dev/docs/guides/gpu-allocation/consumable-capacity/ 302
+/docs/guides/gpu-allocation/fabric-manager-partitioning/ /dev/docs/guides/gpu-allocation/fabric-manager-partitioning/ 302
+/docs/guides/static-imex-daemons/ /dev/docs/guides/static-imex-daemons/ 302
+/docs/guides/troubleshooting/ /dev/docs/guides/troubleshooting/ 302
+/examples/imex/nvbandwidth-test-job-2nodes-4gpus.yaml /dev/examples/imex/nvbandwidth-test-job-2nodes-4gpus.yaml 302

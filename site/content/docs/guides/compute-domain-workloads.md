@@ -320,7 +320,7 @@ This validates that `ComputeDomain` channels work correctly across nodes under r
    kubectl create -f https://github.com/kubeflow/mpi-operator/releases/download/v0.6.0/mpi-operator.yaml
    ```
 
-2. Download the [two-node, four-GPU-per-worker manifest](/examples/imex/nvbandwidth-test-job-2nodes-4gpus.yaml).
+2. Download the [two-node, four-GPU-per-worker manifest]({{< site-url "examples/imex/nvbandwidth-test-job-2nodes-4gpus.yaml" >}}).
    It creates the `ComputeDomain` and `MPIJob`.
    The worker pods use `podAffinity` on the `nvidia.com/gpu.clique` topology key so both workers land in the same NVLink domain.
 

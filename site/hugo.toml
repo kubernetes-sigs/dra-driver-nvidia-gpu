@@ -69,11 +69,11 @@ enableGitInfo = true
 [[menu.main]]
   name = "Docs"
   weight = 10
-  url = "/docs/"
+  pageRef = "/docs"
 [[menu.main]]
   name = "Contribute"
   weight = 20
-  url = "/contribute/"
+  pageRef = "/contribute"
 [[menu.main]]
   name = "GitHub"
   weight = 30
@@ -82,9 +82,10 @@ enableGitInfo = true
 
 # Site-wide parameters
 [params]
-  # Latest published release. Update both when cutting a new release.
+  # Fallbacks for local builds and Netlify PR previews. Release builds set these in CI.
   driver_version = "0.5.1"       # Helm chart version (no "v" prefix; used with --version)
-  driver_release_tag = "v0.5.1"  # GitHub release tag (used for source links)
+  driver_release_tag = "v0.5.1"  # GitHub release tag
+  driver_source_ref = "main"    # Git ref for example and source links
   github_repo = "https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu"
   github_branch = "main"
   github_subdir = "site"

@@ -32,7 +32,7 @@ Keep edits focused on the task at hand.
   State meaningful limits and failure conditions where a reader needs them to complete the task.
 - Keep one source for a long runnable manifest, preferably under `demo/`, and link to it from the guide.
   Label partial YAML as an excerpt so readers do not mistake it for a complete manifest.
-- Use the [release version parameters](/contribute/docs/#using-version-site-variables-in-docs) instead of repeating the current driver version in commands and source links.
+- Use the [release version parameters]({{< relref "/contribute/docs#using-version-site-variables-in-docs" >}}) instead of repeating the current driver version in commands and source links.
 
 ## Organize a page
 

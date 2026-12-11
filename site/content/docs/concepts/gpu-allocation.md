@@ -32,7 +32,7 @@ To choose which workloads share a device and how the GPU runs their work, refer 
 
 Target DeviceClass: `gpu.nvidia.com`
 
-See [`demo/specs/quickstart/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_release_tag >}}/demo/specs/quickstart) for configuration examples.
+See [`demo/specs/quickstart/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_source_ref >}}/demo/specs/quickstart) for configuration examples.
 
 ---
 
@@ -111,7 +111,7 @@ Time-slicing on MIG slices does not support interval configuration.
 Target DeviceClass: `mig.nvidia.com`
 
 See the [Request full GPUs guide](../guides/gpu-allocation/allocating-gpus.md) and
-[`demo/specs/quickstart/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_release_tag >}}/demo/specs/quickstart)
+[`demo/specs/quickstart/`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/tree/{{< param driver_source_ref >}}/demo/specs/quickstart)
 for GPU configuration examples. For MIG setup and workload examples, see the [MIG guide](../guides/gpu-allocation/mig.md).
 
 ---

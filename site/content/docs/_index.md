@@ -49,6 +49,6 @@ The fabric is torn down automatically when the workload finishes.
 ## Learn more
 
 - [Architecture](concepts/architecture.md) — components, request flows, and reference links.
-- [API reference](reference/api/) — opaque config types for `ResourceClaim` specs (release {{< param driver_release_tag >}}).
+- [API reference](reference/api/) — opaque config types for `ResourceClaim` specs.
 - [Feature gates](reference/feature-gates/) — available feature flags and their defaults.
 - [Helm chart values](reference/helm-values/) — chart configuration for release {{< param driver_version >}}.

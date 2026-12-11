@@ -1,0 +1,5 @@
+{{- if .Site.Params.docs_development }}
+<div class="pageinfo pageinfo-primary">
+  <p>Development documentation. Versioned Helm commands use the latest stable version, {{ .Site.Params.driver_version }}. Development features may require a build from source.</p>
+</div>
+{{- end }}
