@@ -19,7 +19,16 @@ package imex
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
+)
+
+// Keep these values in sync with templates/compute-domain-daemon-config.tmpl.cfg.
+const (
+	defaultServerPort      = "50000"
+	defaultCommandPort     = "50005"
+	requiredDaemonize      = "0"
+	requiredCommandEnabled = "1"
 )
 
 // ParseConfigOverrides parses the "KEY1=VALUE1,KEY2=VALUE2," format used to
@@ -58,8 +67,8 @@ var driverManagedConfigKeys = []string{
 	"IMEX_NODE_CONFIG_FILE",
 }
 
-// ValidateConfigOverrides rejects overrides that target an nvidia-imex config
-// setting the driver must own exclusively (see driverManagedConfigKeys).
+// ValidateConfigOverrides checks driver-managed IMEX settings and validates
+// the effective peer and control ports against the template defaults.
 func ValidateConfigOverrides(overrides map[string]string) error {
 	keys := make([]string, 0, len(overrides))
 	for key := range overrides {
@@ -79,6 +88,27 @@ func ValidateConfigOverrides(overrides map[string]string) error {
 		if _, ok := overrides[key]; ok {
 			return fmt.Errorf("%q is managed by the driver and cannot be set via IMEX_CONFIG_OVERRIDES", key)
 		}
+	}
+
+	if value, ok := overrides["DAEMONIZE"]; ok && strings.TrimSpace(value) != requiredDaemonize {
+		return fmt.Errorf("DAEMONIZE must be %s because daemonizing causes the ComputeDomain watchdog to see the parent process exit and restart IMEX", requiredDaemonize)
+	}
+	if value, ok := overrides["IMEX_CMD_ENABLED"]; ok && strings.TrimSpace(value) != requiredCommandEnabled {
+		return fmt.Errorf("IMEX_CMD_ENABLED must be %s because ComputeDomain health probes query the IMEX control service", requiredCommandEnabled)
+	}
+
+	serverPort, ok := overrides["SERVER_PORT"]
+	if !ok {
+		serverPort = defaultServerPort
+	}
+	commandPort, ok := overrides["IMEX_CMD_PORT"]
+	if !ok {
+		commandPort = defaultCommandPort
+	}
+	peer, peerErr := strconv.ParseUint(strings.TrimSpace(serverPort), 10, 16)
+	control, controlErr := strconv.ParseUint(strings.TrimSpace(commandPort), 10, 16)
+	if peerErr == nil && controlErr == nil && peer == control {
+		return fmt.Errorf("IMEX SERVER_PORT and IMEX_CMD_PORT must be different, both are set to %d", peer)
 	}
 	return nil
 }
