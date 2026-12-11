@@ -1974,12 +1974,21 @@ func (s *DeviceState) validateNoOverlappingPreparedDevices(checkpoint *Checkpoin
 	if len(requestedDevices) == 0 {
 		return nil
 	}
+	requestedDeviceAllocatables := make(AllocatableDevices)
+	for device := range requestedDevices {
+		dev := s.perGPUAllocatable.GetAllocatableDevice(device)
+		if dev == nil {
+			return fmt.Errorf("requested device %s not found in allocatable devices", device)
+		}
+		requestedDeviceAllocatables[device] = dev
+	}
 
 	for existingClaimUID, pc := range checkpoint.V2.PreparedClaims {
 		// Skip the current claim.
 		if existingClaimUID == claimUID {
 			continue
 		}
+		// TODO: compare against PrepareStarted claims as well.
 		if pc.CheckpointState != ClaimCheckpointStatePrepareCompleted {
 			continue
 		}
@@ -1991,12 +2000,25 @@ func (s *DeviceState) validateNoOverlappingPreparedDevices(checkpoint *Checkpoin
 			continue
 		}
 
+		preparedDeviceAllocatables := make(AllocatableDevices)
+		for device := range preparedDevices {
+			dev := s.perGPUAllocatable.GetAllocatableDevice(device)
+			// This is not expected to happen. During plugin startup, checkpointCleanupManager
+			// ensures all stale checkpoints are cleaned up.
+			if dev == nil {
+				return fmt.Errorf("prepared device %s not found in allocatable devices", device)
+			}
+			preparedDeviceAllocatables[device] = dev
+		}
+
 		// Check for overlaps between requested devices from the current claim and others.
-		for device := range requestedDevices {
-			if _, found := preparedDevices[device]; found {
+		for device, requestedDev := range requestedDeviceAllocatables {
+			// Check if requested device is already allocated to a different claim.
+			if _, found := preparedDeviceAllocatables[device]; found {
+				// With consumable shares enabled, we allow multiple allocations of the same device to different claims.
+				// Constraint is that they should share the same opaque configuration.
 				if isConsumableSharesEnabled(s.config) {
-					dev := s.perGPUAllocatable.GetAllocatableDevice(device)
-					if dev != nil && dev.Type() != VfioDeviceType {
+					if requestedDev != nil && requestedDev.Type() != VfioDeviceType {
 						existingConfig, err := s.getNormalizedDeviceConfig(pc.Status.Allocation, device)
 						if err != nil {
 							return fmt.Errorf("error resolving config for existing prepared claim %s on device %s: %w", existingClaimUID, device, err)
@@ -2015,6 +2037,17 @@ func (s *DeviceState) validateNoOverlappingPreparedDevices(checkpoint *Checkpoin
 					"requested device %s is already allocated to different claim %s",
 					device, existingClaimUID,
 				)
+			}
+			// Check if requested device shares the same parent PCI Bus ID as any of the prepared devices.
+			for name, preparedDev := range preparedDeviceAllocatables {
+				if requestedDev.GetGPUPCIBusID() != preparedDev.GetGPUPCIBusID() {
+					continue
+				}
+				// Requested device and prepared device should not have the same type when they belong
+				// to the same physical GPU. Eg: `gpu-0` and `gpu-0-mig-1g5gb-0-0` cannot both be requested.
+				if requestedDev.Type() != preparedDev.Type() {
+					return fmt.Errorf("requested device %s has conflicting configuration with device %s in already prepared claim %s", device, name, existingClaimUID)
+				}
 			}
 		}
 	}
