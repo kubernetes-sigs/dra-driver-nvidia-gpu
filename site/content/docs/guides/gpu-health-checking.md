@@ -114,6 +114,19 @@ The driver still queries the recovery action and records it in the log.
 > that list. The built-in list is removed and the argument is now an
 > override.
 
+### Affected devices
+
+NVML reports an XID for either a full GPU or one of its MIG devices.
+An XID for a MIG device taints only that MIG device.
+A full-GPU XID taints the GPU device, for example `gpu-0`, if the driver advertises it.
+
+For a fatal full-GPU XID, the driver also applies the `NoSchedule` taint to all MIG devices on that GPU.
+This also applies when the full GPU itself is not advertised, for example with static MIG.
+Destroying a Dynamic MIG device does not clear the taint.
+
+A non-fatal full-GPU XID taints only the GPU device.
+The driver ignores it if it does not advertise that device.
+
 ## Device health in the pod status
 
 The GPU kubelet plugin also reports the health of its devices to the kubelet
@@ -293,12 +306,10 @@ driver set, and it does not change the health that the driver reports.
   `None` taint, a later event replaces the value and effect.
 - **Mutually exclusive feature gates**: Cannot be used with
   `PassthroughSupport`.
-- **GPU-wide faults with MIG**: An XID that NVML reports for a whole GPU, rather
-  than for one MIG instance, taints only the full-GPU device (for example,
-  `gpu-0`). MIG devices on that GPU are not tainted, so they stay schedulable
-  and pods using them report `Healthy`. If the full GPU is not advertised as a
-  device, as with static MIG or a GPU with MIG mode enabled that cannot toggle
-  it, such an XID is ignored.
+- **MIG-scoped fatal XIDs**: A fatal XID that NVML reports for one MIG device
+  taints only that MIG device, even though the recovery action that makes it
+  fatal applies to the parent GPU. The other devices of that GPU stay
+  schedulable.
 - **Publish failure handling**: If the driver fails to update the `ResourceSlice`
   after a health event (for example, due to a transient API server error), the
   failure is logged but not retried. The `ResourceSlice` may remain stale until

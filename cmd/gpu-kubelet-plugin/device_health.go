@@ -65,6 +65,9 @@ type DeviceHealthEvent struct {
 	// inspired by NVML Event type and only meaningful for xid errors.
 	// may have to create a custom type based on future device-api
 	EventData uint64
+	// GPUPCIBusID is set only for full-GPU XIDs. It identifies the GPU even
+	// when only MIG devices are advertised and Devices is empty.
+	GPUPCIBusID PCIBusID
 }
 
 // healthEventToTaint maps a DeviceHealthEvent to the corresponding DRA
@@ -285,24 +288,20 @@ func (m *nvmlDeviceHealthMonitor) run(ctx context.Context) {
 				m.sendHealthEventForAllDevices(HealthEventGPULost)
 				continue
 			}
-			affectedDevice, err := m.resolveDeviceByEventAddress(eventUUID, event.Device, gi, ci)
-			// An error indicates inconsistent UUID/PCI inventory. A nil device
+			healthEvent, err := m.xidHealthEvent(eventUUID, event.Device, gi, ci, xid)
+			// An error indicates inconsistent UUID/PCI inventory. A nil event
 			// without an error means the event's GI/CI is not available.
 			if err != nil {
 				klog.Warningf("Unable to resolve XID=%d event for UUID:%s, GI:%d, CI:%d: %v", xid, eventUUID, gi, ci, err)
 				continue
 			}
-			if affectedDevice == nil {
+			if healthEvent == nil {
 				klog.V(6).Infof("Ignoring event for unexpected device (UUID:%s, GI:%d, CI:%d)", eventUUID, gi, ci)
 				continue
 			}
 
-			klog.V(4).Infof("Sending XID=%d health event for device %s", xid, affectedDevice.CanonicalName())
-			m.unhealthy <- &DeviceHealthEvent{
-				Devices:   []*AllocatableDevice{affectedDevice},
-				EventType: HealthEventXID,
-				EventData: xid,
-			}
+			klog.V(4).Infof("Sending XID=%d health event (UUID:%s, GI:%d, CI:%d)", xid, eventUUID, gi, ci)
+			m.unhealthy <- healthEvent
 			// The send blocks while the event channel is full, i.e. while
 			// the driver is still handling earlier events; the monitor is
 			// working again once it returns.
@@ -332,37 +331,37 @@ func (m *nvmlDeviceHealthMonitor) sendHealthEventForDevices(devices AllocatableD
 // ID, compute instance ID). A full-GPU event reports FullGPUInstanceID for both
 // the GPU instance ID and compute instance ID.
 //
-// resolveDeviceByEventAddress maps this address, extracted from an NVML event,
-// to an advertised allocatable device.
-func (m *nvmlDeviceHealthMonitor) resolveDeviceByEventAddress(parentUUID string, eventDevice nvml.Device, gi, ci uint32) (*AllocatableDevice, error) {
+// resolveDeviceByEventAddress returns the advertised device, if any. Only
+// full-GPU events also return the PCI bus ID, even if the GPU is not advertised.
+func (m *nvmlDeviceHealthMonitor) resolveDeviceByEventAddress(parentUUID string, eventDevice nvml.Device, gi, ci uint32) (*AllocatableDevice, PCIBusID, error) {
 	parent, ok := m.gpuInfosByUUID[parentUUID]
 	if !ok {
-		return nil, fmt.Errorf("failed to find parent GPU UUID %s in the discovered GPU inventory", parentUUID)
+		return nil, "", fmt.Errorf("failed to find parent GPU UUID %s in the discovered GPU inventory", parentUUID)
 	}
 
 	devices, ok := m.perGPUAllocatable.allocatablesMap[parent.pciBusID]
 	if !ok {
-		return nil, fmt.Errorf("failed to find PCI Bus ID %s for parent GPU UUID %s in the allocatable inventory", parent.pciBusID, parent.UUID)
+		return nil, "", fmt.Errorf("failed to find PCI Bus ID %s for parent GPU UUID %s in the allocatable inventory", parent.pciBusID, parent.UUID)
 	}
 
 	switch {
 	case gi == FullGPUInstanceID && ci == FullGPUInstanceID:
-		return devices.GetGPUDeviceByUUID(parentUUID), nil
+		return devices.GetGPUDeviceByUUID(parentUUID), parent.pciBusID, nil
 
 	case gi != FullGPUInstanceID && ci != FullGPUInstanceID:
 		if featuregates.Enabled(featuregates.DynamicMIG) {
 			spec, err := resolveMigEvent(eventDevice, parent, gi, ci)
 			if err != nil {
-				return nil, fmt.Errorf("failed to resolve Dynamic MIG device for parent %s, GI=%d, CI=%d: %w", parentUUID, gi, ci, err)
+				return nil, "", fmt.Errorf("failed to resolve Dynamic MIG device for parent %s, GI=%d, CI=%d: %w", parentUUID, gi, ci, err)
 			}
-			return devices.GetMigDynamicDeviceByTuple(spec), nil
+			return devices.GetMigDynamicDeviceByTuple(spec), "", nil
 		}
 
 		return devices.GetMigStaticDeviceByLiveTuple(&MigLiveTuple{
 			ParentUUID: parentUUID,
 			GIID:       int(gi),
 			CIID:       int(ci),
-		}), nil
+		}), "", nil
 
 	default:
 		// A GI can exist without a CI, but it does not represent a usable,
@@ -374,8 +373,28 @@ func (m *nvmlDeviceHealthMonitor) resolveDeviceByEventAddress(parentUUID string,
 		// https://docs.nvidia.com/deploy/nvml-api/structnvmlEventData__t.html
 		// https://docs.nvidia.com/datacenter/tesla/mig-user-guide/latest/getting-started-with-mig.html#creating-gpu-instances
 		klog.V(6).Infof("Ignoring NVML event with inconsistent instance address for parent UUID %s: GI=%d, CI=%d", parentUUID, gi, ci)
+		return nil, "", nil
+	}
+}
+
+// xidHealthEvent keeps full-GPU XIDs even when only MIG devices are advertised.
+func (m *nvmlDeviceHealthMonitor) xidHealthEvent(parentUUID string, eventDevice nvml.Device, gi, ci uint32, xid uint64) (*DeviceHealthEvent, error) {
+	device, pciBusID, err := m.resolveDeviceByEventAddress(parentUUID, eventDevice, gi, ci)
+	if err != nil {
+		return nil, err
+	}
+	if device == nil && pciBusID == "" {
 		return nil, nil
 	}
+	event := &DeviceHealthEvent{
+		EventType:   HealthEventXID,
+		EventData:   xid,
+		GPUPCIBusID: pciBusID,
+	}
+	if device != nil {
+		event.Devices = []*AllocatableDevice{device}
+	}
+	return event, nil
 }
 
 // resolveMigEvent translates the live GI/CI address reported by NVML into the
@@ -527,7 +546,10 @@ func (m *nvmlDeviceHealthMonitor) IsEventNonFatal(event *DeviceHealthEvent) bool
 	xid := event.EventData
 	ignored := m.skippedXids[xid]
 
-	pciBusID := event.Devices[0].GetGPUPCIBusID()
+	pciBusID := event.GPUPCIBusID
+	if pciBusID == "" {
+		pciBusID = event.Devices[0].GetGPUPCIBusID()
+	}
 	device, ret := m.nvmllib.DeviceGetHandleByPciBusId(pciBusID)
 	if ret != nvml.SUCCESS {
 		klog.Warningf("Failed to get parent GPU handle for PCI bus ID %s while processing XID=%d: %v", pciBusID, xid, ret)

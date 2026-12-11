@@ -29,6 +29,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 )
 
 type mockNVMLDevice struct {
@@ -461,8 +463,15 @@ func TestIsEventNonFatal(t *testing.T) {
 		handleRet nvml.Return
 		queryRet  nvml.Return
 		fieldRet  nvml.Return
+		fullGPU   bool
 		want      bool
 	}{
+		"full-GPU XID without an advertised device uses the GPU PCI bus ID": {
+			eventType: HealthEventXID,
+			action:    nvml.GPU_RECOVERY_ACTION_GPU_RESET,
+			fullGPU:   true,
+			want:      false,
+		},
 		"recovery action none is non-fatal": {
 			eventType: HealthEventXID,
 			action:    nvml.GPU_RECOVERY_ACTION_NONE,
@@ -584,6 +593,10 @@ func TestIsEventNonFatal(t *testing.T) {
 			if tc.eventType == HealthEventXID {
 				event.Devices = []*AllocatableDevice{affectedDevice}
 			}
+			if tc.fullGPU {
+				event.Devices = nil
+				event.GPUPCIBusID = pciBusID
+			}
 
 			assert.Equal(t, tc.want, monitor.IsEventNonFatal(event))
 
@@ -683,15 +696,22 @@ func TestResolveDeviceByEventAddressUsesGPUUUIDIndex(t *testing.T) {
 		gpuInfosByUUID: map[string]*GpuInfo{parent.UUID: parent},
 	}
 
-	got, err := monitor.resolveDeviceByEventAddress(parent.UUID, nil, 2, 3)
+	got, pciBusID, err := monitor.resolveDeviceByEventAddress(parent.UUID, nil, 2, 3)
 	require.NoError(t, err)
 	require.Equal(t, staticMIG, got)
+	require.Empty(t, pciBusID)
 
-	got, err = monitor.resolveDeviceByEventAddress(parent.UUID, nil, FullGPUInstanceID, 3)
-	require.Nil(t, got)
+	got, pciBusID, err = monitor.resolveDeviceByEventAddress(parent.UUID, nil, FullGPUInstanceID, FullGPUInstanceID)
 	require.NoError(t, err)
+	require.Nil(t, got)
+	require.Equal(t, parent.pciBusID, pciBusID)
 
-	_, err = monitor.resolveDeviceByEventAddress("GPU-unknown", nil, 2, 3)
+	got, pciBusID, err = monitor.resolveDeviceByEventAddress(parent.UUID, nil, FullGPUInstanceID, 3)
+	require.NoError(t, err)
+	require.Nil(t, got)
+	require.Empty(t, pciBusID)
+
+	_, _, err = monitor.resolveDeviceByEventAddress("GPU-unknown", nil, 2, 3)
 	require.ErrorContains(t, err, "failed to find parent GPU UUID")
 
 }
@@ -753,7 +773,7 @@ func TestGetDeviceIncludesHealthTaints(t *testing.T) {
 	assert.Equal(t, *taint, got.Taints[0])
 }
 func TestClearDynamicMIGXIDTaint(t *testing.T) {
-	dynamic := &AllocatableDevice{MigDynamic: &MigSpec{}}
+	dynamic := &AllocatableDevice{MigDynamic: &MigSpec{Parent: &GpuInfo{pciBusID: "0000:01:00.0"}}}
 	dynamic.AddOrUpdateTaint(&resourceapi.DeviceTaint{
 		Key:   TaintKeyXID,
 		Value: "43",
@@ -847,7 +867,7 @@ func TestResolveDeviceByEventAddressUnknownPCIBus(t *testing.T) {
 		gpuInfosByUUID: map[string]*GpuInfo{parent.UUID: parent},
 	}
 
-	_, err := monitor.resolveDeviceByEventAddress(parent.UUID, nil, FullGPUInstanceID, FullGPUInstanceID)
+	_, _, err := monitor.resolveDeviceByEventAddress(parent.UUID, nil, FullGPUInstanceID, FullGPUInstanceID)
 	require.ErrorContains(t, err, "failed to find PCI Bus ID")
 }
 
@@ -891,4 +911,181 @@ func TestNvmlDeviceHealthMonitor_Heartbeat(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return time.Since(m.LastHeartbeat()) < time.Minute
 	}, 5*time.Second, time.Millisecond, "a wait that times out normally advances the heartbeat")
+}
+
+// TestXidHealthEvent checks that only full-GPU XIDs carry a PCI bus ID.
+func TestXidHealthEvent(t *testing.T) {
+	parent := &GpuInfo{UUID: "GPU-parent-1", pciBusID: "0000:01:00.0"}
+	fullGPU := &AllocatableDevice{Gpu: parent}
+	staticMIG := &AllocatableDevice{
+		MigStatic: &MigDeviceInfo{
+			ParentUUID: parent.UUID,
+			GIID:       2,
+			CIID:       3,
+			parent:     parent},
+	}
+
+	tests := map[string]struct {
+		devices     AllocatableDevices
+		gi, ci      uint32
+		wantEvent   bool
+		wantDevices []*AllocatableDevice
+		wantGPU     PCIBusID
+	}{
+		"full-GPU XID with an advertised GPU": {
+			devices:     AllocatableDevices{"gpu": fullGPU, "mig": staticMIG},
+			gi:          FullGPUInstanceID,
+			ci:          FullGPUInstanceID,
+			wantEvent:   true,
+			wantDevices: []*AllocatableDevice{fullGPU},
+			wantGPU:     parent.pciBusID,
+		},
+		"full-GPU XID with only MIG devices advertised": {
+			devices:   AllocatableDevices{"mig": staticMIG},
+			gi:        FullGPUInstanceID,
+			ci:        FullGPUInstanceID,
+			wantEvent: true,
+			wantGPU:   parent.pciBusID,
+		},
+		"MIG device": {
+			devices:     AllocatableDevices{"gpu": fullGPU, "mig": staticMIG},
+			gi:          2,
+			ci:          3,
+			wantEvent:   true,
+			wantDevices: []*AllocatableDevice{staticMIG},
+		},
+		"unknown MIG device": {
+			devices: AllocatableDevices{"gpu": fullGPU, "mig": staticMIG},
+			gi:      2,
+			ci:      4,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			monitor := &nvmlDeviceHealthMonitor{
+				perGPUAllocatable: &PerGPUAllocatableDevices{
+					allocatablesMap: map[PCIBusID]AllocatableDevices{parent.pciBusID: tc.devices},
+				},
+				gpuInfosByUUID: map[string]*GpuInfo{parent.UUID: parent},
+			}
+
+			event, err := monitor.xidHealthEvent(parent.UUID, nil, tc.gi, tc.ci, 79)
+			require.NoError(t, err)
+			if !tc.wantEvent {
+				require.Nil(t, event)
+				return
+			}
+			require.NotNil(t, event)
+			assert.Equal(t, HealthEventXID, event.EventType)
+			assert.Equal(t, uint64(79), event.EventData)
+			assert.Equal(t, tc.wantDevices, event.Devices)
+			assert.Equal(t, tc.wantGPU, event.GPUPCIBusID)
+		})
+	}
+}
+
+// TestApplyHealthEvent checks that only fatal full-GPU XIDs also taint MIG siblings.
+func TestApplyHealthEvent(t *testing.T) {
+	const (
+		busA = PCIBusID("0000:01:00.0")
+		busB = PCIBusID("0000:02:00.0")
+	)
+	fatal := &resourceapi.DeviceTaint{Key: TaintKeyXID, Value: "79", Effect: resourceapi.DeviceTaintEffectNoSchedule}
+	nonFatal := &resourceapi.DeviceTaint{Key: TaintKeyXID, Value: "43", Effect: resourceapi.DeviceTaintEffectNone}
+
+	tests := map[string]struct {
+		event       func(devices map[string]*AllocatableDevice) *DeviceHealthEvent
+		taint       *resourceapi.DeviceTaint
+		wantTainted []string
+	}{
+		"fatal full-GPU XID taints the GPU and its MIG devices": {
+			event: func(devices map[string]*AllocatableDevice) *DeviceHealthEvent {
+				return &DeviceHealthEvent{Devices: []*AllocatableDevice{devices["gpu-a"]}, EventType: HealthEventXID, EventData: 79, GPUPCIBusID: busA}
+			},
+			taint:       fatal,
+			wantTainted: []string{"gpu-a", "mig-a1", "mig-a2"},
+		},
+		"fatal full-GPU XID without a device in the event uses the PCI bus ID": {
+			event: func(map[string]*AllocatableDevice) *DeviceHealthEvent {
+				return &DeviceHealthEvent{EventType: HealthEventXID, EventData: 79, GPUPCIBusID: busA}
+			},
+			taint:       fatal,
+			wantTainted: []string{"mig-a1", "mig-a2"},
+		},
+		"non-fatal full-GPU XID taints only the GPU": {
+			event: func(devices map[string]*AllocatableDevice) *DeviceHealthEvent {
+				return &DeviceHealthEvent{Devices: []*AllocatableDevice{devices["gpu-a"]}, EventType: HealthEventXID, EventData: 43, GPUPCIBusID: busA}
+			},
+			taint:       nonFatal,
+			wantTainted: []string{"gpu-a"},
+		},
+		"non-fatal full-GPU XID without a device in the event taints nothing": {
+			event: func(map[string]*AllocatableDevice) *DeviceHealthEvent {
+				return &DeviceHealthEvent{EventType: HealthEventXID, EventData: 43, GPUPCIBusID: busA}
+			},
+			taint: nonFatal,
+		},
+		"fatal XID of a MIG device taints only that device": {
+			event: func(devices map[string]*AllocatableDevice) *DeviceHealthEvent {
+				return &DeviceHealthEvent{Devices: []*AllocatableDevice{devices["mig-a1"]}, EventType: HealthEventXID, EventData: 79}
+			},
+			taint:       fatal,
+			wantTainted: []string{"mig-a1"},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			parentA := &GpuInfo{UUID: "GPU-a", pciBusID: busA}
+			parentB := &GpuInfo{UUID: "GPU-b", pciBusID: busB}
+			devices := map[string]*AllocatableDevice{
+				"gpu-a":  {Gpu: parentA},
+				"mig-a1": {MigStatic: &MigDeviceInfo{ParentUUID: parentA.UUID, GIID: 1, CIID: 0, parent: parentA}},
+				"mig-a2": {MigStatic: &MigDeviceInfo{ParentUUID: parentA.UUID, GIID: 2, CIID: 0, parent: parentA}},
+				"gpu-b":  {Gpu: parentB},
+			}
+			d := &driver{state: &DeviceState{
+				perGPUAllocatable: &PerGPUAllocatableDevices{
+					allocatablesMap: map[PCIBusID]AllocatableDevices{
+						busA: {"gpu-a": devices["gpu-a"], "mig-a1": devices["mig-a1"], "mig-a2": devices["mig-a2"]},
+						busB: {"gpu-b": devices["gpu-b"]},
+					},
+				},
+			}}
+
+			event := tc.event(devices)
+			if len(event.Devices) == 0 {
+				delete(d.state.perGPUAllocatable.allocatablesMap[busA], "gpu-a")
+			}
+			modified := d.applyHealthEvent(event, tc.taint)
+
+			assert.Equal(t, len(tc.wantTainted) > 0, modified)
+			var tainted []string
+			for name, device := range devices {
+				if len(device.Taints()) > 0 {
+					tainted = append(tainted, name)
+				}
+			}
+			assert.ElementsMatch(t, tc.wantTainted, tainted)
+		})
+	}
+}
+
+// Destroying a Dynamic MIG device must not clear a fatal full-GPU XID.
+func TestClearDynamicMIGXIDTaintKeepsFullGPUXID(t *testing.T) {
+	setVfioTestFeatureGate(t, featuregates.DynamicMIG, true)
+	parent := &GpuInfo{UUID: "GPU-a", pciBusID: "0000:01:00.0"}
+	dynamic := &AllocatableDevice{MigDynamic: &MigSpec{Parent: parent}}
+	state := &DeviceState{
+		perGPUAllocatable: &PerGPUAllocatableDevices{
+			allocatablesMap: map[PCIBusID]AllocatableDevices{
+				parent.pciBusID: {"dynamic": dynamic},
+			},
+		},
+	}
+	fatal := &resourceapi.DeviceTaint{Key: TaintKeyXID, Value: "79", Effect: resourceapi.DeviceTaintEffectNoSchedule}
+	require.True(t, state.AddFullGPUXIDTaint(&DeviceHealthEvent{GPUPCIBusID: parent.pciBusID}, fatal))
+
+	assert.False(t, state.clearDynamicMIGXIDTaint("dynamic"))
+	require.Len(t, dynamic.Taints(), 1)
+	assert.Equal(t, *fatal, dynamic.Taints()[0])
 }

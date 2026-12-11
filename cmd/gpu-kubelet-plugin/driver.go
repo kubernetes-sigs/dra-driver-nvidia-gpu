@@ -564,14 +564,7 @@ func (d *driver) deviceHealthEvents(ctx context.Context) {
 			}
 
 			taint := healthEventToTaint(d.deviceHealthMonitor, event)
-			modified := false
-			for _, dev := range event.Devices {
-				klog.Warningf("Received %s health event for device %s", event.EventType, dev.CanonicalName())
-				if d.state.AddDeviceTaint(dev, taint) {
-					modified = true
-				}
-			}
-			if !modified {
+			if !d.applyHealthEvent(event, taint) {
 				continue
 			}
 
@@ -586,8 +579,8 @@ func (d *driver) deviceHealthEvents(ctx context.Context) {
 			// This is a temporary compromise while device taints/tolerations (KEP-5055)
 			// are available as a Beta feature. An interim improvement could be adding
 			// a retry/backoff or switch to patch updates instead of full republish.
-			klog.V(4).Infof("Republishing ResourceSlice: %d device(s) tainted with %s=%q (effect=%s)",
-				len(event.Devices), taint.Key, taint.Value, taint.Effect)
+			klog.V(4).Infof("Republishing ResourceSlice after %s health event: taint %s=%q (effect=%s)",
+				event.EventType, taint.Key, taint.Value, taint.Effect)
 
 			// NOTE: GPU_LOST and unmonitored events are already batched at the
 			// sender (all affected devices arrive in a single DeviceHealthEvent).
@@ -602,6 +595,24 @@ func (d *driver) deviceHealthEvents(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// applyHealthEvent reports whether any device taints changed. A fatal
+// full-GPU XID also affects the GPU's MIG devices, even when the full GPU
+// itself is not advertised.
+func (d *driver) applyHealthEvent(event *DeviceHealthEvent, taint *resourceapi.DeviceTaint) bool {
+	if event.GPUPCIBusID != "" && taint.Effect == resourceapi.DeviceTaintEffectNoSchedule {
+		klog.Warningf("Received fatal %s health event for GPU %s", event.EventType, event.GPUPCIBusID)
+		return d.state.AddFullGPUXIDTaint(event, taint)
+	}
+	modified := false
+	for _, dev := range event.Devices {
+		klog.Warningf("Received %s health event for device %s", event.EventType, dev.CanonicalName())
+		if d.state.AddDeviceTaint(dev, taint) {
+			modified = true
+		}
+	}
+	return modified
 }
 
 // shouldUseSplitResourceSlices detects the Kubernetes server version and

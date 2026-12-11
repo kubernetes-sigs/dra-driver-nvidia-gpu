@@ -107,6 +107,9 @@ type DeviceState struct {
 	// can report it once the locks are released, on success and error paths
 	// alike.
 	taintsChanged atomic.Bool
+	// fullGPUXIDs records fatal full-GPU XIDs by PCI bus ID so that destroying
+	// a Dynamic MIG device does not clear its parent's fault. Guarded by taintsMu.
+	fullGPUXIDs map[PCIBusID]bool
 }
 
 // newFabricManager opens a Fabric Manager connection when the
@@ -2205,6 +2208,30 @@ func (s *DeviceState) AddDeviceTaint(d *AllocatableDevice, taint *resourceapi.De
 	return modified
 }
 
+// AddFullGPUXIDTaint applies a fatal full-GPU XID to the GPU and its MIG devices.
+// It returns true if any device's taints changed.
+func (s *DeviceState) AddFullGPUXIDTaint(event *DeviceHealthEvent, taint *resourceapi.DeviceTaint) bool {
+	s.taintsMu.Lock()
+	modified := false
+	for _, device := range s.perGPUAllocatable.allocatablesMap[event.GPUPCIBusID] {
+		if device.AddOrUpdateTaint(taint) {
+			modified = true
+		}
+	}
+	if featuregates.Enabled(featuregates.DynamicMIG) {
+		if s.fullGPUXIDs == nil {
+			s.fullGPUXIDs = make(map[PCIBusID]bool)
+		}
+		s.fullGPUXIDs[event.GPUPCIBusID] = true
+	}
+	if modified {
+		s.taintsChanged.Store(true)
+	}
+	s.taintsMu.Unlock()
+	s.notifyTaintsChanged()
+	return modified
+}
+
 // RLockTaints and RUnlockTaints bracket reads of device taints, such as
 // building ResourceSlices or a device health report.
 func (s *DeviceState) RLockTaints()   { s.taintsMu.RLock() }
@@ -2244,7 +2271,8 @@ func isAdminAccess(results []resourceapi.DeviceRequestAllocationResult) bool {
 
 // clearDynamicMIGXIDTaint clears health state that belongs to a concrete
 // Dynamic MIG incarnation after that device no longer exists. Parent-scoped
-// taints, such as GPU lost or an unavailable health monitor, remain intact.
+// taints, such as GPU lost, a fatal full-GPU XID, or an unavailable
+// health monitor, remain intact.
 //
 // NOTE: An XID event already queued before deletion could re-add the taint.
 // This cleanup intentionally does not track concrete MIG
@@ -2255,6 +2283,10 @@ func (s *DeviceState) clearDynamicMIGXIDTaint(name DeviceName) bool {
 		return false
 	}
 	s.taintsMu.Lock()
+	if s.fullGPUXIDs[device.GetGPUPCIBusID()] {
+		s.taintsMu.Unlock()
+		return false
+	}
 	taint, removed := device.RemoveTaint(TaintKeyXID)
 	s.taintsMu.Unlock()
 	if removed {

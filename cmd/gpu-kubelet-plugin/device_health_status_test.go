@@ -301,12 +301,9 @@ func TestWatchHealthStatus_PeriodicResend(t *testing.T) {
 	assert.False(t, second.Devices[0].LastUpdated.Before(first.Devices[0].LastUpdated))
 }
 
-// TestDeviceHealthReport_WholeGPUFaultDoesNotMarkMIGDevices pins down how a
-// fault that NVML reports for a whole GPU shows up for a MIG device carved
-// from it: the monitor taints only the full-GPU device, so the MIG device
-// stays schedulable and, health being derived from each device's own taints,
-// reports Healthy. The GPU health checking guide documents this.
-func TestDeviceHealthReport_WholeGPUFaultDoesNotMarkMIGDevices(t *testing.T) {
+// The report reads each device's own taints. Propagating a fatal full-GPU
+// XID to MIG devices is the responsibility of applyHealthEvent.
+func TestDeviceHealthReport_FullGPUTaintOnly(t *testing.T) {
 	parent := &GpuInfo{UUID: "GPU-parent", pciBusID: "0000:01:00.0"}
 	gpu := &AllocatableDevice{Gpu: parent}
 	mig := &AllocatableDevice{MigDynamic: &MigSpec{Parent: parent}}
@@ -438,7 +435,7 @@ func TestAddDeviceTaint_NotifiesOnlyOnChange(t *testing.T) {
 // (deferred by Unprepare to run after Unlock, on success and error paths)
 // reports it exactly once.
 func TestClearDynamicMIGXIDTaint_NotifiesAfterUnlock(t *testing.T) {
-	dynamic := &AllocatableDevice{MigDynamic: &MigSpec{}}
+	dynamic := &AllocatableDevice{MigDynamic: &MigSpec{Parent: &GpuInfo{pciBusID: "0000:01:00.0"}}}
 	dynamic.AddOrUpdateTaint(&resourceapi.DeviceTaint{Key: TaintKeyXID, Value: "43"})
 	state := &DeviceState{
 		perGPUAllocatable: &PerGPUAllocatableDevices{
