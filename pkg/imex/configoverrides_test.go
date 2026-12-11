@@ -17,6 +17,7 @@ limitations under the License.
 package imex
 
 import (
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -82,6 +83,7 @@ func TestValidateConfigOverrides(t *testing.T) {
 	tests := map[string]struct {
 		overrides map[string]string
 		wantErr   bool
+		errText   string
 	}{
 		"nil overrides are fine": {
 			overrides: nil,
@@ -116,16 +118,63 @@ func TestValidateConfigOverrides(t *testing.T) {
 		"non-snake-case keys are not validated": {
 			overrides: map[string]string{"log_level": "3"},
 		},
+		"distinct ports": {
+			overrides: map[string]string{"SERVER_PORT": "51000", "IMEX_CMD_PORT": "51005"},
+		},
+		"duplicate port overrides": {
+			overrides: map[string]string{"SERVER_PORT": "51000", "IMEX_CMD_PORT": "51000"},
+			errText:   "SERVER_PORT and IMEX_CMD_PORT must be different, both are set to 51000",
+		},
+		"peer override conflicts with the default control port": {
+			overrides: map[string]string{"SERVER_PORT": "50005"},
+			errText:   "SERVER_PORT and IMEX_CMD_PORT must be different, both are set to 50005",
+		},
+		"control override conflicts with the default peer port": {
+			overrides: map[string]string{"IMEX_CMD_PORT": "50000"},
+			errText:   "SERVER_PORT and IMEX_CMD_PORT must be different, both are set to 50000",
+		},
+		"duplicate ports with different numeric formatting": {
+			overrides: map[string]string{"SERVER_PORT": "051000", "IMEX_CMD_PORT": "51000"},
+			errText:   "SERVER_PORT and IMEX_CMD_PORT must be different, both are set to 51000",
+		},
+		"daemonizing is rejected": {
+			overrides: map[string]string{"DAEMONIZE": "1"},
+			errText:   "DAEMONIZE must be 0 because daemonizing causes the ComputeDomain watchdog to see the parent process exit and restart IMEX",
+		},
+		"disabling the control service is rejected": {
+			overrides: map[string]string{"IMEX_CMD_ENABLED": "0"},
+			errText:   "IMEX_CMD_ENABLED must be 1 because ComputeDomain health probes query the IMEX control service",
+		},
+		"explicitly setting the required lifecycle values is allowed": {
+			overrides: map[string]string{"DAEMONIZE": "0", "IMEX_CMD_ENABLED": "1"},
+		},
 	}
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			err := ValidateConfigOverrides(tc.overrides)
+			if tc.errText != "" {
+				require.ErrorContains(t, err, tc.errText)
+				return
+			}
 			if tc.wantErr {
 				require.Error(t, err)
 				return
 			}
 			require.NoError(t, err)
 		})
+	}
+}
+
+func TestConfigOverrideDefaultsMatchDaemonTemplate(t *testing.T) {
+	config, err := os.ReadFile("../../templates/compute-domain-daemon-config.tmpl.cfg")
+	require.NoError(t, err)
+	for key, value := range map[string]string{
+		"SERVER_PORT":      defaultServerPort,
+		"IMEX_CMD_PORT":    defaultCommandPort,
+		"DAEMONIZE":        requiredDaemonize,
+		"IMEX_CMD_ENABLED": requiredCommandEnabled,
+	} {
+		require.Contains(t, string(config), "\n"+key+"="+value+"\n")
 	}
 }

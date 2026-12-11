@@ -264,6 +264,9 @@ func run(ctx context.Context, cancel context.CancelFunc, flags *Flags) error {
 	if err != nil {
 		return fmt.Errorf("invalid imex-config-overrides: %w", err)
 	}
+	if err := imex.ValidateConfigOverrides(imexConfigOverrides); err != nil {
+		return fmt.Errorf("invalid imex-config-overrides: %w", err)
+	}
 
 	// Create clientsets for Kubernetes API access
 	kubeConfig := &pkgflags.KubeClientConfig{}
