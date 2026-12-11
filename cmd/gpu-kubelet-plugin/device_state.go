@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1592,6 +1593,70 @@ func (s *DeviceState) gpuInfosFromPreparedClaim(results []resourceapi.DeviceRequ
 	return gpus
 }
 
+// isFabricPartitionAttribute reports whether name is one of the partitionN
+// attributes published for Fabric Manager partitions.
+func isFabricPartitionAttribute(name resourceapi.FullyQualifiedName) bool {
+	size, ok := strings.CutPrefix(string(name), DriverName+"/partition")
+	if !ok {
+		return false
+	}
+	n, err := strconv.Atoi(size)
+	return err == nil && n > 0
+}
+
+// constraintAppliesToRequest reports whether constraint covers the request
+// named in an allocation result. Results of subrequests are named
+// <request>/<subrequest>, and a constraint naming only the main request
+// applies to all of its subrequests.
+func constraintAppliesToRequest(constraint resourceapi.DeviceConstraint, request string) bool {
+	if len(constraint.Requests) == 0 {
+		return true
+	}
+	mainRequest, _, _ := strings.Cut(request, "/")
+	return slices.Contains(constraint.Requests, request) || slices.Contains(constraint.Requests, mainRequest)
+}
+
+// fabricPartitionRequested reports whether a single partitionN matchAttribute
+// constraint of the claim covers every full-GPU and VFIO allocation result. A
+// partitionN constraint that covers only some of them is an error: the driver
+// activates one partition per claim, which must contain every full GPU and
+// VFIO device in the claim.
+func (s *DeviceState) fabricPartitionRequested(claim *resourceapi.ResourceClaim) (bool, error) {
+	var requests []string
+	for _, r := range claim.Status.Allocation.Devices.Results {
+		if r.Driver != DriverName {
+			continue
+		}
+		device := s.perGPUAllocatable.GetAllocatableDevice(r.Device)
+		if device == nil || (device.Type() != GpuDeviceType && device.Type() != VfioDeviceType) {
+			continue
+		}
+		requests = append(requests, r.Request)
+	}
+	partial := false
+	for _, constraint := range claim.Spec.Devices.Constraints {
+		if constraint.MatchAttribute == nil || !isFabricPartitionAttribute(*constraint.MatchAttribute) {
+			continue
+		}
+		covered := 0
+		for _, request := range requests {
+			if constraintAppliesToRequest(constraint, request) {
+				covered++
+			}
+		}
+		if covered == len(requests) {
+			return true, nil
+		}
+		if covered > 0 {
+			partial = true
+		}
+	}
+	if partial {
+		return false, fmt.Errorf("a %s/partitionN matchAttribute constraint must apply to every full-GPU and VFIO request in the claim", DriverName)
+	}
+	return false, nil
+}
+
 // deactivateFabricPartition releases the FM partition formed by the physical
 // GPUs backing the claim's allocation results. It is a no-op when Fabric
 // Manager partitioning is disabled or when the claim has no allocation.
@@ -1613,9 +1678,12 @@ func (s *DeviceState) deactivateFabricPartition(claimUID string, pc *PreparedCla
 			}
 		}
 	}
+	// The checkpoint does not record the claim's constraints, so release
+	// whichever partition the allocated GPUs form. Claims without a partition
+	// constraint usually form none.
 	partitionID, err := s.resolveFabricPartition(gpus)
 	if err != nil {
-		klog.Warningf("%v; skipping partition deactivation", err)
+		klog.V(4).Infof("%v; skipping partition deactivation", err)
 		return nil
 	}
 	// DeactivatePartition is idempotent: an already-inactive partition is a
@@ -1656,8 +1724,10 @@ func (s *DeviceState) fabricManagerPartitioningEnabled() bool {
 }
 
 // activateFabricPartition activates the FM partition formed by the physical
-// GPUs backing the claim's allocation results. The caller must ensure
-// fabricManagerPartitioningEnabled() is true and that the claim is allocated.
+// GPUs backing the claim's allocation results, if the claim constrains those
+// GPUs to one partition with a partitionN matchAttribute constraint. The
+// caller must ensure fabricManagerPartitioningEnabled() is true and that the
+// claim is allocated.
 func (s *DeviceState) activateFabricPartition(claim *resourceapi.ResourceClaim) error {
 	if isAdminAccess(claim.Status.Allocation.Devices.Results) {
 		return nil
@@ -1665,6 +1735,14 @@ func (s *DeviceState) activateFabricPartition(claim *resourceapi.ResourceClaim) 
 
 	gpus := s.gpuInfosFromPreparedClaim(claim.Status.Allocation.Devices.Results)
 	if len(gpus) == 0 {
+		return nil
+	}
+	requested, err := s.fabricPartitionRequested(claim)
+	if err != nil {
+		return fmt.Errorf("claim %s: %w", ResourceClaimToString(claim), err)
+	}
+	if !requested {
+		klog.V(4).Infof("Fabric Manager: claim %s has no partition constraint; skipping partition activation", ResourceClaimToString(claim))
 		return nil
 	}
 	partitionID, err := s.resolveFabricPartition(gpus)
