@@ -160,9 +160,15 @@ func TestActivateFabricPartitionRequiresPartitionConstraint(t *testing.T) {
 	for name, tc := range map[string]struct {
 		modules       []int
 		constraints   []resourceapi.DeviceConstraint
+		selector      string
 		wantActivated []int
 		wantError     bool
 	}{
+		"CEL-pinned pair": {
+			modules:       []int{4, 3},
+			selector:      `device.attributes["gpu.nvidia.com"].type == "gpu" && device.attributes["gpu.nvidia.com"].partition2 == 18`,
+			wantActivated: []int{18},
+		},
 		"unconstrained pair across partitions": {
 			modules: []int{1, 3},
 		},
@@ -199,8 +205,12 @@ func TestActivateFabricPartitionRequiresPartitionConstraint(t *testing.T) {
 				results = append(results, resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: "gpus", Device: device})
 			}
 			state := &DeviceState{fmManager: manager, perGPUAllocatable: &PerGPUAllocatableDevices{allocatablesMap: allocatables}}
+			request := resourceapi.DeviceRequest{Name: "gpus", Exactly: &resourceapi.ExactDeviceRequest{}}
+			if tc.selector != "" {
+				request.Exactly.Selectors = []resourceapi.DeviceSelector{{CEL: &resourceapi.CELDeviceSelector{Expression: tc.selector}}}
+			}
 			claim := &resourceapi.ResourceClaim{
-				Spec:   resourceapi.ResourceClaimSpec{Devices: resourceapi.DeviceClaim{Constraints: tc.constraints}},
+				Spec:   resourceapi.ResourceClaimSpec{Devices: resourceapi.DeviceClaim{Requests: []resourceapi.DeviceRequest{request}, Constraints: tc.constraints}},
 				Status: resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{Results: results}}},
 			}
 			err = state.activateFabricPartition(claim)

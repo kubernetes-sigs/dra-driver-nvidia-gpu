@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -1616,11 +1617,60 @@ func constraintAppliesToRequest(constraint resourceapi.DeviceConstraint, request
 	return slices.Contains(constraint.Requests, request) || slices.Contains(constraint.Requests, mainRequest)
 }
 
-// fabricPartitionRequested reports whether a single partitionN matchAttribute
-// constraint of the claim covers every full-GPU and VFIO allocation result. A
-// partitionN constraint that covers only some of them is an error: the driver
-// activates one partition per claim, which must contain every full GPU and
-// VFIO device in the claim.
+// celFabricPartitionAttribute matches a CEL read of a partitionN attribute,
+// as device.attributes["gpu.nvidia.com"].partitionN or
+// device.attributes["gpu.nvidia.com"]["partitionN"].
+var celFabricPartitionAttribute = `device\.attributes\[\s*["']` + regexp.QuoteMeta(DriverName) + `["']\s*\]` +
+	`\s*(?:\.\s*partition[1-9]\d*\b|\[\s*["']partition[1-9]\d*["']\s*\])`
+
+// celFabricPartitionPin loosely matches a CEL comparison that pins a device
+// to one partition ID, such as device.attributes["gpu.nvidia.com"].partition2 == 6.
+// It is a text match: the surrounding expression is not checked, so a
+// comparison under || or ! also matches.
+var celFabricPartitionPin = regexp.MustCompile(
+	celFabricPartitionAttribute + `\s*==\s*\d+\b|\b\d+\s*==\s*` + celFabricPartitionAttribute)
+
+// requestSelectors returns the selectors of the request named in an
+// allocation result, which is <request> or <request>/<subrequest>.
+func requestSelectors(claim *resourceapi.ResourceClaim, request string) []resourceapi.DeviceSelector {
+	mainRequest, subRequest, isSubRequest := strings.Cut(request, "/")
+	for _, r := range claim.Spec.Devices.Requests {
+		if r.Name != mainRequest {
+			continue
+		}
+		if !isSubRequest {
+			if r.Exactly != nil {
+				return r.Exactly.Selectors
+			}
+			return nil
+		}
+		for _, sub := range r.FirstAvailable {
+			if sub.Name == subRequest {
+				return sub.Selectors
+			}
+		}
+	}
+	return nil
+}
+
+// selectorsPinFabricPartition reports whether a CEL selector pins the
+// request's devices to one partition ID.
+func selectorsPinFabricPartition(selectors []resourceapi.DeviceSelector) bool {
+	for _, selector := range selectors {
+		if selector.CEL != nil && celFabricPartitionPin.MatchString(selector.CEL.Expression) {
+			return true
+		}
+	}
+	return false
+}
+
+// fabricPartitionRequested reports whether the claim constrains its full-GPU
+// and VFIO allocation results to one Fabric Manager partition, either with a
+// single partitionN matchAttribute constraint covering all of them, or with a
+// CEL selector pinning each of their requests to a partition ID. Requesting a
+// partition for only some of them is an error: the driver activates one
+// partition per claim, which must contain every full GPU and VFIO device in
+// the claim.
 func (s *DeviceState) fabricPartitionRequested(claim *resourceapi.ResourceClaim) (bool, error) {
 	var requests []string
 	for _, r := range claim.Status.Allocation.Devices.Results {
@@ -1633,11 +1683,14 @@ func (s *DeviceState) fabricPartitionRequested(claim *resourceapi.ResourceClaim)
 		}
 		requests = append(requests, r.Request)
 	}
-	partial := false
+
+	var partitionConstraints []resourceapi.DeviceConstraint
 	for _, constraint := range claim.Spec.Devices.Constraints {
-		if constraint.MatchAttribute == nil || !isFabricPartitionAttribute(*constraint.MatchAttribute) {
-			continue
+		if constraint.MatchAttribute != nil && isFabricPartitionAttribute(*constraint.MatchAttribute) {
+			partitionConstraints = append(partitionConstraints, constraint)
 		}
+	}
+	for _, constraint := range partitionConstraints {
 		covered := 0
 		for _, request := range requests {
 			if constraintAppliesToRequest(constraint, request) {
@@ -1647,12 +1700,24 @@ func (s *DeviceState) fabricPartitionRequested(claim *resourceapi.ResourceClaim)
 		if covered == len(requests) {
 			return true, nil
 		}
-		if covered > 0 {
-			partial = true
+	}
+
+	pinned, constrained := 0, 0
+	for _, request := range requests {
+		if selectorsPinFabricPartition(requestSelectors(claim, request)) {
+			pinned++
+		}
+		if slices.ContainsFunc(partitionConstraints, func(c resourceapi.DeviceConstraint) bool {
+			return constraintAppliesToRequest(c, request)
+		}) {
+			constrained++
 		}
 	}
-	if partial {
-		return false, fmt.Errorf("a %s/partitionN matchAttribute constraint must apply to every full-GPU and VFIO request in the claim", DriverName)
+	if pinned == len(requests) {
+		return true, nil
+	}
+	if pinned > 0 || constrained > 0 {
+		return false, fmt.Errorf("a Fabric Manager partition must be requested for every full-GPU and VFIO request in the claim, with one %s/partitionN matchAttribute constraint or a CEL selector pinning each request to a partitionN value", DriverName)
 	}
 	return false, nil
 }
