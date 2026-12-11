@@ -41,20 +41,31 @@ The driver publishes the partition membership as device attributes.
 Both GPUs in partition 4 receive `partition2: 4`, and both GPUs in partition 5
 receive `partition2: 5`.
 
-When kubelet prepares a claim, the driver collects all full-GPU and VFIO
-physical GPUs allocated to that claim.
+The driver activates a partition only for claims that request one.
+A claim requests a partition with a `matchAttribute: gpu.nvidia.com/partitionN`
+constraint that applies to every full-GPU and VFIO request in the claim.
+Claims without such a constraint are prepared without activating a partition,
+so their GPUs do not use the NVSwitch fabric.
+
+When kubelet prepares a claim that requests a partition, the driver collects
+all full-GPU and VFIO physical GPUs allocated to that claim.
 Their complete set must exactly match one partition reported by Fabric Manager.
 A subset of a partition, a set that crosses partition boundaries, or a set that
 combines multiple partitions fails Prepare and prevents the pod from starting.
+A `partitionN` constraint that applies to only some of the full-GPU and VFIO
+requests in a claim also fails Prepare.
 
-For the example topology, the following allocations succeed or fail as shown:
+For the example topology, a claim with a `partition2` constraint succeeds or
+fails as shown:
 
 | Allocated GPU modules | Result |
 |---|---|
 | 1 and 2 | Succeeds: exactly matches partition 4 |
 | 3 and 4 | Succeeds: exactly matches partition 5 |
-| 1 and 3 | Fails: crosses partition boundaries |
-| 1 only | Succeeds only if Fabric Manager also reports a one-GPU partition containing GPU module 1 |
+| 1 and 3 | Cannot happen: the scheduler only selects GPUs with the same `partition2` value |
+
+A claim with a `partition1` constraint and `count: 1` succeeds only if Fabric
+Manager also reports a one-GPU partition containing the allocated GPU.
 
 Use one `ResourceClaim` for one Fabric Manager partition.
 Separate claims cannot use a `matchAttribute` constraint to ensure that their
@@ -79,15 +90,14 @@ identify how Fabric Manager was started.
 Verify the platform support and the environment variables configuration before enabling
 the feature.
 
-Migrate claims before enabling this feature.
-On a participating Fabric Manager node, the gate affects every full-GPU claim
-and, when `PassthroughSupport` is enabled, every VFIO claim.
-Audit existing claim templates first.
-A request for `count: N` without a matching `gpu.nvidia.com/partitionN`
-constraint can receive an invalid GPU combination and then fail Prepare.
-
-If unconstrained claims must continue to run, schedule them on other nodes
-until their claim templates are partition-aware.
+Update the claims that need NVSwitch connectivity before enabling this
+feature.
+On a participating Fabric Manager node, only claims with a
+`gpu.nvidia.com/partitionN` `matchAttribute` constraint activate a partition.
+Existing claims without the constraint keep running, but their GPUs do not
+use the NVSwitch fabric while the gate is enabled.
+Selecting GPUs with a CEL expression on `gpuModuleID` or `partitionN` does not
+activate a partition.
 
 ### Special Considerations: GPU Operator deployments
 
@@ -304,6 +314,8 @@ kubectl logs -n dra-driver-nvidia-gpu \
 | `fabric manager library not found` | Verify that `libnvfm.so` is installed under `nvidiaDriverRoot` in a standard library directory. |
 | `Fabric Manager could not be opened` | Verify that Fabric Manager is running with `FABRIC_MODE=1` and that its socket or configured address is reachable from the plugin. |
 | `GPU physical ID set [...] does not match any FM partition` | Compare the allocated devices with their `partitionN` attributes. Use one claim with the correct `count: N` and `matchAttribute`. |
+| `partitionN matchAttribute constraint must apply to every full-GPU and VFIO request` | Apply the `partitionN` constraint to all full-GPU and VFIO requests in the claim, or move the other requests to a separate claim. |
+| Pod runs but GPUs have no NVLink connectivity | Confirm that the claim has a `matchAttribute: gpu.nvidia.com/partitionN` constraint. Claims without it do not activate a partition. |
 | `no member for GPU` or missing FM attributes | Compare the GPU UUID and PCI address with the members returned by FM, or the NVML module ID when FM omits identities. GPUs missing from the FM topology have no partition attributes; conflicting identities are rejected. |
 | No FM attributes on the node | Confirm that the gate is enabled and that the driver detects an NVSwitch or NVLink 5 switch-managed fabric on the node. |
 

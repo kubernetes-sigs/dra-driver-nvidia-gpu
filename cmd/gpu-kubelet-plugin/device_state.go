@@ -26,7 +26,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1592,6 +1594,134 @@ func (s *DeviceState) gpuInfosFromPreparedClaim(results []resourceapi.DeviceRequ
 	return gpus
 }
 
+// isFabricPartitionAttribute reports whether name is one of the partitionN
+// attributes published for Fabric Manager partitions.
+func isFabricPartitionAttribute(name resourceapi.FullyQualifiedName) bool {
+	size, ok := strings.CutPrefix(string(name), DriverName+"/partition")
+	if !ok {
+		return false
+	}
+	n, err := strconv.Atoi(size)
+	return err == nil && n > 0
+}
+
+// constraintAppliesToRequest reports whether constraint covers the request
+// named in an allocation result. Results of subrequests are named
+// <request>/<subrequest>, and a constraint naming only the main request
+// applies to all of its subrequests.
+func constraintAppliesToRequest(constraint resourceapi.DeviceConstraint, request string) bool {
+	if len(constraint.Requests) == 0 {
+		return true
+	}
+	mainRequest, _, _ := strings.Cut(request, "/")
+	return slices.Contains(constraint.Requests, request) || slices.Contains(constraint.Requests, mainRequest)
+}
+
+// celFabricPartitionAttribute matches a CEL read of a partitionN attribute,
+// as device.attributes["gpu.nvidia.com"].partitionN or
+// device.attributes["gpu.nvidia.com"]["partitionN"].
+var celFabricPartitionAttribute = `device\.attributes\[\s*["']` + regexp.QuoteMeta(DriverName) + `["']\s*\]` +
+	`\s*(?:\.\s*partition[1-9]\d*\b|\[\s*["']partition[1-9]\d*["']\s*\])`
+
+// celFabricPartitionPin loosely matches a CEL comparison that pins a device
+// to one partition ID, such as device.attributes["gpu.nvidia.com"].partition2 == 6.
+// It is a text match: the surrounding expression is not checked, so a
+// comparison under || or ! also matches.
+var celFabricPartitionPin = regexp.MustCompile(
+	celFabricPartitionAttribute + `\s*==\s*\d+\b|\b\d+\s*==\s*` + celFabricPartitionAttribute)
+
+// requestSelectors returns the selectors of the request named in an
+// allocation result, which is <request> or <request>/<subrequest>.
+func requestSelectors(claim *resourceapi.ResourceClaim, request string) []resourceapi.DeviceSelector {
+	mainRequest, subRequest, isSubRequest := strings.Cut(request, "/")
+	for _, r := range claim.Spec.Devices.Requests {
+		if r.Name != mainRequest {
+			continue
+		}
+		if !isSubRequest {
+			if r.Exactly != nil {
+				return r.Exactly.Selectors
+			}
+			return nil
+		}
+		for _, sub := range r.FirstAvailable {
+			if sub.Name == subRequest {
+				return sub.Selectors
+			}
+		}
+	}
+	return nil
+}
+
+// selectorsPinFabricPartition reports whether a CEL selector pins the
+// request's devices to one partition ID.
+func selectorsPinFabricPartition(selectors []resourceapi.DeviceSelector) bool {
+	for _, selector := range selectors {
+		if selector.CEL != nil && celFabricPartitionPin.MatchString(selector.CEL.Expression) {
+			return true
+		}
+	}
+	return false
+}
+
+// fabricPartitionRequested reports whether the claim constrains its full-GPU
+// and VFIO allocation results to one Fabric Manager partition, either with a
+// single partitionN matchAttribute constraint covering all of them, or with a
+// CEL selector pinning each of their requests to a partition ID. Requesting a
+// partition for only some of them is an error: the driver activates one
+// partition per claim, which must contain every full GPU and VFIO device in
+// the claim.
+func (s *DeviceState) fabricPartitionRequested(claim *resourceapi.ResourceClaim) (bool, error) {
+	var requests []string
+	for _, r := range claim.Status.Allocation.Devices.Results {
+		if r.Driver != DriverName {
+			continue
+		}
+		device := s.perGPUAllocatable.GetAllocatableDevice(r.Device)
+		if device == nil || (device.Type() != GpuDeviceType && device.Type() != VfioDeviceType) {
+			continue
+		}
+		requests = append(requests, r.Request)
+	}
+
+	var partitionConstraints []resourceapi.DeviceConstraint
+	for _, constraint := range claim.Spec.Devices.Constraints {
+		if constraint.MatchAttribute != nil && isFabricPartitionAttribute(*constraint.MatchAttribute) {
+			partitionConstraints = append(partitionConstraints, constraint)
+		}
+	}
+	for _, constraint := range partitionConstraints {
+		covered := 0
+		for _, request := range requests {
+			if constraintAppliesToRequest(constraint, request) {
+				covered++
+			}
+		}
+		if covered == len(requests) {
+			return true, nil
+		}
+	}
+
+	pinned, constrained := 0, 0
+	for _, request := range requests {
+		if selectorsPinFabricPartition(requestSelectors(claim, request)) {
+			pinned++
+		}
+		if slices.ContainsFunc(partitionConstraints, func(c resourceapi.DeviceConstraint) bool {
+			return constraintAppliesToRequest(c, request)
+		}) {
+			constrained++
+		}
+	}
+	if pinned == len(requests) {
+		return true, nil
+	}
+	if pinned > 0 || constrained > 0 {
+		return false, fmt.Errorf("a Fabric Manager partition must be requested for every full-GPU and VFIO request in the claim, with one %s/partitionN matchAttribute constraint or a CEL selector pinning each request to a partitionN value", DriverName)
+	}
+	return false, nil
+}
+
 // deactivateFabricPartition releases the FM partition formed by the physical
 // GPUs backing the claim's allocation results. It is a no-op when Fabric
 // Manager partitioning is disabled or when the claim has no allocation.
@@ -1613,9 +1743,12 @@ func (s *DeviceState) deactivateFabricPartition(claimUID string, pc *PreparedCla
 			}
 		}
 	}
+	// The checkpoint does not record the claim's constraints, so release
+	// whichever partition the allocated GPUs form. Claims without a partition
+	// constraint usually form none.
 	partitionID, err := s.resolveFabricPartition(gpus)
 	if err != nil {
-		klog.Warningf("%v; skipping partition deactivation", err)
+		klog.V(4).Infof("%v; skipping partition deactivation", err)
 		return nil
 	}
 	// DeactivatePartition is idempotent: an already-inactive partition is a
@@ -1656,8 +1789,10 @@ func (s *DeviceState) fabricManagerPartitioningEnabled() bool {
 }
 
 // activateFabricPartition activates the FM partition formed by the physical
-// GPUs backing the claim's allocation results. The caller must ensure
-// fabricManagerPartitioningEnabled() is true and that the claim is allocated.
+// GPUs backing the claim's allocation results, if the claim constrains those
+// GPUs to one partition with a partitionN matchAttribute constraint. The
+// caller must ensure fabricManagerPartitioningEnabled() is true and that the
+// claim is allocated.
 func (s *DeviceState) activateFabricPartition(claim *resourceapi.ResourceClaim) error {
 	if isAdminAccess(claim.Status.Allocation.Devices.Results) {
 		return nil
@@ -1665,6 +1800,14 @@ func (s *DeviceState) activateFabricPartition(claim *resourceapi.ResourceClaim) 
 
 	gpus := s.gpuInfosFromPreparedClaim(claim.Status.Allocation.Devices.Results)
 	if len(gpus) == 0 {
+		return nil
+	}
+	requested, err := s.fabricPartitionRequested(claim)
+	if err != nil {
+		return fmt.Errorf("claim %s: %w", ResourceClaimToString(claim), err)
+	}
+	if !requested {
+		klog.V(4).Infof("Fabric Manager: claim %s has no partition constraint; skipping partition activation", ResourceClaimToString(claim))
 		return nil
 	}
 	partitionID, err := s.resolveFabricPartition(gpus)

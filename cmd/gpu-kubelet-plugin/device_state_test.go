@@ -1086,6 +1086,195 @@ func TestGpuInfosFromPreparedClaim(t *testing.T) {
 	require.Equal(t, []*GpuInfo{gpuInfo, vfioParent}, got)
 }
 
+func TestCELFabricPartitionPin(t *testing.T) {
+	for expression, want := range map[string]bool{
+		`device.attributes["gpu.nvidia.com"].partition2 == 6`:                                                      true,
+		`device.attributes["gpu.nvidia.com"].type == "gpu" && device.attributes["gpu.nvidia.com"].partition2 == 6`: true,
+		`device.attributes['gpu.nvidia.com'].partition8==1`:                                                        true,
+		`device.attributes["gpu.nvidia.com"]["partition4"] == 2`:                                                   true,
+		`6 == device.attributes["gpu.nvidia.com"].partition2`:                                                      true,
+		"device.attributes[\"gpu.nvidia.com\"]\n  .partition2 == 6":                                                true,
+		`device.attributes["gpu.nvidia.com"].partition2 != 6`:                                                      false,
+		`device.attributes["gpu.nvidia.com"].partition2 >= 6`:                                                      false,
+		`device.attributes["gpu.nvidia.com"].partition0 == 6`:                                                      false,
+		`device.attributes["gpu.nvidia.com"].partition2x == 6`:                                                     false,
+		`device.attributes["gpu.nvidia.com"].partition == 6`:                                                       false,
+		`device.attributes["other.driver.com"].partition2 == 6`:                                                    false,
+		`device.attributes["gpu.nvidia.com"].gpuModuleID in [6, 8]`:                                                false,
+		`device.attributes["gpu.nvidia.com"].partition2 == device.attributes["gpu.nvidia.com"].partition4`:         false,
+	} {
+		t.Run(expression, func(t *testing.T) {
+			require.Equal(t, want, celFabricPartitionPin.MatchString(expression))
+		})
+	}
+}
+
+func TestFabricPartitionRequested(t *testing.T) {
+	partition2 := resourceapi.FullyQualifiedName(DriverName + "/partition2")
+	pinSelectors := []resourceapi.DeviceSelector{
+		{CEL: &resourceapi.CELDeviceSelector{Expression: `device.attributes["gpu.nvidia.com"].type == "gpu"`}},
+		{CEL: &resourceapi.CELDeviceSelector{Expression: `device.attributes["gpu.nvidia.com"].partition2 == 6`}},
+	}
+	exactly := func(name string, selectors []resourceapi.DeviceSelector) resourceapi.DeviceRequest {
+		return resourceapi.DeviceRequest{Name: name, Exactly: &resourceapi.ExactDeviceRequest{Selectors: selectors}}
+	}
+	for name, tc := range map[string]struct {
+		constraints    []resourceapi.DeviceConstraint
+		deviceRequests []resourceapi.DeviceRequest
+		// requests names the request of each full-GPU or VFIO result.
+		requests     []string
+		extraResults bool
+		want         bool
+		wantError    bool
+	}{
+		"CEL selector pins request": {
+			deviceRequests: []resourceapi.DeviceRequest{exactly("gpus", pinSelectors)},
+			requests:       []string{"gpus", "gpus"},
+			want:           true,
+		},
+		"CEL selector pins every request": {
+			deviceRequests: []resourceapi.DeviceRequest{exactly("a", pinSelectors), exactly("b", pinSelectors)},
+			requests:       []string{"a", "b"},
+			want:           true,
+		},
+		"CEL selector pins subrequest": {
+			deviceRequests: []resourceapi.DeviceRequest{{
+				Name: "gpus",
+				FirstAvailable: []resourceapi.DeviceSubRequest{
+					{Name: "small", Selectors: pinSelectors[:1]},
+					{Name: "large", Selectors: pinSelectors},
+				},
+			}},
+			requests: []string{"gpus/large", "gpus/large"},
+			want:     true,
+		},
+		"CEL selector pins other subrequest": {
+			deviceRequests: []resourceapi.DeviceRequest{{
+				Name: "gpus",
+				FirstAvailable: []resourceapi.DeviceSubRequest{
+					{Name: "small", Selectors: pinSelectors[:1]},
+					{Name: "large", Selectors: pinSelectors},
+				},
+			}},
+			requests: []string{"gpus/small"},
+		},
+		"CEL selector without partition pin": {
+			deviceRequests: []resourceapi.DeviceRequest{exactly("gpus", pinSelectors[:1])},
+			requests:       []string{"gpus"},
+		},
+		"CEL selector pins some requests": {
+			deviceRequests: []resourceapi.DeviceRequest{exactly("a", pinSelectors), exactly("b", pinSelectors[:1])},
+			requests:       []string{"a", "b"},
+			wantError:      true,
+		},
+		"constraint and CEL selector on different requests": {
+			constraints:    []resourceapi.DeviceConstraint{{Requests: []string{"a"}, MatchAttribute: &partition2}},
+			deviceRequests: []resourceapi.DeviceRequest{exactly("a", nil), exactly("b", pinSelectors)},
+			requests:       []string{"a", "b"},
+			wantError:      true,
+		},
+		"no constraints": {
+			requests: []string{"gpus"},
+		},
+		"non-partition matchAttribute": {
+			constraints: []resourceapi.DeviceConstraint{{MatchAttribute: ptr.To(resourceapi.FullyQualifiedName(DriverName + "/productName"))}},
+			requests:    []string{"gpus"},
+		},
+		"partition attribute of another driver": {
+			constraints: []resourceapi.DeviceConstraint{{MatchAttribute: ptr.To(resourceapi.FullyQualifiedName("other.driver.com/partition2"))}},
+			requests:    []string{"gpus"},
+		},
+		"partition prefix without size": {
+			constraints: []resourceapi.DeviceConstraint{{MatchAttribute: ptr.To(resourceapi.FullyQualifiedName(DriverName + "/partition"))}},
+			requests:    []string{"gpus"},
+		},
+		"distinctAttribute on partition": {
+			constraints: []resourceapi.DeviceConstraint{{DistinctAttribute: &partition2}},
+			requests:    []string{"gpus"},
+		},
+		"partition constraint on named request": {
+			constraints: []resourceapi.DeviceConstraint{{Requests: []string{"gpus"}, MatchAttribute: &partition2}},
+			requests:    []string{"gpus", "gpus"},
+			want:        true,
+		},
+		"partition constraint on all requests": {
+			constraints: []resourceapi.DeviceConstraint{{MatchAttribute: &partition2}},
+			requests:    []string{"a", "b"},
+			want:        true,
+		},
+		"main request covers subrequest": {
+			constraints: []resourceapi.DeviceConstraint{{Requests: []string{"gpus"}, MatchAttribute: &partition2}},
+			requests:    []string{"gpus/large", "gpus/large"},
+			want:        true,
+		},
+		"named subrequest": {
+			constraints: []resourceapi.DeviceConstraint{{Requests: []string{"gpus/large"}, MatchAttribute: &partition2}},
+			requests:    []string{"gpus/large"},
+			want:        true,
+		},
+		"other subrequest not covered": {
+			constraints: []resourceapi.DeviceConstraint{{Requests: []string{"gpus/large"}, MatchAttribute: &partition2}},
+			requests:    []string{"gpus/small"},
+		},
+		"partition constraint on another request only": {
+			constraints: []resourceapi.DeviceConstraint{{Requests: []string{"other"}, MatchAttribute: &partition2}},
+			requests:    []string{"gpus"},
+		},
+		"partition constraint covers some requests": {
+			constraints: []resourceapi.DeviceConstraint{{Requests: []string{"a"}, MatchAttribute: &partition2}},
+			requests:    []string{"a", "b"},
+			wantError:   true,
+		},
+		"one constraint covers all despite a partial one": {
+			constraints: []resourceapi.DeviceConstraint{
+				{Requests: []string{"a"}, MatchAttribute: &partition2},
+				{Requests: []string{"a", "b"}, MatchAttribute: ptr.To(resourceapi.FullyQualifiedName(DriverName + "/partition4"))},
+			},
+			requests: []string{"a", "b"},
+			want:     true,
+		},
+		"unconstrained MIG and other driver results are ignored": {
+			constraints:  []resourceapi.DeviceConstraint{{Requests: []string{"gpus"}, MatchAttribute: &partition2}},
+			requests:     []string{"gpus"},
+			extraResults: true,
+			want:         true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			allocatables := AllocatableDevices{"mig-0": &AllocatableDevice{MigStatic: &MigDeviceInfo{}}}
+			var results []resourceapi.DeviceRequestAllocationResult
+			for i, request := range tc.requests {
+				device := fmt.Sprintf("gpu-%d", i)
+				if i%2 == 1 {
+					device = fmt.Sprintf("vfio-%d", i)
+					allocatables[device] = &AllocatableDevice{Vfio: &VfioDeviceInfo{parent: &GpuInfo{}}}
+				} else {
+					allocatables[device] = &AllocatableDevice{Gpu: &GpuInfo{}}
+				}
+				results = append(results, resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: request, Device: device})
+			}
+			if tc.extraResults {
+				results = append(results,
+					resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: "mig", Device: "mig-0"},
+					resourceapi.DeviceRequestAllocationResult{Driver: "other.driver.com", Request: "other", Device: "gpu-0"},
+				)
+			}
+			state := &DeviceState{perGPUAllocatable: &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{"0000:00:00.0": allocatables}}}
+			claim := &resourceapi.ResourceClaim{
+				Spec:   resourceapi.ResourceClaimSpec{Devices: resourceapi.DeviceClaim{Requests: tc.deviceRequests, Constraints: tc.constraints}},
+				Status: resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{Results: results}}},
+			}
+			got, err := state.fabricPartitionRequested(claim)
+			if tc.wantError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 func TestMatchesDeviceType(t *testing.T) {
 	gpu := &AllocatableDevice{Gpu: &GpuInfo{}}
 	mig := &AllocatableDevice{MigStatic: &MigDeviceInfo{}}

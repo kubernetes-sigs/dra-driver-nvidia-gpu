@@ -134,7 +134,8 @@ This guide already enables `PassthroughSupport` because the base resource is
 VFIO.
 
 Before enabling the gate, configure Fabric Manager with `FABRIC_MODE=1` and
-update every applicable VFIO claim to select one complete published partition.
+add a `partitionN` constraint to each VFIO claim that needs NVSwitch
+connectivity, so that it selects one complete published partition.
 Refer to [Fabric Manager partitioning](fabric-manager-partitioning.md) for
 platform prerequisites, claim migration, topology inspection, and
 troubleshooting.
@@ -151,9 +152,9 @@ helm upgrade -i dra-driver-nvidia-gpu oci://registry.k8s.io/dra-driver-nvidia/ch
 
 With the gate enabled, VFIO ResourceSlice devices publish `gpuModuleID` and
 the `partitionN` attributes reported for each physical GPU.
-The GPU kubelet plugin activates the exact partition before binding the
-selected GPUs to VFIO and deactivates it after the GPUs return to the NVIDIA
-driver.
+For claims with a `partitionN` constraint, the GPU kubelet plugin activates the
+exact partition before binding the selected GPUs to VFIO and deactivates it
+after the GPUs return to the NVIDIA driver.
 For the attribute definitions, refer to
 [ResourceSlice device attributes](../../reference/resourceslice-attributes.md#fabric-manager-partition-attributes).
 
