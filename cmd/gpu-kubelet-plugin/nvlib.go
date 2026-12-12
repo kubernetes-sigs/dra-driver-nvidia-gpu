@@ -45,6 +45,7 @@ type GPUMinor = int
 
 type deviceLib struct {
 	nvdev.Interface
+	gpuProfile        *gpuProfile
 	nvmllib           nvml.Interface
 	nvpci             nvpci.Interface
 	nvpasst           nvpassthrough.Interface
@@ -60,9 +61,9 @@ type deviceLib struct {
 	devhandleByUUID   map[string]nvml.Device
 }
 
-func newDeviceLib(driver *root.Driver, hostRoot string) (*deviceLib, error) {
+func newDeviceLib(driver *root.Driver, hostRoot string, profile *gpuProfile) (*deviceLib, error) {
 	vfioEnabled := false
-	if featuregates.Enabled(featuregates.PassthroughSupport) {
+	if profile.passthrough() {
 		var err error
 		vfioEnabled, err = checkIommuEnabled(hostRoot)
 		if err != nil {
@@ -97,6 +98,7 @@ func newDeviceLib(driver *root.Driver, hostRoot string) (*deviceLib, error) {
 
 	d := deviceLib{
 		Interface:         nvdev.New(nvmllib),
+		gpuProfile:        profile,
 		nvmllib:           nvmllib,
 		driverLibraryPath: driverLibraryPath,
 		devRoot:           driver.DevRoot,
@@ -113,7 +115,7 @@ func newDeviceLib(driver *root.Driver, hostRoot string) (*deviceLib, error) {
 
 	// Current design: when DynamicMIG is enabled, use one long-lived NVML
 	// session.
-	if featuregates.Enabled(featuregates.DynamicMIG) {
+	if profile.dynamicMIG() {
 		klog.V(1).Infof("DynamicMIG enabled: initialize long-lived NVML session")
 		if err := d.Init(); err != nil {
 			return nil, fmt.Errorf("failed to initialize NVML: %w", err)
@@ -184,7 +186,7 @@ func (l deviceLib) ensureNVML() (func(), nvml.Return) {
 	// achieve the same by just calling init() once more than shutdown because
 	// NVML keeps an internal reference count. I however find it more readable
 	// to explicitly initialize NVML only once when DynamicMIG is enabled.
-	if featuregates.Enabled(featuregates.DynamicMIG) {
+	if l.gpuProfile.dynamicMIG() {
 		return func() {}, nvml.SUCCESS
 	}
 
@@ -262,7 +264,7 @@ func (l deviceLib) GetPerGpuAllocatableDevices(indices ...int) (*PerGPUAllocatab
 		l.gpuInfosByUUID[gpuInfo.UUID] = gpuInfo
 		l.gpuUUIDbyPCIBusID[gpuInfo.pciBusID] = gpuInfo.UUID
 
-		if featuregates.Enabled(featuregates.DynamicMIG) {
+		if l.gpuProfile.dynamicMIG() {
 			dynamicMIGCapable, err := isDynamicMIGCapable(gpuInfo, d)
 			if err != nil {
 				return fmt.Errorf("error determining DynamicMIG support for GPU %v: %w", i, err)
@@ -1021,7 +1023,7 @@ func (l deviceLib) DeviceGetHandleByUUID(uuid string) (nvml.Device, nvml.Return)
 	// For now, only use long-lived NVML with cached handles when DynamicMIG is
 	// enabled. In all other cases, do not cache handles (this is something we
 	// may want to do in the future).
-	if !featuregates.Enabled(featuregates.DynamicMIG) {
+	if !l.gpuProfile.dynamicMIG() {
 		return l.nvmllib.DeviceGetHandleByUUID(uuid)
 	}
 

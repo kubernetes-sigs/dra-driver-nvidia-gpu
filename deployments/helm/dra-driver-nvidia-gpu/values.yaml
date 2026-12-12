@@ -76,6 +76,10 @@ serviceAccount:
   # If not set and create is true, a name is generated using the fullname template
   name: ""
 
+gpuDriverConfig:
+  # Optional name of a ConfigMap whose keys are selected by GPU node labels.
+  configMapName: ""
+
 resources:
   gpus:
     enabled: true
@@ -328,6 +332,7 @@ kubeletPlugin:
     type: RollingUpdate
     rollingUpdate:
       maxUnavailable: "100%"
+  # Set checksum/config to skip lookup and supply your own checksum.
   podAnnotations: {}
   podSecurityContext: {}
   nodeSelector: {}

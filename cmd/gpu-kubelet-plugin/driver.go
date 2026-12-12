@@ -65,6 +65,7 @@ type driver struct {
 	pulock              *flock.Flock
 	healthcheck         *healthcheck
 	deviceHealthMonitor deviceHealthMonitor
+	stopGPUProfile      context.CancelFunc
 	wg                  sync.WaitGroup
 	// KEP-4680 device health reporting, see device_health_status.go:
 	// one wake-up channel per active WatchHealthStatus call, and the
@@ -79,14 +80,22 @@ type driver struct {
 }
 
 func NewDriver(ctx context.Context, config *Config) (*driver, error) {
+	profile, err := loadGPUProfileAtStartup(ctx, config, gpuProfileDir)
+	if err != nil {
+		return nil, err
+	}
+	if profile != nil {
+		config.gpuProfile = &profile.record.Profile
+	}
 	state, err := NewDeviceState(ctx, config)
 	if err != nil {
 		return nil, err
 	}
 
 	useSplitSlices := false
+	sweepUnknownMIG := false
 
-	if featuregates.Enabled(featuregates.DynamicMIG) {
+	if config.gpuProfile.dynamicMIG() {
 		if !state.IsMigCapable() {
 			klog.Warningf("DynamicMIG enabled but no MIG capable GPU found on this node; falling back to legacy Full GPU support")
 		} else {
@@ -118,7 +127,11 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 			// completely prepared claims can stay; assuming that the central
 			// scheduler state is equivalent. TODO: review if this logic is correct;
 			// or if it potentially is too invasive for certain edge cases.
-			state.DestroyUnknownMIGDevices(ctx)
+			if profile == nil {
+				state.DestroyUnknownMIGDevices(ctx)
+			} else {
+				sweepUnknownMIG = profile.pending == nil
+			}
 
 			// Read Kubernetes API server version to determine which ResourceSlice
 			// model to use.
@@ -181,6 +194,19 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 	// Without it, the DRAResourceHealth service is not advertised and the
 	// kubelet does not subscribe. WatchHealthStatus uses the same predicate.
 	opts = append(opts, kubeletplugin.HealthService(driver.deviceHealthMonitor != nil))
+	if profile != nil {
+		// Record which policy can act on devices before cleanup or kubelet
+		// requests, but only after discovery and initialization succeed.
+		if err := profile.activate(); err != nil {
+			if driver.deviceHealthMonitor != nil {
+				driver.deviceHealthMonitor.Stop()
+			}
+			return nil, fmt.Errorf("save active GPU profile: %w", err)
+		}
+		if sweepUnknownMIG {
+			state.DestroyUnknownMIGDevices(ctx)
+		}
+	}
 	helper, err := kubeletplugin.Start(ctx, driver, opts...)
 	if err != nil {
 		return nil, err
@@ -223,6 +249,11 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 
 	klog.V(4).Infof("Current kubelet plugin registration status: %s", helper.RegistrationStatus())
 
+	if profile != nil {
+		observeCtx, cancel := context.WithCancel(ctx)
+		driver.stopGPUProfile = cancel
+		driver.wg.Go(func() { profile.observe(observeCtx, driver.client) })
+	}
 	return driver, nil
 }
 
@@ -242,6 +273,7 @@ func (d *driver) GenerateDriverResources(nodeName string) resourceslice.DriverRe
 func (d *driver) generateSplitResourceSlices(nodeName string) resourceslice.DriverResources {
 	var gpuslices []resourceslice.Slice
 	var allCounterSets []resourceapi.CounterSet
+	profile := d.state.gpuProfile()
 
 	// Iterate through `perGPUAllocatable` map in predictable order
 	for _, pciBusID := range slices.Sorted(maps.Keys(d.state.perGPUAllocatable.allocatablesMap)) {
@@ -252,6 +284,9 @@ func (d *driver) generateSplitResourceSlices(nodeName string) resourceslice.Driv
 		// Stable sort order by devicename
 		for _, devname := range slices.Sorted(maps.Keys(allocatable)) {
 			device := allocatable[devname]
+			if !profile.advertises(device) {
+				continue
+			}
 			klog.V(4).Infof("About to announce device %s", devname)
 
 			// Remember this GPU so we can emit exactly one shared counter
@@ -275,6 +310,9 @@ func (d *driver) generateSplitResourceSlices(nodeName string) resourceslice.Driv
 		if gpuInfo != nil {
 			allCounterSets = append(allCounterSets, gpuInfo.PartSharedCounterSets()...)
 		}
+		if profile.selected() && len(deviceSlice.Devices) == 0 {
+			continue
+		}
 		gpuslices = append(gpuslices, deviceSlice)
 	}
 
@@ -283,7 +321,9 @@ func (d *driver) generateSplitResourceSlices(nodeName string) resourceslice.Driv
 	}
 
 	// Emit the `sharedCountersSlice` first.
-	gpuslices = append([]resourceslice.Slice{sharedCountersSlice}, gpuslices...)
+	if len(allCounterSets) > 0 || !profile.selected() {
+		gpuslices = append([]resourceslice.Slice{sharedCountersSlice}, gpuslices...)
+	}
 
 	return resourceslice.DriverResources{
 		Pools: map[string]resourceslice.Pool{
@@ -297,6 +337,7 @@ func (d *driver) generateSplitResourceSlices(nodeName string) resourceslice.Driv
 // SharedCounters and Devices.
 func (d *driver) generateCombinedResourceSlices(nodeName string) resourceslice.DriverResources {
 	var gpuslices []resourceslice.Slice
+	profile := d.state.gpuProfile()
 
 	// Iterate through `perGPUAllocatable` map in predictable order so that the
 	// slices get published in predictable order.
@@ -311,6 +352,9 @@ func (d *driver) generateCombinedResourceSlices(nodeName string) resourceslice.D
 		// restart (the slice diff is logged).
 		for _, devname := range slices.Sorted(maps.Keys(allocatable)) {
 			device := allocatable[devname]
+			if !profile.advertises(device) {
+				continue
+			}
 			klog.V(4).Infof("About to announce device %s", devname)
 
 			// Remember this GPU so we can emit exactly one shared counter
@@ -337,6 +381,9 @@ func (d *driver) generateCombinedResourceSlices(nodeName string) resourceslice.D
 		if gpuInfo != nil {
 			slice.SharedCounters = gpuInfo.PartSharedCounterSets()
 		}
+		if profile.selected() && len(slice.Devices) == 0 {
+			continue
+		}
 		gpuslices = append(gpuslices, slice)
 	}
 
@@ -355,9 +402,12 @@ func (d *driver) Shutdown() error {
 	if d.healthcheck != nil {
 		d.healthcheck.Stop()
 	}
+	if d.stopGPUProfile != nil {
+		d.stopGPUProfile()
+	}
 
 	// Shut down long-lived NVML session.
-	if featuregates.Enabled(featuregates.DynamicMIG) {
+	if d.state.gpuProfile().dynamicMIG() {
 		d.state.nvdevlib.alwaysShutdown()
 	}
 
@@ -450,7 +500,7 @@ func (d *driver) nodePrepareResource(ctx context.Context, claim *resourceapi.Res
 		}
 	}
 
-	if featuregates.Enabled(featuregates.PassthroughSupport) {
+	if d.state.gpuProfile().passthrough() {
 		// Re-advertise updated resourceslice after preparing devices.
 		if err = d.publishResources(ctx, d.state.config); err != nil {
 			drametrics.IncNodePrepareError(DriverName, "publish_resources")
@@ -488,8 +538,8 @@ func (d *driver) nodeUnprepareResource(ctx context.Context, claimRef kubeletplug
 		return fmt.Errorf("error unpreparing devices for claim %v: %w", claimRef.String(), err)
 	}
 
-	if featuregates.Enabled(featuregates.PassthroughSupport) ||
-		(featuregates.Enabled(featuregates.DynamicMIG) &&
+	if d.state.gpuProfile().passthrough() ||
+		(d.state.gpuProfile().dynamicMIG() &&
 			featuregates.Enabled(featuregates.NVMLDeviceHealthCheck) &&
 			taintRemovedRepublish) {
 		// Re-advertise updated resourceslice after unpreparing devices
@@ -506,7 +556,7 @@ func (d *driver) nodeUnprepareResource(ctx context.Context, claimRef kubeletplug
 
 func (d *driver) publishResources(ctx context.Context, config *Config) error {
 
-	if featuregates.Enabled(featuregates.DynamicMIG) {
+	if config.gpuProfile.dynamicMIG() {
 		// From KEP 4815: "we will add client-side validation in the
 		// ResourceSlice controller helper, so that any errors in the
 		// ResourceSlices will be caught before they even are applied to the
@@ -529,6 +579,9 @@ func (d *driver) publishResources(ctx context.Context, config *Config) error {
 	d.state.RLockTaints()
 	for _, devices := range d.state.perGPUAllocatable.allocatablesMap {
 		for _, device := range devices {
+			if !config.gpuProfile.advertises(device) {
+				continue
+			}
 			klog.V(4).Infof("About to announce device %s", device.GetDevice(config).Name)
 			resourceSlice.Devices = append(resourceSlice.Devices, device.GetDevice(config))
 		}

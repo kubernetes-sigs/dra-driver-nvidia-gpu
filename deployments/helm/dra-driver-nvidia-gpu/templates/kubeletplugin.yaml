@@ -13,6 +13,14 @@
 # limitations under the License.
 
 {{- if or .Values.resources.computeDomains.enabled .Values.resources.gpus.enabled }}
+{{- $gpuDriverConfig := .Values.gpuDriverConfig | default dict }}
+{{- $podAnnotations := deepCopy (.Values.kubeletPlugin.podAnnotations | default dict) }}
+{{- if and .Values.resources.gpus.enabled $gpuDriverConfig.configMapName (not (hasKey $podAnnotations "checksum/config")) }}
+  {{- with lookup "v1" "ConfigMap" (include "dra-driver-nvidia-gpu.namespace" .) $gpuDriverConfig.configMapName }}
+    {{- $contents := dict "data" (.data | default dict) "binaryData" (.binaryData | default dict) }}
+    {{- $_ := set $podAnnotations "checksum/config" ($contents | mustToJson | sha256sum) }}
+  {{- end }}
+{{- end }}
 {{- if .Values.resources.computeDomains.enabled }}
 {{- include "dra-driver-nvidia-gpu.validateIMEXConfig" . }}
 {{- end }}
@@ -34,7 +42,7 @@ spec:
   {{- end }}
   template:
     metadata:
-      {{- with .Values.kubeletPlugin.podAnnotations }}
+      {{- with $podAnnotations }}
       annotations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -338,6 +346,11 @@ spec:
         - name: driver-root
           mountPath: /driver-root
           mountPropagation: HostToContainer
+        {{- if $gpuDriverConfig.configMapName }}
+        - name: gpu-driver-config
+          mountPath: /available-configs
+          readOnly: true
+        {{- end }}
         {{- if and .Values.featureGates (and (hasKey .Values.featureGates "PassthroughSupport") .Values.featureGates.PassthroughSupport) }}
         - name: host-root
           mountPath: /host-root
@@ -381,6 +394,12 @@ spec:
         hostPath:
           path: {{ .Values.nvidiaDriverRoot }}
           type: DirectoryOrCreate
+      {{- if and .Values.resources.gpus.enabled $gpuDriverConfig.configMapName }}
+      - name: gpu-driver-config
+        configMap:
+          name: {{ $gpuDriverConfig.configMapName | quote }}
+          optional: true
+      {{- end }}
       {{- if .Values.altProcDevices }}
       - name: alt-proc-devices
         hostPath:
