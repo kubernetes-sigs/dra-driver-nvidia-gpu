@@ -383,6 +383,18 @@ func run(ctx context.Context, cancel context.CancelFunc, flags *Flags) error {
 		klog.Infof("Terminated: process manager")
 	}()
 
+	// Start IMEX peer status loop in goroutine. It reports in this node's
+	// daemon info whether the local IMEX daemon has disabled communication
+	// with any peer (e.g. on a driver version mismatch). This is kept out of
+	// the readiness probe: the daemon itself is fine, and restarting it or
+	// taking it out of service would not resolve such a mismatch.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		IMEXPeerStatusLoop(ctx, imexPeerStatusInterval, queryIMEXPeerStatus, controller.UpdatePeerStatus)
+		klog.Infof("Terminated: IMEX peer status task")
+	}()
+
 	wg.Wait()
 
 	// Let's not yet try to make exit code promises.
