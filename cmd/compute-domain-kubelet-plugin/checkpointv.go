@@ -17,45 +17,23 @@ limitations under the License.
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 
 	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/checksum"
 )
 
-// CheckpointedDevice shares kubeletplugin.Device's layout, i.e.
-// kubeletplugin.Device(c) can be done as a no-op cast. We can't serialize
-// `kubeletplugin.Device` directly anymore for creating a checkpoint or for
-// deserializing from a checkpoint: a field added upstream to `Device` without
-// `omitempty` causes re-serialization of an older checkpoint to include that
-// field with an empty value. That changes the newly computed checksum compared
-// to the one encoded in the checkpoint, resulting in the old checkpoint being
-// rejected by the new binary. Circumvent that by adding the `omitempty`
-// annotations here for `ShareID` and `Metadata` which were added as part of the
-// k8s 1.36 release cycle. Also see issue 1080.
-type CheckpointedDevice kubeletplugin.Device
+var errV3Checksum = errors.New("verify v3 payload")
 
-func (c CheckpointedDevice) MarshalJSON() ([]byte, error) {
-	return json.Marshal(struct {
-		Requests     []string                      `json:"Requests"`
-		PoolName     string                        `json:"PoolName"`
-		DeviceName   string                        `json:"DeviceName"`
-		CDIDeviceIDs []string                      `json:"CDIDeviceIDs"`
-		ShareID      *types.UID                    `json:"ShareID,omitempty"`
-		Metadata     *kubeletplugin.DeviceMetadata `json:"Metadata,omitempty"`
-	}{
-		Requests:     c.Requests,
-		PoolName:     c.PoolName,
-		DeviceName:   c.DeviceName,
-		CDIDeviceIDs: c.CDIDeviceIDs,
-		ShareID:      c.ShareID,
-		Metadata:     c.Metadata,
-	})
-}
+// CheckpointedDevice follows the current kubelet device type. Legacy copies use
+// legacyCheckpointedDevice so upstream fields cannot change their JSON or checksums.
+type CheckpointedDevice kubeletplugin.Device
 
 type ClaimCheckpointState string
 
@@ -68,8 +46,40 @@ const (
 
 // Latest version type aliases
 
-type PreparedClaimsByUID = PreparedClaimsByUIDV2
-type PreparedClaim = PreparedClaimV2
+type PreparedClaimsByUID = PreparedClaimsByUIDV3
+type PreparedClaim = PreparedClaimV3
+
+// CheckpointV3 stores the checksummed payload and its decoded checkpoint data.
+type CheckpointV3 struct {
+	Checksum checksum.Checksum `json:"checksum"`
+	Data     string            `json:"data"`
+
+	PreparedClaims PreparedClaimsByUIDV3 `json:"-"`
+	NodeBootID     string                `json:"-"`
+	// decoded distinguishes populated fields from an envelope that still needs decoding.
+	decoded bool
+}
+
+// checkpointV3Data defines the JSON inside Data, separate from the outer envelope.
+type checkpointV3Data struct {
+	PreparedClaims PreparedClaimsByUIDV3 `json:"preparedClaims,omitempty"`
+	NodeBootID     string                `json:"nodeBootID,omitempty"`
+}
+
+func (v3 *CheckpointV3) payload() checkpointV3Data {
+	return checkpointV3Data{PreparedClaims: v3.PreparedClaims, NodeBootID: v3.NodeBootID}
+}
+
+type PreparedClaimsByUIDV3 map[string]PreparedClaimV3
+
+type PreparedClaimV3 struct {
+	CheckpointState ClaimCheckpointState            `json:"checkpointState"`
+	Status          resourceapi.ResourceClaimStatus `json:"status"`
+	PreparedDevices PreparedDevices                 `json:"preparedDevices,omitempty"`
+	Name            string                          `json:"name,omitempty"`
+	Namespace       string                          `json:"namespace,omitempty"`
+	AbortedAt       *metav1.Time                    `json:"abortedAt,omitempty"`
+}
 
 // V2 types
 
@@ -85,12 +95,12 @@ type CheckpointV2 struct {
 type PreparedClaimsByUIDV2 map[string]PreparedClaimV2
 
 type PreparedClaimV2 struct {
-	CheckpointState ClaimCheckpointState            `json:"checkpointState"`
-	Status          resourceapi.ResourceClaimStatus `json:"status,omitempty"`
-	PreparedDevices PreparedDevices                 `json:"preparedDevices,omitempty"`
-	Name            string                          `json:"name,omitempty"`
-	Namespace       string                          `json:"namespace,omitempty"`
-	AbortedAt       *metav1.Time                    `json:"abortedAt,omitempty"`
+	CheckpointState ClaimCheckpointState      `json:"checkpointState"`
+	Status          legacyResourceClaimStatus `json:"status,omitempty"`
+	PreparedDevices legacyPreparedDevices     `json:"preparedDevices,omitempty"`
+	Name            string                    `json:"name,omitempty"`
+	Namespace       string                    `json:"namespace,omitempty"`
+	AbortedAt       *metav1.Time              `json:"abortedAt,omitempty"`
 }
 
 // V1 types
@@ -102,8 +112,8 @@ type CheckpointV1 struct {
 type PreparedClaimsByUIDV1 map[string]PreparedClaimV1
 
 type PreparedClaimV1 struct {
-	Status          resourceapi.ResourceClaimStatus `json:"status,omitempty"`
-	PreparedDevices PreparedDevices                 `json:"preparedDevices,omitempty"`
+	Status          legacyResourceClaimStatus `json:"status,omitempty"`
+	PreparedDevices legacyPreparedDevices     `json:"preparedDevices,omitempty"`
 }
 
 // Conversion functions
@@ -136,4 +146,108 @@ func (v2 *CheckpointV2) ToV1() *CheckpointV1 {
 		}
 	}
 	return v1
+}
+
+// Validate rejects states that recovery cannot interpret safely. Unknown JSON
+// fields remain allowed when they can be ignored without changing recovery.
+func (state *CheckpointV3) Validate() error {
+	for uid, claim := range state.PreparedClaims {
+		if uid == "" {
+			return fmt.Errorf("claim UID must not be empty")
+		}
+		switch claim.CheckpointState {
+		case ClaimCheckpointStatePrepareStarted, ClaimCheckpointStatePrepareCompleted, ClaimCheckpointStatePrepareAborted:
+		default:
+			return fmt.Errorf("claim %q has unsupported preparation state %q", uid, claim.CheckpointState)
+		}
+		for _, group := range claim.PreparedDevices {
+			if group == nil {
+				return fmt.Errorf("claim %q has a null device group", uid)
+			}
+			for _, device := range group.Devices {
+				if !validCheckpointDevice(device) {
+					return fmt.Errorf("claim %q has an invalid prepared device", uid)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// validCheckpointDevice checks that exactly one device type is set, its required
+// information is present, and its device name is not empty.
+func validCheckpointDevice(device PreparedDevice) bool {
+	kinds := 0
+	var prepared *CheckpointedDevice
+	if device.Channel != nil {
+		kinds++
+		if device.Channel.Info == nil {
+			return false
+		}
+		prepared = device.Channel.Device
+	}
+	if device.Daemon != nil {
+		kinds++
+		if device.Daemon.Info == nil {
+			return false
+		}
+		prepared = device.Daemon.Device
+	}
+	return kinds == 1 && prepared != nil && prepared.DeviceName != ""
+}
+
+// newCheckpointV3 serializes state once, then checksums those exact payload bytes.
+func newCheckpointV3(state any) (*CheckpointV3, error) {
+	data, err := json.Marshal(state)
+	if err != nil {
+		return nil, fmt.Errorf("serialize v3 payload: %w", err)
+	}
+	return &CheckpointV3{Data: string(data), Checksum: checksum.New(data)}, nil
+}
+
+// decodeCheckpointV3 verifies integrity before allowing any typed payload decoding.
+func decodeCheckpointV3(raw json.RawMessage, state any) (*CheckpointV3, error) {
+	var wire struct {
+		Data     *string            `json:"data"`
+		Checksum *checksum.Checksum `json:"checksum"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return nil, fmt.Errorf("decode v3 envelope: %w", err)
+	}
+	if wire.Data == nil || wire.Checksum == nil {
+		return nil, fmt.Errorf("v3 requires non-null data and checksum fields")
+	}
+	v3 := &CheckpointV3{Data: *wire.Data, Checksum: *wire.Checksum}
+	if err := v3.decode(state); err != nil {
+		return nil, err
+	}
+	return v3, nil
+}
+
+// decode verifies the original payload before decoding it into working state.
+func (v3 *CheckpointV3) decode(state any) error {
+	if err := v3.Checksum.Verify([]byte(v3.Data)); err != nil {
+		return fmt.Errorf("%w: %w", errV3Checksum, err)
+	}
+	if !bytes.HasPrefix(bytes.TrimSpace([]byte(v3.Data)), []byte("{")) {
+		return fmt.Errorf("v3 payload must be a JSON object")
+	}
+	if err := json.Unmarshal([]byte(v3.Data), state); err != nil {
+		return fmt.Errorf("decode v3 payload: %w", err)
+	}
+	return nil
+}
+
+// convertCheckpoint projects JSON-compatible state into an independent versioned schema.
+// Unknown fields are intentionally omitted when projecting into a legacy schema.
+func convertCheckpoint[T any](source any) (T, error) {
+	var target T
+	data, err := json.Marshal(source)
+	if err != nil {
+		return target, fmt.Errorf("serialize checkpoint projection: %w", err)
+	}
+	if err := json.Unmarshal(data, &target); err != nil {
+		return target, fmt.Errorf("decode checkpoint projection: %w", err)
+	}
+	return target, nil
 }
