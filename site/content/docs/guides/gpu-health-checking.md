@@ -29,9 +29,8 @@ surfaces it in the pod status.
 |---|---|---|---|
 | `NVMLDeviceHealthCheck` | `false` | Alpha | v0.4.0 |
 
-`NVMLDeviceHealthCheck` is mutually exclusive with the `PassthroughSupport`
-feature gate.
-Refer to the [feature gate constraints](../reference/feature-gates/#constraints) documentation for more details.
+`NVMLDeviceHealthCheck` can be enabled together with the `PassthroughSupport` feature gate.
+Refer to [Health checking with VFIO passthrough](#health-checking-with-vfio-passthrough) for details.
 
 ## Prerequisites
 
@@ -114,6 +113,20 @@ The driver still queries the recovery action and records it in the log.
 > that list. The built-in list is removed and the argument is now an
 > override.
 
+### Affected devices
+
+NVML reports an XID for either a full GPU or one of its MIG devices.
+An XID for a MIG device taints only that MIG device.
+A full-GPU XID taints the GPU device, for example `gpu-0`, if the driver advertises it.
+
+For a fatal full-GPU XID, the driver also applies the `NoSchedule` taint to all MIG devices on that GPU.
+This also applies when the full GPU itself is not advertised, for example with static MIG.
+Destroying a Dynamic MIG device does not clear the taint.
+XIDs never taint a passthrough device; refer to [Health checking with VFIO passthrough](#health-checking-with-vfio-passthrough).
+
+A non-fatal full-GPU XID taints only the GPU device.
+The driver ignores it if it does not advertise that device.
+
 ## Device health in the pod status
 
 The GPU kubelet plugin also reports the health of its devices to the kubelet
@@ -188,6 +201,30 @@ The `name` field identifies the pod's resource claim and the `resourceID`
 field identifies the allocated device. The `message` field is only populated
 when the `ResourceHealthStatusMessage` kubelet feature gate is enabled, which
 it is by default in Kubernetes v1.36 and later.
+
+## Health checking with VFIO passthrough
+
+When `PassthroughSupport` is also enabled, the driver binds a GPU to the `vfio-pci` driver when it prepares a claim for the GPU's passthrough device, and binds the GPU back to the `nvidia` driver when it unprepares the claim.
+NVML can only monitor a GPU that is bound to the `nvidia` driver.
+
+While a GPU is bound to `vfio-pci`, its passthrough device carries the `gpu.nvidia.com/unmonitored` taint, and the pod status reports the device as `Unknown`.
+When the driver rediscovers the GPU on the `nvidia` driver, it clears the passthrough device's taint.
+The GPU and its passthrough device do not inherit each other's taints.
+
+NVML monitoring can resume before the driver rediscovers the GPU.
+If event registration fails before rediscovery, the GPU can appear healthy without monitoring until the next NVML session.
+If registration fails after rediscovery, only the GPU receives the `gpu.nvidia.com/unmonitored` taint.
+
+XIDs do not taint passthrough devices, so the passthrough device of a GPU with a fatal XID stays allocatable.
+If NVML reports a lost GPU or the driver cannot read the GPU UUID for an XID, the driver applies `gpu.nvidia.com/gpu-lost` to GPU and MIG devices but not to passthrough devices.
+Only XIDs that the monitor resolves to the new GPU entry can taint it.
+
+NVML holds open every GPU that it monitors, and the driver cannot unbind a GPU from the `nvidia` driver while it is open.
+NVML also only finds the GPUs that are bound to the `nvidia` driver when it starts.
+Whenever the driver switches a GPU between the `nvidia` and `vfio-pci` drivers, it therefore pauses NVML monitoring for all GPUs on the node, and resumes it when the switch has returned.
+The pause lasts until the GPU's driver has changed. When a GPU is passed through, it also covers the wait of up to 60 seconds for other processes to close the GPU.
+XID errors that occur on other GPUs during the pause are not detected.
+If a driver switch does not return, monitoring stays paused, and after 30 seconds the pod status reports devices without a recorded fault as `Unknown`.
 
 ## Enabling the feature
 
@@ -291,14 +328,13 @@ driver set, and it does not change the health that the driver reports.
   key do not change it; the taint remains until recovery removes it, so a
   subsequent non-fatal XID cannot downgrade it to `None`. For a key that holds a
   `None` taint, a later event replaces the value and effect.
-- **Mutually exclusive feature gates**: Cannot be used with
-  `PassthroughSupport`.
-- **GPU-wide faults with MIG**: An XID that NVML reports for a whole GPU, rather
-  than for one MIG instance, taints only the full-GPU device (for example,
-  `gpu-0`). MIG devices on that GPU are not tainted, so they stay schedulable
-  and pods using them report `Healthy`. If the full GPU is not advertised as a
-  device, as with static MIG or a GPU with MIG mode enabled that cannot toggle
-  it, such an XID is ignored.
+- **Driver switches by other means**: With `PassthroughSupport`, the driver
+  tracks only the driver switches that it performs. Binding a GPU to another
+  driver by other means while the driver runs is not supported.
+- **MIG-scoped fatal XIDs**: A fatal XID that NVML reports for one MIG device
+  taints only that MIG device, even though the recovery action that makes it
+  fatal applies to the parent GPU. The other devices of that GPU stay
+  schedulable.
 - **Publish failure handling**: If the driver fails to update the `ResourceSlice`
   after a health event (for example, due to a transient API server error), the
   failure is logged but not retried. The `ResourceSlice` may remain stale until

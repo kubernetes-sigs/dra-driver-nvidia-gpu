@@ -510,11 +510,10 @@ func TestValidateFeatureGates(t *testing.T) {
 			description: "should be valid when only DynamicMIG is enabled",
 		},
 		{
-			name:         "PassthroughSupport enabled with NVMLDeviceHealthCheck",
-			fgMap:        map[featuregate.Feature]bool{PassthroughSupport: true, NVMLDeviceHealthCheck: true},
-			expectError:  true,
-			errorMessage: "feature gate PassthroughSupport is currently mutually exclusive with NVMLDeviceHealthCheck",
-			description:  "should fail when both PassthroughSupport and NVMLDeviceHealthCheck are enabled",
+			name:        "PassthroughSupport enabled with NVMLDeviceHealthCheck",
+			fgMap:       map[featuregate.Feature]bool{PassthroughSupport: true, NVMLDeviceHealthCheck: true},
+			expectError: false,
+			description: "should be valid when both PassthroughSupport and NVMLDeviceHealthCheck are enabled",
 		},
 		{
 			name:        "Only PassthroughSupport enabled",

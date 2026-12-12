@@ -58,8 +58,20 @@ type VfioPciManager struct {
 	hostDriverRoot      string
 	nvlib               *deviceLib
 	nvidiaEnabled       bool
+	// healthMonitor is set when NVML health checking is enabled.
+	healthMonitor vfioHealthMonitor
 
 	inflightDriverSwitches map[string]struct{}
+}
+
+// vfioHealthMonitor is the NVML device health monitor, which holds every GPU on
+// the nvidia driver open while it watches it.
+type vfioHealthMonitor interface {
+	// Suspend closes NVML. Call the returned function when the switch returns.
+	Suspend(pciBusID PCIBusID) (resume func(), err error)
+	// DelayResume keeps a closed session from reopening until Resume.
+	DelayResume()
+	Resume()
 }
 
 func NewVfioPciManager(containerDriverRoot string, hostDriverRoot string, nvlib *deviceLib, nvidiaEnabled bool) *VfioPciManager {
@@ -129,6 +141,7 @@ func (vm *VfioPciManager) Configure(ctx context.Context, config *configapi.VfioD
 		return fmt.Errorf("error verifying disabled VFs: %w", err)
 	}
 
+	resumeHealthMonitor := func() {}
 	if driver == nvidiaDriver {
 		// Disable GPU Persistence Mode.
 		err = vm.disableGPUPersistenceMode(info.PciBusID)
@@ -136,9 +149,21 @@ func (vm *VfioPciManager) Configure(ctx context.Context, config *configapi.VfioD
 			return fmt.Errorf("error disabling persistence mode for GPU %q: %w", info.PciBusID, err)
 		}
 
-		// Wait for other GPU clients to evacuate.
+		// The health monitor holds the GPU open through NVML. Release it
+		// before checking for other GPU clients, and keep NVML closed until
+		// the driver change below has returned.
+		if vm.healthMonitor != nil {
+			resumeHealthMonitor, err = vm.healthMonitor.Suspend(info.PciBusID)
+			if err != nil {
+				return err
+			}
+		}
+
+		// NVML monitoring stays paused on all GPUs while we wait for other
+		// clients to release this GPU, even if the Prepare RPC times out.
 		err = vm.WaitForGPUFree(ctx, info)
 		if err != nil {
+			resumeHealthMonitor()
 			return fmt.Errorf("error waiting for GPU %q to be free: %w", info.PciBusID, err)
 		}
 	}
@@ -150,6 +175,10 @@ func (vm *VfioPciManager) Configure(ctx context.Context, config *configapi.VfioD
 	// subsequent Configure/Unconfigure call will not attempt to change the
 	// driver again.
 	err = vm.tryChangeDriverWithTimeout(ctx, driverChangeTimeout, func() error {
+		// Resume health monitoring when the driver change returns, also
+		// after a timeout: until then the kernel may still be unbinding the
+		// GPU from the nvidia driver.
+		defer resumeHealthMonitor()
 		return vm.changeDriver(info.PciBusID, vfioDriver)
 	})
 	if err != nil {
@@ -205,6 +234,18 @@ func (vm *VfioPciManager) Unconfigure(ctx context.Context, info *VfioDeviceInfo)
 	// Do nothing if we dont expect to switch to nvidia driver.
 	if !vm.nvidiaEnabled {
 		return nil
+	}
+
+	// NVML finds GPUs only when it is first initialized in the process, and
+	// the health monitor's session was opened while this GPU was bound to
+	// vfio-pci. Keep that session closed until the GPU is back on nvidia and
+	// set up, so that NVML finds the GPU from here on.
+	if vm.healthMonitor != nil {
+		resume, err := vm.healthMonitor.Suspend(info.PciBusID)
+		if err != nil {
+			return err
+		}
+		defer resume()
 	}
 
 	// Change the GPU driver to nvidia.

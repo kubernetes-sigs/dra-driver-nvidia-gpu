@@ -97,21 +97,21 @@ func TestCanonicalName(t *testing.T) {
 
 func TestUUID(t *testing.T) {
 	t.Run("gpu", func(t *testing.T) {
-		assert.Equal(t, "GPU-abc", AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-abc"}}.UUID())
+		assert.Equal(t, "GPU-abc", (&AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-abc"}}).UUID())
 	})
 	t.Run("mig-static", func(t *testing.T) {
-		assert.Equal(t, "MIG-def", AllocatableDevice{MigStatic: &MigDeviceInfo{UUID: "MIG-def"}}.UUID())
+		assert.Equal(t, "MIG-def", (&AllocatableDevice{MigStatic: &MigDeviceInfo{UUID: "MIG-def"}}).UUID())
 	})
 	t.Run("vfio", func(t *testing.T) {
-		assert.Equal(t, "GPU-vfio", AllocatableDevice{Vfio: &VfioDeviceInfo{UUID: "GPU-vfio"}}.UUID())
+		assert.Equal(t, "GPU-vfio", (&AllocatableDevice{Vfio: &VfioDeviceInfo{UUID: "GPU-vfio"}}).UUID())
 	})
 
 	// MigDynamic has no UUID yet; unknown has no device.
 	t.Run("mig-dynamic panics", func(t *testing.T) {
-		require.Panics(t, func() { _ = AllocatableDevice{MigDynamic: &MigSpec{}}.UUID() })
+		require.Panics(t, func() { _ = (&AllocatableDevice{MigDynamic: &MigSpec{}}).UUID() })
 	})
 	t.Run("unknown panics", func(t *testing.T) {
-		require.Panics(t, func() { _ = AllocatableDevice{}.UUID() })
+		require.Panics(t, func() { _ = (&AllocatableDevice{}).UUID() })
 	})
 }
 
