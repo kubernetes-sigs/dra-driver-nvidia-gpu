@@ -1777,7 +1777,8 @@ func (s *DeviceState) requestedNonAdminDevices(claim *resourceapi.ResourceClaim)
 // groups, since a container receiving the whole claim could not use the others
 // through CUDA. A claim with MIG devices must use a single MPS group. Claims
 // with only full GPUs may still use several MPS groups, which only works if
-// each container references the requests of one group.
+// each container references the requests of one group. A node with Fabric
+// Manager partitioning enabled rejects every MPS claim.
 func (s *DeviceState) validateMpsClaim(claim *resourceapi.ResourceClaim) error {
 	configResultsMap, err := s.getConfigResultsMap(claim.Status.Allocation)
 	if err != nil {
@@ -1813,6 +1814,20 @@ func (s *DeviceState) validateMpsClaim(claim *resourceapi.ResourceClaim) error {
 
 	if mpsGroups == 0 {
 		return nil
+	}
+	// In shared NVSwitch mode (FABRIC_MODE=1), a GPU completes NVLink fabric
+	// registration only after a Fabric Manager partition containing it has been
+	// activated, so GPUs outside every active partition stay In Progress. The
+	// MPS control daemon runs privileged in the driver root, sees every GPU on
+	// the node regardless of CUDA_VISIBLE_DEVICES, and its CUDA initialization
+	// blocks on any GPU that has not registered. Activating the claim's own
+	// partition therefore does not make the daemon ready: it stays blocked for
+	// as long as any other GPU on the node is unregistered. Reject the claim
+	// here, before Prepare activates a partition or starts a daemon.
+
+	// TODO: remove this once MPS no longer blocks on GPUs outside CUDA_VISIBLE_DEVICES.
+	if s.fabricManagerPartitioningEnabled() {
+		return fmt.Errorf("MPS sharing is not supported when Fabric Manager partitioning is enabled (MPS requests: %v)", sortedUnique(mpsRequests))
 	}
 	if len(dynMigRequests) > 0 {
 		return fmt.Errorf("MPS sharing is not supported for dynamic MIG devices (requests: %v)", sortedUnique(dynMigRequests))
