@@ -19,6 +19,9 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,6 +32,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	drametrics "sigs.k8s.io/dra-driver-nvidia-gpu/pkg/metrics"
 )
 
 type mockNVMLDevice struct {
@@ -891,4 +896,54 @@ func TestNvmlDeviceHealthMonitor_Heartbeat(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return time.Since(m.LastHeartbeat()) < time.Minute
 	}, 5*time.Second, time.Millisecond, "a wait that times out normally advances the heartbeat")
+}
+
+func scrapeDriverMetrics(t *testing.T) string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	drametrics.NewLegacyPrometheusHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	return rec.Body.String()
+}
+
+func taintedDevicesSeries(node, key string, effect resourceapi.DeviceTaintEffect, value string) string {
+	return `nvidia_dra_tainted_devices{driver="` + DriverName + `",effect="` + string(effect) +
+		`",node="` + node + `",taint_key="` + key + `"} ` + value
+}
+
+func TestSyncTaintedDevicesGauge(t *testing.T) {
+	gpu0 := &AllocatableDevice{Gpu: &GpuInfo{}}
+	gpu1 := &AllocatableDevice{Gpu: &GpuInfo{}}
+	state := &DeviceState{
+		perGPUAllocatable: &PerGPUAllocatableDevices{
+			allocatablesMap: map[PCIBusID]AllocatableDevices{
+				"0000:01:00.0": {"gpu-0": gpu0},
+				"0000:02:00.0": {"gpu-1": gpu1},
+			},
+		},
+	}
+	// Wire the gauge to the taint-change hook the same way NewDriver does.
+	state.onTaintsChanged = func() { state.syncTaintedDevicesGauge("node-1") }
+
+	// Before any taint, every known series is exposed with value 0.
+	state.syncTaintedDevicesGauge("node-1")
+	body := scrapeDriverMetrics(t)
+	assert.Len(t, knownTaintSeries(), 9)
+	for _, s := range knownTaintSeries() {
+		assert.Contains(t, body, taintedDevicesSeries("node-1", s.Key, resourceapi.DeviceTaintEffect(s.Effect), "0"))
+	}
+
+	// Two GPUs get an XID taint; gpu0 additionally gets a GPU-lost taint, so it
+	// carries two taints and is counted once per taint key.
+	xid := &resourceapi.DeviceTaint{Key: TaintKeyXID, Value: "79", Effect: resourceapi.DeviceTaintEffectNoSchedule}
+	lost := &resourceapi.DeviceTaint{Key: TaintKeyGPULost, Effect: resourceapi.DeviceTaintEffectNoExecute}
+	require.True(t, state.AddDeviceTaint(gpu0, xid))
+	require.True(t, state.AddDeviceTaint(gpu1, xid))
+	require.True(t, state.AddDeviceTaint(gpu0, lost))
+
+	body = scrapeDriverMetrics(t)
+	assert.Contains(t, body, taintedDevicesSeries("node-1", TaintKeyXID, resourceapi.DeviceTaintEffectNoSchedule, "2"))
+	assert.Contains(t, body, taintedDevicesSeries("node-1", TaintKeyGPULost, resourceapi.DeviceTaintEffectNoExecute, "1"))
+	assert.Contains(t, body, taintedDevicesSeries("node-1", TaintKeyUnmonitored, resourceapi.DeviceTaintEffectNone, "0"))
+	assert.False(t, strings.Contains(body, taintedDevicesSeries("node-1", TaintKeyXID, resourceapi.DeviceTaintEffectNoSchedule, "3")))
 }

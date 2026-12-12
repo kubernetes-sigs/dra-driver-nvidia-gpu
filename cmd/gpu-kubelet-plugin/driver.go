@@ -139,8 +139,14 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 		useSplitResourceSlices: useSplitSlices,
 		healthReportInterval:   defaultDeviceHealthReportInterval,
 	}
-	// Any taint change, wherever it originates, wakes the health watchers.
-	state.onTaintsChanged = driver.notifyHealthWatchers
+	// Any taint change, wherever it originates, refreshes the tainted-devices
+	// gauge and wakes the health watchers.
+	state.onTaintsChanged = func() {
+		state.syncTaintedDevicesGauge(config.flags.nodeName)
+		driver.notifyHealthWatchers()
+	}
+	// Expose zero-valued series at startup so dashboards see 0, not "no data".
+	state.syncTaintedDevicesGauge(config.flags.nodeName)
 
 	// Register NVML events before kubeletplugin.Start exposes Prepare/Unprepare.
 	// On plugin restart, previously prepared devices and their workloads can remain
