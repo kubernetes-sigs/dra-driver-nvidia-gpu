@@ -36,7 +36,7 @@ The Helm chart deploys five binaries. Use these paths to find the owner of runti
 | `cmd/compute-domain-kubelet-plugin/` | Per-node ComputeDomain DRA plugin. Start at `main.go`, `driver.go`, and `device_state.go`; use `computedomain.go` for domain readiness/state, `cdi.go` for IMEX device injection, and `checkpoint*.go` for persisted preparation state. |
 | `cmd/compute-domain-controller/` | Cluster controller for `ComputeDomain` lifecycle. Start at `controller.go` and `computedomain.go`; resource-specific managers in `daemonset.go`, `resourceclaimtemplate.go`, `node.go`, `cdclique.go`, and `cdstatus.go` own reconciliation, generated objects, cleanup, and status. |
 | `cmd/compute-domain-daemon/` | Per-ComputeDomain node daemon that runs and supervises `nvidia-imex` and publishes peer/readiness information. Start at `main.go`, `controller.go`, and `process.go`; then inspect `cdclique.go` or `cdstatus.go`, `dnsnames.go`, and `podmanager.go`. |
-| `cmd/webhook/` | Optional validating admission webhook for opaque configurations on `ResourceClaim` and `ResourceClaimTemplate` objects. Start at `main.go`; validation dispatch and Kubernetes API-version conversion live in `resource.go`. |
+| `cmd/webhook/` | Optional validating admission webhook for opaque configurations on `ResourceClaim` and `ResourceClaimTemplate` objects. Start with `admitResourceClaimParameters` in `main.go` for validation dispatch. See `resource.go` for resource extraction and Kubernetes API-version conversion. |
 
 Keep these relationships explicit when explaining how components fit:
 
