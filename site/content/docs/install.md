@@ -67,9 +67,14 @@ dra-driver-nvidia-gpu-controller-7fb7956988-4kv59  1/1     Running   0          
 dra-driver-nvidia-gpu-kubelet-plugin-5qhc7         2/2     Running   0          1m
 ```
 
-The `controller` pod runs the ComputeDomain controller (1 container). The `kubelet-plugin` pod runs two containers, one for GPU resources (`gpus`) and one for ComputeDomain resources (`compute-domains`), so it shows `2/2` when both are enabled. One `kubelet-plugin` pod appears per GPU node.
+The `controller` pod runs the ComputeDomain controller. A `kubelet-plugin` pod runs on each GPU node.
+The expected `READY` counts depend on which features you enabled.
 
-If you installed with `--set resources.computeDomains.enabled=false`, the `controller` pod will not be present and the `kubelet-plugin` pod will show `1/1`. The same is true if you disabled GPU allocation during install.
+| Enabled features | `controller` pod | `kubelet-plugin` pod |
+|---|---|---|
+| GPU allocation and ComputeDomains | `1/1` (`compute-domain`) | `2/2` (`compute-domains` and `gpus`) |
+| GPU allocation only | Absent | `1/1` (`gpus`) |
+| ComputeDomains only | `1/1` (`compute-domain`) | `1/1` (`compute-domains`) |
 
 2. Confirm the DeviceClasses were registered:
 
@@ -116,12 +121,21 @@ When GPU allocation support is enabled, each GPU node should appear with `gpu.nv
 When ComputeDomain support is enabled, each GPU node should also appear with `compute-domain.nvidia.com` slices listing
 its available IMEX daemon and channel devices.
 
-If no slices appear, the kubelet plugin is not communicating with the API server.
-Check that the driver pods are running and your GPUs are in a healthy state.
+If a node is missing its expected slices, check that its driver pod is ready and that its GPUs are healthy.
+List the kubelet plugin pods alongside their node names.
 
 ```bash
-kubectl logs dra-driver-nvidia-gpu-kubelet-plugin-<hash> -n dra-driver-nvidia-gpu
+kubectl get pods -n dra-driver-nvidia-gpu \
+  -l dra-driver-nvidia-gpu-component=kubelet-plugin -o wide
 ```
+
+Replace `POD_NAME` with the kubelet plugin pod name on the affected node to read logs from all enabled containers.
+
+```bash
+kubectl logs -n dra-driver-nvidia-gpu POD_NAME --all-containers=true --prefix=true
+```
+
+To inspect a single plugin, replace `--all-containers=true` with `-c gpus` for GPU allocation or `-c compute-domains` for ComputeDomains.
 
 For additional help, consider filing an [issue in the DRA Driver repository](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/issues).
 
