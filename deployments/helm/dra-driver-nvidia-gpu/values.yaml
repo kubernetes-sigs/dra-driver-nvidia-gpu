@@ -339,7 +339,8 @@ kubeletPlugin:
   kubeletPluginsDirectoryPath: /var/lib/kubelet/plugins
   containers:
     init:
-      securityContext: {}
+      securityContext:
+        privileged: true
       resources: {}
     computeDomains:
       env: []
