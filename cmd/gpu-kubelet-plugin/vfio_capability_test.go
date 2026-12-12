@@ -126,17 +126,19 @@ func TestVfioUnavailableResourceGeneration(t *testing.T) {
 					require.Empty(t, state.perGPUAllocatable.GetAllDevices().GetVfioDevices())
 					resources := (&driver{state: state, useSplitResourceSlices: split}).GenerateDriverResources("test-node")
 					slices := resources.Pools["test-node"].Slices
-					expectedSlices := 1
+					// One more slice for the admin device.
+					expectedSlices := 2
 					if split {
-						expectedSlices = 2
+						expectedSlices = 3
 					}
 					require.Len(t, slices, expectedSlices)
 					var devices []resourceapi.Device
 					for _, slice := range slices {
 						devices = append(devices, slice.Devices...)
 					}
-					require.Len(t, devices, 1)
+					require.Len(t, devices, 2)
 					require.Equal(t, GpuDeviceType, *devices[0].Attributes["type"].StringValue)
+					require.Equal(t, AdminDeviceName, devices[1].Name)
 				})
 			}
 		}

@@ -137,6 +137,8 @@ func TestValidateClaimCDIDeviceNodes(t *testing.T) {
 		{name: "static MIG", deviceName: "mig-static", expectedCDICalls: 1},
 		{name: "dynamic MIG", deviceName: "mig-dynamic", expectedCDICalls: 1},
 		{name: "VFIO", deviceName: "vfio-0"},
+		// The admin device does not need the host device nodes.
+		{name: "admin device", deviceName: AdminDeviceName},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -318,7 +320,7 @@ func TestCreateClaimSpecFileRejectsMismatchedGPUDeviceMinor(t *testing.T) {
 		}},
 	}}
 
-	err := handler.CreateClaimSpecFile("claim", preparedDevices, nil)
+	err := handler.CreateClaimSpecFile("claim", preparedDevices, nil, false)
 	require.ErrorContains(t, err, "expected device node /dev/nvidia0")
 	require.Equal(t, 2, fake.deviceSpecCalls)
 }
@@ -350,7 +352,7 @@ func TestCreateClaimSpecFileMergesClaimContainerEdits(t *testing.T) {
 	}}
 	ipcInfo := &LocalIPCInfo{HostPath: t.TempDir(), ContainerPath: localIPCContainerPath}
 
-	err := handler.CreateClaimSpecFile("claim", preparedDevices, ipcInfo.GetCDIContainerEdits())
+	err := handler.CreateClaimSpecFile("claim", preparedDevices, ipcInfo.GetCDIContainerEdits(), false)
 	require.NoError(t, err)
 
 	specName := cdiapi.GenerateTransientSpecName(cdiVendor, cdiClaimClass, "claim")

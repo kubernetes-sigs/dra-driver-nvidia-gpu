@@ -166,10 +166,11 @@ kubectl get deviceclass
 Example output:
 
 ```
-NAME                  AGE
-gpu.nvidia.com        25s
-mig.nvidia.com        25s
-vfio.gpu.nvidia.com   25s
+NAME                   AGE
+admin.gpu.nvidia.com   25s
+gpu.nvidia.com         25s
+mig.nvidia.com         25s
+vfio.gpu.nvidia.com    25s
 ```
 
 ```bash
