@@ -1311,6 +1311,80 @@ func TestDestroyUnknownMIGDevicesIgnoresOtherDrivers(t *testing.T) {
 	}
 }
 
+// Startup garbage collection must also reach a GI left without a CI (and so
+// without a MIG device handle), e.g. after the plugin crashed between GI and
+// CI creation.
+func TestDestroyUnknownMIGDevicesGPUInstanceWithoutComputeInstance(t *testing.T) {
+	enableDynamicMIGForTest(t)
+
+	const live = "gpu-0-mig-1g5gb-19-2"
+
+	tests := map[string]struct {
+		hasCI       bool
+		checkpoint  *Checkpoint
+		wantDestroy bool
+	}{
+		"orphan GI with no CI and an empty checkpoint is destroyed": {
+			checkpoint:  &Checkpoint{V2: &CheckpointV2{PreparedClaims: PreparedClaimsByUID{}}},
+			wantDestroy: true,
+		},
+		"GI with a CI held by a completed claim is kept": {
+			hasCI: true,
+			checkpoint: &Checkpoint{V2: &CheckpointV2{PreparedClaims: PreparedClaimsByUID{
+				"completed": {
+					CheckpointState: ClaimCheckpointStatePrepareCompleted,
+					Status: resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{Results: []resourceapi.DeviceRequestAllocationResult{
+							{Driver: DriverName, Device: live},
+						}},
+					}},
+				},
+			}}},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			var events []string
+			gi := &fakeNVMLGpuInstance{
+				info:                  nvml.GpuInstanceInfo{Id: 3, ProfileId: 19, Placement: nvml.GpuInstancePlacement{Start: 2, Size: 1}},
+				ciProfile:             nvml.ComputeInstanceProfileInfo{Id: 7},
+				getComputeInstanceRet: nvml.ERROR_NOT_FOUND,
+				events:                &events,
+			}
+			gpu := &fakeNVMLGPU{
+				gi:        gi,
+				giProfile: nvml.GpuInstanceProfileInfo{Id: 19},
+				events:    &events,
+			}
+			if tc.hasCI {
+				ci := &fakeNVMLComputeInstance{info: nvml.ComputeInstanceInfo{Id: 4, ProfileId: 7}, events: &events}
+				gi.ci = ci
+				gi.getComputeInstanceRet = nvml.SUCCESS
+				gi.computeInstances = map[uint32][]nvml.ComputeInstance{7: {ci}}
+				gpu.migDevice = &fakeNVMLMigDevice{giID: 3, ciID: 4, uuid: "MIG-0"}
+			}
+			parent := &GpuInfo{UUID: "GPU-0", migEnabled: true, migProfiles: []*MigProfileInfo{{profile: testMigProfile()}}}
+
+			state := newCleanupTestDeviceState(t, tc.checkpoint)
+			state.nvdevlib = &deviceLib{
+				Interface:       fakeNVMLDeviceLib{device: fakeNVDevice{uuid: parent.UUID, migEnabled: true}},
+				nvmllib:         &mockNVMLLibrary{},
+				gpuInfosByUUID:  map[string]*GpuInfo{parent.UUID: parent},
+				devhandleByUUID: map[string]nvml.Device{parent.UUID: gpu},
+			}
+
+			state.DestroyUnknownMIGDevices(t.Context())
+
+			if tc.wantDestroy {
+				require.Contains(t, events, "destroy-gi")
+			} else {
+				require.Empty(t, events)
+			}
+		})
+	}
+}
+
 // A completed claim whose allocation is missing from the checkpoint still
 // holds whatever it was prepared with, so nothing may be torn down on its
 // behalf until that can be told apart from holding nothing.
