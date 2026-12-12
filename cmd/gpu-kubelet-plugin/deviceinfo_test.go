@@ -29,6 +29,7 @@ import (
 func newTestGpuInfo(numaNodeAttr *deviceattribute.DeviceAttribute) *GpuInfo {
 	return &GpuInfo{
 		UUID:                  "GPU-test",
+		index:                 0,
 		minor:                 0,
 		productName:           "NVIDIA Test GPU",
 		brand:                 "NVIDIA",
@@ -37,6 +38,48 @@ func newTestGpuInfo(numaNodeAttr *deviceattribute.DeviceAttribute) *GpuInfo {
 		driverVersion:         "580.0.0",
 		cudaDriverVersion:     "13.0",
 		numaNodeAttr:          numaNodeAttr,
+		pciBusID:              "0000:01:00.0",
+		pciBusIDAttr: &deviceattribute.DeviceAttribute{
+			Name: deviceattribute.StandardDeviceAttributePCIBusID,
+			Value: resourceapi.DeviceAttribute{
+				StringValue: ptr.To("0000:01:00.0"),
+			},
+		},
+	}
+}
+
+func newTestVfioDeviceInfo(parent *GpuInfo, numaNodeAttr *deviceattribute.DeviceAttribute) *VfioDeviceInfo {
+	if parent == nil {
+		return &VfioDeviceInfo{
+			UUID:                   "VFIO-test",
+			deviceID:               "0x1234",
+			vendorID:               "0x10de",
+			index:                  0,
+			productName:            "NVIDIA Test GPU",
+			addressableMemoryBytes: 1024,
+			numaNodeAttr:           numaNodeAttr,
+			PciBusID:               "0000:01:00.0",
+			pciBusIDAttr: &deviceattribute.DeviceAttribute{
+				Name: deviceattribute.StandardDeviceAttributePCIBusID,
+				Value: resourceapi.DeviceAttribute{
+					StringValue: ptr.To("0000:01:00.0"),
+				},
+			},
+		}
+	}
+
+	return &VfioDeviceInfo{
+		parent:                 parent,
+		UUID:                   "VFIO-test",
+		deviceID:               "0x1234",
+		vendorID:               "0x10de",
+		index:                  parent.index,
+		productName:            "NVIDIA Test GPU",
+		addressableMemoryBytes: 1024,
+		numaNodeAttr:           parent.numaNodeAttr,
+		PciBusID:               parent.pciBusID,
+		pciBusIDAttr:           parent.pciBusIDAttr,
+		pcieRootAttr:           parent.pcieRootAttr,
 	}
 }
 
@@ -95,32 +138,24 @@ func TestCommonMigAttributesIncludeStandardNumaNode(t *testing.T) {
 }
 
 func TestVfioDeviceIncludesStandardNumaNode(t *testing.T) {
-	vfio := &VfioDeviceInfo{
-		UUID:                   "vfio-test",
-		deviceID:               "0x1234",
-		vendorID:               "0x10de",
-		index:                  0,
-		productName:            "NVIDIA Test GPU",
-		numaNodeAttr:           newScalarNumaNodeAttribute(3),
-		addressableMemoryBytes: 1024,
-	}
+	vfio := newTestVfioDeviceInfo(nil, newScalarNumaNodeAttribute(3))
 
-	requireNumaNodeAttribute(t, vfio.GetDevice().Attributes, 3)
+	requireNumaNodeAttribute(t, vfio.Attributes(), 3)
 }
 
 func TestGpuInfoCanonicalName(t *testing.T) {
 	tests := map[string]struct {
-		minor int
+		index int
 		want  DeviceName
 	}{
-		"minor zero":      {minor: 0, want: "gpu-0"},
-		"single digit":    {minor: 7, want: "gpu-7"},
-		"multiple digits": {minor: 42, want: "gpu-42"},
+		"minor zero":      {index: 0, want: "gpu-0"},
+		"single digit":    {index: 7, want: "gpu-7"},
+		"multiple digits": {index: 42, want: "gpu-42"},
 	}
 
 	for description, tc := range tests {
 		t.Run(description, func(t *testing.T) {
-			gpu := &GpuInfo{minor: tc.minor}
+			gpu := &GpuInfo{index: tc.index}
 			require.Equal(t, tc.want, gpu.CanonicalName())
 		})
 	}
@@ -129,7 +164,7 @@ func TestGpuInfoCanonicalName(t *testing.T) {
 func TestGpuInfoString(t *testing.T) {
 	// String() is used in log messages and combines the canonical name (for
 	// recognizability) with the UUID (for precision).
-	gpu := &GpuInfo{minor: 3, UUID: "GPU-abc123"}
+	gpu := &GpuInfo{index: 3, UUID: "GPU-abc123"}
 	require.Equal(t, "gpu-3-GPU-abc123", gpu.String())
 }
 
@@ -152,12 +187,14 @@ func TestVfioDeviceInfoCanonicalName(t *testing.T) {
 
 func TestMigDeviceInfoSpecTuple(t *testing.T) {
 	mig := &MigDeviceInfo{
+		parent:         &GpuInfo{index: 2},
 		ParentMinor:    2,
 		GiProfileID:    19,
 		PlacementStart: 4,
 	}
 
 	require.Equal(t, &MigSpecTuple{
+		ParentIndex:    2,
 		ParentMinor:    2,
 		ProfileID:      19,
 		PlacementStart: 4,

@@ -42,8 +42,9 @@ import (
 )
 
 const (
-	DriverName                         = "gpu.nvidia.com"
-	DriverPluginCheckpointFileBasename = "checkpoint.json"
+	DriverName                              = "gpu.nvidia.com"
+	DriverPluginCheckpointFileBasename      = "checkpoint.json"
+	DriverPluginSliceCheckpointFileBasename = "slice_checkpoint.json"
 )
 
 type Flags struct {

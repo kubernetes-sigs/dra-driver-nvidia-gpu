@@ -19,9 +19,7 @@ package main
 import (
 	"context"
 	"fmt"
-	"maps"
 	"path/filepath"
-	"slices"
 	"sync"
 	"time"
 
@@ -85,6 +83,14 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 	}
 
 	useSplitSlices := false
+	if featuregates.Enabled(featuregates.DynamicMIG) || featuregates.Enabled(featuregates.PassthroughSupport) {
+		// Read Kubernetes API server version to determine which ResourceSlice
+		// model to use.
+		useSplitSlices, err = shouldUseSplitResourceSlices(config.clientsets.Core)
+		if err != nil {
+			return nil, fmt.Errorf("failed to determine ResourceSlice model: %w", err)
+		}
+	}
 
 	if featuregates.Enabled(featuregates.DynamicMIG) {
 		if !state.IsMigCapable() {
@@ -119,14 +125,6 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 			// scheduler state is equivalent. TODO: review if this logic is correct;
 			// or if it potentially is too invasive for certain edge cases.
 			state.DestroyUnknownMIGDevices(ctx)
-
-			// Read Kubernetes API server version to determine which ResourceSlice
-			// model to use.
-			var err error
-			useSplitSlices, err = shouldUseSplitResourceSlices(config.clientsets.Core)
-			if err != nil {
-				return nil, fmt.Errorf("failed to determine ResourceSlice model: %w", err)
-			}
 		}
 	}
 
@@ -228,54 +226,38 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 
 // GenerateDriverResources() returns the set of DRA ResourceSlices announced by
 // this DRA driver to the system, using the Partitionable Devices paradigm.
-func (d *driver) GenerateDriverResources(nodeName string) resourceslice.DriverResources {
-	if d.useSplitResourceSlices {
-		return d.generateSplitResourceSlices(nodeName)
+func (d *driver) GenerateDriverResources(ctx context.Context, nodeName string) resourceslice.DriverResources {
+	var checkpointedSlices map[string]resourceslice.Slice
+	if featuregates.Enabled(featuregates.PassthroughSupport) {
+		cp, err := d.state.getSliceCheckpoint(ctx)
+		if err != nil {
+			klog.Warningf("failed to get slice checkpoint: %v", err)
+		} else {
+			checkpointedSlices = cp.V1.SliceByPCIBusID
+		}
 	}
-	return d.generateCombinedResourceSlices(nodeName)
+	if d.useSplitResourceSlices {
+		return d.generateSplitResourceSlices(nodeName, checkpointedSlices)
+	}
+	return d.generateCombinedResourceSlices(nodeName, checkpointedSlices)
 }
 
 // generateSplitResourceSlices generates ResourceSlices for DynamicMIG for k8s 1.35+.
 // Creates G+1 resource slices for G physical GPUs:
 // - One slice with all SharedCounters (one counter set per GPU).
 // - For each GPU, one slice with devices only (full GPU + MIG partitions).
-func (d *driver) generateSplitResourceSlices(nodeName string) resourceslice.DriverResources {
+func (d *driver) generateSplitResourceSlices(nodeName string, checkpointedSlices map[string]resourceslice.Slice) resourceslice.DriverResources {
 	var gpuslices []resourceslice.Slice
 	var allCounterSets []resourceapi.CounterSet
 
 	// Iterate through `perGPUAllocatable` map in predictable order
-	for _, pciBusID := range slices.Sorted(maps.Keys(d.state.perGPUAllocatable.allocatablesMap)) {
-		allocatable := d.state.perGPUAllocatable.allocatablesMap[pciBusID]
-		var deviceSlice resourceslice.Slice
-		var gpuInfo *GpuInfo
-
-		// Stable sort order by devicename
-		for _, devname := range slices.Sorted(maps.Keys(allocatable)) {
-			device := allocatable[devname]
-			klog.V(4).Infof("About to announce device %s", devname)
-
-			// Remember this GPU so we can emit exactly one shared counter
-			// set for it below. MIG partitions reference the parent GPU's
-			// counter set by name, so the counter set must be emitted even
-			// when the full GPU itself is not announced (e.g. on Ampere
-			// with MIG mode enabled, where MIG cannot be toggled without a
-			// GPU reset and so only MIG partitions are allocatable).
-			if gpuInfo == nil {
-				switch {
-				case device.Gpu != nil:
-					gpuInfo = device.Gpu
-				case device.MigDynamic != nil:
-					gpuInfo = device.MigDynamic.Parent
-				}
-			}
-
-			// Add device/partition to the device-only slice for this GPU.
-			deviceSlice.Devices = append(deviceSlice.Devices, device.PartGetDevice(d.state.config))
+	for _, pciBusID := range d.state.perGPUAllocatable.GetPCIBusIDs() {
+		gpuSlice := d.state.generateSliceForGPU(checkpointedSlices, pciBusID)
+		allCounterSets = append(allCounterSets, gpuSlice.SharedCounters...)
+		splitSlice := resourceslice.Slice{
+			Devices: gpuSlice.Devices,
 		}
-		if gpuInfo != nil {
-			allCounterSets = append(allCounterSets, gpuInfo.PartSharedCounterSets()...)
-		}
-		gpuslices = append(gpuslices, deviceSlice)
+		gpuslices = append(gpuslices, splitSlice)
 	}
 
 	sharedCountersSlice := resourceslice.Slice{
@@ -295,49 +277,14 @@ func (d *driver) generateSplitResourceSlices(nodeName string) resourceslice.Driv
 // generateCombinedResourceSlices generates ResourceSlices for DynamicMIG for k8s 1.34.
 // Creates G resource slices for G physical GPUs, each containing both,
 // SharedCounters and Devices.
-func (d *driver) generateCombinedResourceSlices(nodeName string) resourceslice.DriverResources {
+func (d *driver) generateCombinedResourceSlices(nodeName string, checkpointedSlices map[string]resourceslice.Slice) resourceslice.DriverResources {
 	var gpuslices []resourceslice.Slice
 
 	// Iterate through `perGPUAllocatable` map in predictable order so that the
 	// slices get published in predictable order.
-	for _, pciBusID := range slices.Sorted(maps.Keys(d.state.perGPUAllocatable.allocatablesMap)) {
-		allocatable := d.state.perGPUAllocatable.allocatablesMap[pciBusID]
-		var slice resourceslice.Slice
-		var gpuInfo *GpuInfo
-
-		// Stable sort order by devicename -- makes the order of devices
-		// presented in a resource slice reproducible. Good for debuggability /
-		// readability, and leads to a minimal slice diff during kubelet plugin
-		// restart (the slice diff is logged).
-		for _, devname := range slices.Sorted(maps.Keys(allocatable)) {
-			device := allocatable[devname]
-			klog.V(4).Infof("About to announce device %s", devname)
-
-			// Remember this GPU so we can emit exactly one shared counter
-			// set for it below. MIG partitions reference the parent GPU's
-			// counter set by name, so the counter set must be emitted even
-			// when the full GPU itself is not announced (e.g. on Ampere
-			// with MIG mode enabled, where MIG cannot be toggled without a
-			// GPU reset and so only MIG partitions are allocatable).
-			if gpuInfo == nil {
-				switch {
-				case device.Gpu != nil:
-					gpuInfo = device.Gpu
-				case device.MigDynamic != nil:
-					gpuInfo = device.MigDynamic.Parent
-				}
-			}
-
-			// Add all allocatable devices for this physical GPU to this slice.
-			// This includes not-yet-manifested MIG devices, and the physical
-			// GPU itself.
-			slice.Devices = append(slice.Devices, device.PartGetDevice(d.state.config))
-		}
-
-		if gpuInfo != nil {
-			slice.SharedCounters = gpuInfo.PartSharedCounterSets()
-		}
-		gpuslices = append(gpuslices, slice)
+	for _, pciBusID := range d.state.perGPUAllocatable.GetPCIBusIDs() {
+		gpuSlice := d.state.generateSliceForGPU(checkpointedSlices, pciBusID)
+		gpuslices = append(gpuslices, gpuSlice)
 	}
 
 	return resourceslice.DriverResources{
@@ -450,16 +397,6 @@ func (d *driver) nodePrepareResource(ctx context.Context, claim *resourceapi.Res
 		}
 	}
 
-	if featuregates.Enabled(featuregates.PassthroughSupport) {
-		// Re-advertise updated resourceslice after preparing devices.
-		if err = d.publishResources(ctx, d.state.config); err != nil {
-			drametrics.IncNodePrepareError(DriverName, "publish_resources")
-			return kubeletplugin.PrepareResult{
-				Err: fmt.Errorf("failed to publish resources after preparing claim %s: %w", cs, err),
-			}
-		}
-	}
-
 	klog.V(1).Infof("Returning newly prepared devices for claim '%s': %v", cs, devs)
 	drametrics.ObserveRequest(DriverName, "prepare", time.Since(t0))
 	return kubeletplugin.PrepareResult{Devices: devs}
@@ -506,7 +443,7 @@ func (d *driver) nodeUnprepareResource(ctx context.Context, claimRef kubeletplug
 
 func (d *driver) publishResources(ctx context.Context, config *Config) error {
 
-	if featuregates.Enabled(featuregates.DynamicMIG) {
+	if featuregates.Enabled(featuregates.DynamicMIG) || featuregates.Enabled(featuregates.PassthroughSupport) {
 		// From KEP 4815: "we will add client-side validation in the
 		// ResourceSlice controller helper, so that any errors in the
 		// ResourceSlices will be caught before they even are applied to the
@@ -514,9 +451,9 @@ func (d *driver) publishResources(ctx context.Context, config *Config) error {
 		//
 		// TODO: implement error handler for bad slices:
 		// https://github.com/kubernetes/kubernetes/commit/a171795e313ee9f407fef4897c1a1e2052120991
-		klog.V(4).Infof("featuregates.DynamicMIG enabled: construct ResourceSlice objects according to KEP 4815 (partitionable devices)")
+		klog.V(4).Infof("construct ResourceSlice objects according to KEP 4815 (partitionable devices)")
 		d.state.RLockTaints()
-		resources := d.GenerateDriverResources(config.flags.nodeName)
+		resources := d.GenerateDriverResources(ctx, config.flags.nodeName)
 		d.state.RUnlockTaints()
 		if err := d.pluginhelper.PublishResources(ctx, resources); err != nil {
 			return err
@@ -527,11 +464,10 @@ func (d *driver) publishResources(ctx context.Context, config *Config) error {
 	// Enumerate the set of GPU, MIG and VFIO devices and publish them
 	var resourceSlice resourceslice.Slice
 	d.state.RLockTaints()
-	for _, devices := range d.state.perGPUAllocatable.allocatablesMap {
-		for _, device := range devices {
-			klog.V(4).Infof("About to announce device %s", device.GetDevice(config).Name)
-			resourceSlice.Devices = append(resourceSlice.Devices, device.GetDevice(config))
-		}
+	devices := d.state.perGPUAllocatable.GetAllDevices()
+	for _, device := range devices {
+		klog.V(4).Infof("About to announce device %s", device.GetDevice(config).Name)
+		resourceSlice.Devices = append(resourceSlice.Devices, device.GetDevice(config))
 	}
 	d.state.RUnlockTaints()
 

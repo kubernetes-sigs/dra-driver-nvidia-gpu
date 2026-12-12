@@ -18,6 +18,8 @@ package main
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/Masterminds/semver/v3"
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -33,6 +35,7 @@ import (
 // Represents a specific, full, physical GPU device.
 type GpuInfo struct {
 	UUID                  string `json:"uuid"`
+	index                 int
 	minor                 int
 	migCapable            bool
 	migEnabled            bool
@@ -65,6 +68,34 @@ type GpuInfo struct {
 	// includes this GPU. Used to publish the `partition1`/`partition2`/
 	// `partition4`/`partition8` device attributes.
 	partitionsBySize map[int]int
+}
+
+type GpuSpecTuple struct {
+	Index int `json:"index"`
+}
+
+func NewGpuSpecTupleFromCanonicalName(name DeviceName) (*GpuSpecTuple, error) {
+	parts := strings.Split(name, "-")
+	if len(parts) != 2 {
+		return nil, fmt.Errorf("invalid gpu name %q", name)
+	}
+	if parts[0] != "gpu" {
+		return nil, fmt.Errorf("invalid gpu name %q", name)
+	}
+
+	index, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return nil, fmt.Errorf("invalid index %q", parts[1])
+	}
+	gst := &GpuSpecTuple{
+		Index: index,
+	}
+	return gst, nil
+}
+
+type GpuLiveTuple struct {
+	UUID  string `json:"uuid"`
+	Minor *int   `json:"minor,omitempty"`
 }
 
 // Represents a specific (concrete, incarnated, created) MIG device. Annotated
@@ -114,12 +145,42 @@ type VfioDeviceInfo struct {
 	vfioModule             string
 }
 
+type VfioSpecTuple struct {
+	Index int `json:"index"`
+}
+
+// NewVfioSpecTupleFromCanonicalName returns a VfioSpecTuple from a canonical name.
+// Format: gpu-vfio-<index>.
+// The index is the only parseable field from the canonical name and it is linked
+// to the PCI Bus ID of the device.
+func NewVfioSpecTupleFromCanonicalName(name DeviceName) (*VfioSpecTuple, error) {
+	parts := strings.Split(name, "-")
+	if len(parts) != 3 || parts[0] != "gpu" || parts[1] != "vfio" {
+		return nil, fmt.Errorf("invalid vfio name %q", name)
+	}
+
+	index, err := strconv.Atoi(parts[2])
+	if err != nil {
+		return nil, fmt.Errorf("invalid index %q", parts[1])
+	}
+
+	vst := &VfioSpecTuple{
+		Index: index,
+	}
+	return vst, nil
+}
+
+type VfioLiveTuple struct {
+	UUID     string `json:"uuid"`
+	PciBusID string `json:"pciBusID,omitempty"`
+}
+
 // CanonicalName returns the nameused for device announcement (in ResourceSlice
 // objects). There is quite a bit of history to using the minor number for
 // device announcement. Some context can be found at
 // https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/issues/563#issuecomment-3345631087.
 func (d *GpuInfo) CanonicalName() DeviceName {
-	return fmt.Sprintf("gpu-%d", d.minor)
+	return fmt.Sprintf("gpu-%d", d.index)
 }
 
 // String returns both the GPU minor for easy recognizability, but also the
@@ -128,8 +189,16 @@ func (d *GpuInfo) String() string {
 	return fmt.Sprintf("%s-%s", d.CanonicalName(), d.UUID)
 }
 
+func (d *GpuInfo) LiveTuple() *GpuLiveTuple {
+	return &GpuLiveTuple{
+		UUID:  d.UUID,
+		Minor: &d.minor,
+	}
+}
+
 func (m *MigDeviceInfo) SpecTuple() *MigSpecTuple {
 	return &MigSpecTuple{
+		ParentIndex:    m.parent.index,
 		ParentMinor:    m.ParentMinor,
 		ProfileID:      m.GiProfileID,
 		PlacementStart: m.PlacementStart,
@@ -155,6 +224,13 @@ func (d *MigDeviceInfo) CanonicalName() string {
 
 func (d *VfioDeviceInfo) CanonicalName() string {
 	return fmt.Sprintf("gpu-vfio-%d", d.index)
+}
+
+func (d *VfioDeviceInfo) LiveTuple() *VfioLiveTuple {
+	return &VfioLiveTuple{
+		UUID:     d.UUID,
+		PciBusID: d.PciBusID,
+	}
 }
 
 // Populate internal data structures -- detail that is only known after
@@ -272,49 +348,55 @@ func (d *MigDeviceInfo) GetDevice() resourceapi.Device {
 	return device
 }
 
-func (d *VfioDeviceInfo) GetDevice() resourceapi.Device {
-	device := resourceapi.Device{
-		Name: d.CanonicalName(),
-		Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-			"type": {
-				StringValue: ptr.To(VfioDeviceType),
-			},
-			"uuid": {
-				StringValue: &d.UUID,
-			},
-			"deviceID": {
-				StringValue: &d.deviceID,
-			},
-			"vendorID": {
-				StringValue: &d.vendorID,
-			},
-			"productName": {
-				StringValue: &d.productName,
-			},
-			"iommuFDEnabled": {
-				BoolValue: ptr.To(d.iommuFDEnabled),
-			},
+func (d *VfioDeviceInfo) Attributes() map[resourceapi.QualifiedName]resourceapi.DeviceAttribute {
+	attrs := map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+		"type": {
+			StringValue: ptr.To(VfioDeviceType),
 		},
-		Capacity: map[resourceapi.QualifiedName]resourceapi.DeviceCapacity{
-			"addressableMemory": {
-				Value: *resource.NewQuantity(int64(d.addressableMemoryBytes), resource.BinarySI),
-			},
+		"uuid": {
+			StringValue: &d.UUID,
+		},
+		"deviceID": {
+			StringValue: &d.deviceID,
+		},
+		"vendorID": {
+			StringValue: &d.vendorID,
+		},
+		"productName": {
+			StringValue: &d.productName,
+		},
+		"iommuFDEnabled": {
+			BoolValue: ptr.To(d.iommuFDEnabled),
 		},
 	}
-
-	addDeviceAttribute(device.Attributes, d.pciBusIDAttr)
-	addDeviceAttribute(device.Attributes, d.pcieRootAttr)
+	addDeviceAttribute(attrs, d.pciBusIDAttr)
+	addDeviceAttribute(attrs, d.pcieRootAttr)
+	addDeviceAttribute(attrs, d.numaNodeAttr)
 
 	if featuregates.Enabled(featuregates.FabricManagerPartitioning) {
 		if d.parent == nil {
 			klog.V(4).Infof("No parent GPU for %s; skipping Fabric Manager attributes", d.CanonicalName())
 		} else {
-			d.parent.addFabricManagerAttributes(device.Attributes)
+			d.parent.addFabricManagerAttributes(attrs)
 		}
 	}
-	addDeviceAttribute(device.Attributes, d.numaNodeAttr)
+	return attrs
+}
 
-	return device
+func (d *VfioDeviceInfo) Capacities() map[resourceapi.QualifiedName]resourceapi.DeviceCapacity {
+	return map[resourceapi.QualifiedName]resourceapi.DeviceCapacity{
+		"addressableMemory": {
+			Value: *resource.NewQuantity(int64(d.addressableMemoryBytes), resource.BinarySI),
+		},
+	}
+}
+
+func (d *VfioDeviceInfo) GetDevice() resourceapi.Device {
+	return resourceapi.Device{
+		Name:       d.CanonicalName(),
+		Attributes: d.Attributes(),
+		Capacity:   d.Capacities(),
+	}
 }
 
 func addDeviceAttribute(attrs map[resourceapi.QualifiedName]resourceapi.DeviceAttribute, attr *deviceattribute.DeviceAttribute) {

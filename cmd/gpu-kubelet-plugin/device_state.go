@@ -89,8 +89,10 @@ type DeviceState struct {
 
 	fmManager *fabricmanager.Manager
 
-	// Checkpoint read/write lock, file-based for multi-process synchronization.
-	cplock *flock.Flock
+	// Device checkpoint read/write lock, file-based for multi-process synchronization.
+	deviceCpLock *flock.Flock
+	// Slice checkpoint read/write lock, file-based for multi-process synchronization.
+	sliceCpLock *flock.Flock
 
 	// taintsMu guards the taints of every allocatable device. It is separate
 	// from the DeviceState lock, which Prepare and Unprepare hold for their
@@ -114,10 +116,6 @@ type DeviceState struct {
 // NVSwitch/NVLink fabric. It returns (nil, nil) when Fabric Manager is not
 // applicable (feature disabled, mock NVML in use, or no fabric detected).
 func newFabricManager(nvdevlib *deviceLib, driver *root.Driver) (*fabricmanager.Manager, error) {
-	if !featuregates.Enabled(featuregates.FabricManagerPartitioning) {
-		return nil, nil
-	}
-
 	if common.UsingAltProcDevices() {
 		klog.Infof("Mock NVML proc is in use; skipping Fabric Manager")
 		return nil, nil
@@ -153,10 +151,60 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 		return nil, fmt.Errorf("failed to create device library: %w", err)
 	}
 
-	perGPUAllocatable, err := nvdevlib.enumerateAllPossibleDevices()
+	checkpointManager, err := checkpointmanager.NewCheckpointManager(config.DriverPluginPath())
+	if err != nil {
+		return nil, fmt.Errorf("unable to create checkpoint manager: %w", err)
+	}
+
+	// Keep the manager available when the gate is disabled so previously
+	// prepared claims can still be restored and removed.
+	localIPCManager := NewLocalIPCManager(config.DriverPluginPath(), mount.New(""))
+
+	cpLockPath := filepath.Join(config.DriverPluginPath(), "cp.lock")
+	sliceCpLockPath := filepath.Join(config.DriverPluginPath(), "slice-cp.lock")
+
+	state := &DeviceState{
+		config:            config,
+		deviceCpLock:      flock.NewFlock(cpLockPath),
+		sliceCpLock:       flock.NewFlock(sliceCpLockPath),
+		checkpointManager: checkpointManager,
+		localIPCManager:   localIPCManager,
+		nvdevlib:          nvdevlib,
+	}
+	state.checkpointCleanupManager = NewCheckpointCleanupManager(state, config.clientsets.Resource)
+
+	currentBootID, err := bootid.GetCurrentBootID()
+	if err != nil {
+		return nil, fmt.Errorf("read node boot id: %w", err)
+	}
+
+	checkpoints, err := checkpointManager.ListCheckpoints()
+	if err != nil {
+		return nil, fmt.Errorf("unable to list checkpoints: %w", err)
+	}
+
+	cp, err := state.reconcileDeviceCheckpoint(ctx, checkpoints, currentBootID)
+	if err != nil {
+		return nil, fmt.Errorf("unable to verify checkpoint: %w", err)
+	}
+
+	if featuregates.Enabled(featuregates.PassthroughSupport) {
+		_, err = state.reconcileSliceCheckpoint(ctx, checkpoints, currentBootID)
+		if err != nil {
+			return nil, fmt.Errorf("unable to verify slice checkpoint: %w", err)
+		}
+	}
+
+	cpPerGPUAllocatable, err := state.getPerGPUAllocatableDevicesFromCheckpoint(cp)
+	if err != nil {
+		return nil, fmt.Errorf("error restoring per-GPU allocatable devices from checkpoint: %w", err)
+	}
+
+	perGPUAllocatable, err := nvdevlib.enumerateAllPossibleDevices(cpPerGPUAllocatable)
 	if err != nil {
 		return nil, fmt.Errorf("error enumerating all possible devices: %w", err)
 	}
+	state.perGPUAllocatable = perGPUAllocatable
 
 	hostDriverRoot := config.flags.hostDriverRoot
 
@@ -185,68 +233,43 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 		}
 		cdiOptions = append(cdiOptions, WithVfioCDIHandler(vfioCDIHandler))
 	}
+
 	cdi, err := NewCDIHandler(cdiOptions...)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create CDI handler: %w", err)
 	}
+	state.cdi = cdi
 
 	var fullGPUuuids []string
-	for _, devices := range perGPUAllocatable.allocatablesMap {
-		for _, dev := range devices {
-			if dev.Gpu != nil {
-				fullGPUuuids = append(fullGPUuuids, dev.Gpu.UUID)
-			}
+	devices := perGPUAllocatable.GetAllDevices()
+	for _, dev := range devices {
+		if dev.Gpu != nil {
+			fullGPUuuids = append(fullGPUuuids, dev.Gpu.UUID)
 		}
 	}
 
 	klog.V(2).Infof("Warming up CDI device spec cache for GPUs %v", fullGPUuuids)
 	cdi.WarmupDevSpecCache(fullGPUuuids)
 
-	var tsManager *TimeSlicingManager
 	if featuregates.Enabled(featuregates.TimeSlicingSettings) {
-		tsManager = NewTimeSlicingManager(nvdevlib)
+		state.tsManager = NewTimeSlicingManager(nvdevlib)
 	}
 
-	var mpsManager *MpsManager
 	if featuregates.Enabled(featuregates.MPSSupport) {
-		mpsManager = NewMpsManager(config, nvdevlib, hostDriverRoot, MpsControlDaemonTemplatePath)
+		state.mpsManager = NewMpsManager(config, nvdevlib, hostDriverRoot, MpsControlDaemonTemplatePath)
 	}
 
-	var vfioPciManager *VfioPciManager
 	if featuregates.Enabled(featuregates.PassthroughSupport) && nvdevlib.IsVfioEnabled() {
-		vfioPciManager = NewVfioPciManager(driver.Root, hostDriverRoot, nvdevlib, true /* nvidiaEnabled */)
+		state.vfioPciManager = NewVfioPciManager(driver.Root, hostDriverRoot, nvdevlib, true /* nvidiaEnabled */)
 	}
 
-	fmManager, err := newFabricManager(nvdevlib, driver)
-	if err != nil {
-		return nil, err
+	if featuregates.Enabled(featuregates.FabricManagerPartitioning) {
+		fmManager, err := newFabricManager(nvdevlib, driver)
+		if err != nil {
+			return nil, err
+		}
+		state.fmManager = fmManager
 	}
-
-	checkpointManager, err := checkpointmanager.NewCheckpointManager(config.DriverPluginPath())
-	if err != nil {
-		return nil, fmt.Errorf("unable to create checkpoint manager: %w", err)
-	}
-
-	// Keep the manager available when the gate is disabled so previously
-	// prepared claims can still be restored and removed.
-	localIPCManager := NewLocalIPCManager(config.DriverPluginPath(), mount.New(""))
-
-	cpLockPath := filepath.Join(config.DriverPluginPath(), "cp.lock")
-
-	state := &DeviceState{
-		cdi:               cdi,
-		tsManager:         tsManager,
-		mpsManager:        mpsManager,
-		vfioPciManager:    vfioPciManager,
-		perGPUAllocatable: perGPUAllocatable,
-		config:            config,
-		nvdevlib:          nvdevlib,
-		checkpointManager: checkpointManager,
-		localIPCManager:   localIPCManager,
-		fmManager:         fmManager,
-		cplock:            flock.NewFlock(cpLockPath),
-	}
-	state.checkpointCleanupManager = NewCheckpointCleanupManager(state, config.clientsets.Resource)
 
 	// Attach Fabric Manager partition mappings to every discovered GPU. The
 	// FM Manager (owned by DeviceState) matches GPU identities to the partition
@@ -257,58 +280,6 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 				return nil, fmt.Errorf("attaching fabric manager partitions for GPU %s: %w", gpu.CanonicalName(), err)
 			}
 		}
-	}
-
-	checkpoints, err := state.checkpointManager.ListCheckpoints()
-	if err != nil {
-		return nil, fmt.Errorf("unable to list checkpoints: %w", err)
-	}
-
-	currentBootID, err := bootid.GetCurrentBootID()
-	if err != nil {
-		return nil, fmt.Errorf("read node boot id: %w", err)
-	}
-
-	for _, c := range checkpoints {
-		if c == DriverPluginCheckpointFileBasename {
-			cp, err := state.getCheckpoint(ctx)
-			if err != nil {
-				return nil, fmt.Errorf("unable to get checkpoint: %w", err)
-			}
-			storedBootID := cp.GetNodeBootID()
-			if storedBootID == "" { //nolint:gocritic,staticcheck
-				// legacy checkpoint file does not contain a boot ID, inject current boot ID
-				// note: this is a temporary workaround to ensure that the checkpoint file is always updated with the current boot ID
-				// note: this will temporary break the assertion that its prepared devices are prepared by the same boot ID
-				klog.V(4).Info("The existing checkpoint file does not contain a boot ID, injecting current boot ID")
-				err := state.updateCheckpoint(ctx, func(checkpoint *Checkpoint) {
-					checkpoint.V2.NodeBootID = currentBootID
-				})
-				if err != nil {
-					return nil, fmt.Errorf("unable to update checkpoint: %w", err)
-				}
-				if err := state.reconcileCheckpointState(cp); err != nil {
-					return nil, err
-				}
-				return state, nil
-			} else if storedBootID == currentBootID {
-				if err := state.reconcileCheckpointState(cp); err != nil {
-					return nil, err
-				}
-				return state, nil
-			} else {
-				klog.Infof("Invalidating checkpoint: checkpoint nodeBootID %q != current %q", storedBootID, currentBootID)
-			}
-		}
-	}
-
-	klog.Infof("Create empty checkpoint")
-	newCheckpoint := &Checkpoint{V2: &CheckpointV2{NodeBootID: currentBootID}}
-	if err := state.createCheckpoint(ctx, newCheckpoint); err != nil {
-		return nil, fmt.Errorf("unable to create fresh checkpoint: %w", err)
-	}
-	if err := state.reconcileCheckpointState(newCheckpoint); err != nil {
-		return nil, err
 	}
 
 	return state, nil
@@ -328,7 +299,7 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 	claimUID := string(claim.UID)
 
 	tgcp0 := time.Now()
-	cp, err := s.getCheckpoint(ctx)
+	cp, err := s.getDeviceCheckpoint(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("unable to get checkpoint: %w", err)
 	}
@@ -386,7 +357,7 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 	}
 
 	tucp0 := time.Now()
-	err = s.updateCheckpoint(ctx, func(cp *Checkpoint) {
+	err = s.updateDeviceCheckpoint(ctx, func(cp *Checkpoint) {
 		cp.V2.PreparedClaims[claimUID] = PreparedClaim{
 			CheckpointState: ClaimCheckpointStatePrepareStarted,
 			Status:          claim.Status,
@@ -424,9 +395,6 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 				klog.Warningf("allocatable not found for device: %v", device.DeviceName)
 				continue
 			}
-			// Remove all other device types on the parent GPU of the prepared device.
-			// When vfio type is prepared, gpu type should not be advertised and vice versa.
-			s.perGPUAllocatable.RemoveSiblingDevices(allocatableDevice)
 		}
 	}
 
@@ -437,7 +405,7 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 	klog.V(7).Infof("t_prep_ccsf %.3f s", time.Since(tccsf0).Seconds())
 
 	tucp20 := time.Now()
-	err = s.updateCheckpoint(ctx, func(cp *Checkpoint) {
+	err = s.updateDeviceCheckpoint(ctx, func(cp *Checkpoint) {
 		cp.V2.PreparedClaims[claimUID] = PreparedClaim{
 			CheckpointState: ClaimCheckpointStatePrepareCompleted,
 			Status:          claim.Status,
@@ -505,7 +473,7 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 // as of partially performed transactions.
 func (s *DeviceState) DestroyUnknownMIGDevices(ctx context.Context) {
 	logpfx := "Destroy unknown MIG devices"
-	cp, err := s.getCheckpoint(ctx)
+	cp, err := s.getDeviceCheckpoint(ctx)
 	if err != nil {
 		klog.Errorf("%s: unable to get checkpoint: %s", logpfx, err)
 		return
@@ -538,8 +506,8 @@ func (s *DeviceState) DestroyUnknownMIGDevices(ctx context.Context) {
 
 	// For now, let this be best-effort. Upon error, proceed with the program,
 	// do not crash it. TODO: maybe this should be timeout-controlled.
-	if err := s.nvdevlib.obliterateStaleMIGDevices(expectedDeviceNames); err != nil {
-		klog.Errorf("%s: obliterateStaleMIGDevices failed: %s", logpfx, err)
+	if err := s.nvdevlib.ObliterateStaleMIGDevices(expectedDeviceNames); err != nil {
+		klog.Errorf("%s: ObliterateStaleMIGDevices failed: %s", logpfx, err)
 	}
 
 	klog.Infof("%s: done", logpfx)
@@ -558,9 +526,9 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 	defer s.Unlock()
 	klog.V(6).Infof("Unprepare() for claim '%s'", claimRef.String())
 
-	checkpoint, err := s.getCheckpoint(ctx)
+	checkpoint, err := s.getDeviceCheckpoint(ctx)
 	if err != nil {
-		return false, fmt.Errorf("failed to get checkpoint: %w", err)
+		return false, fmt.Errorf("failed to get device checkpoint: %w", err)
 	}
 
 	claimUID := string(claimRef.UID)
@@ -649,7 +617,7 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 	// Mutate checkpoint reflecting that all devices for this claim have been
 	// unprepared, by virtue of removing its entry (based on claim UID) from the
 	// PreparedClaims map.
-	err = s.deleteClaimFromCheckpoint(ctx, claimRef)
+	err = s.deleteClaimFromDeviceCheckpoint(ctx, claimRef)
 	if err != nil {
 		return false, fmt.Errorf("error deleting claim from checkpoint: %w", err)
 	}
@@ -863,6 +831,12 @@ func (s *DeviceState) rollbackPartiallyPreparedVFIODevices(ctx context.Context, 
 		if err := s.vfioPciManager.Unconfigure(ctx, info); err != nil {
 			return fmt.Errorf("error unconfiguring vfio device %q: %w", info.CanonicalName(), err)
 		}
+		// The GPU entry in the slice checkpoint is added while the claim is still in
+		// the PrepareStarted state. This operation is idempotent, so we can safely
+		// attempt to delete the GPU entry from the slice checkpoint.
+		if err := s.deleteGPUFromSliceCheckpoint(ctx, info.PciBusID); err != nil {
+			return fmt.Errorf("error deleting GPU from slice checkpoint: %w", err)
+		}
 
 		// Rediscover all siblings of the VFIO device now that the GPU
 		// is back on the nvidia driver.
@@ -874,7 +848,60 @@ func (s *DeviceState) rollbackPartiallyPreparedVFIODevices(ctx context.Context, 
 	return nil
 }
 
-func (s *DeviceState) reconcileCheckpointState(cp *Checkpoint) error {
+func (s *DeviceState) reconcileDeviceCheckpoint(ctx context.Context, checkpoints []string, currentBootID string) (*Checkpoint, error) {
+	var found bool
+	var needsRecreate bool
+	var cp *Checkpoint
+	for _, c := range checkpoints {
+		if c != DriverPluginCheckpointFileBasename {
+			continue
+		}
+		found = true
+		var err error
+		cp, err = s.getDeviceCheckpoint(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("unable to get device checkpoint: %w", err)
+		}
+		storedBootID := cp.GetNodeBootID()
+		switch storedBootID {
+		case "":
+			// legacy checkpoint file does not contain a boot ID, inject current boot ID
+			// note: this is a temporary workaround to ensure that the checkpoint file is always updated with the current boot ID
+			// note: this will temporary break the assertion that its prepared devices are prepared by the same boot ID
+			klog.V(4).Info("The existing device checkpoint file does not contain a boot ID, injecting current boot ID")
+			err := s.updateDeviceCheckpoint(ctx, func(checkpoint *Checkpoint) {
+				checkpoint.V2.NodeBootID = currentBootID
+			})
+			if err != nil {
+				return nil, fmt.Errorf("unable to update device checkpoint: %w", err)
+			}
+			if err := s.reconcileDeviceCheckpointState(cp); err != nil {
+				return nil, err
+			}
+		case currentBootID:
+			if err := s.reconcileDeviceCheckpointState(cp); err != nil {
+				return nil, err
+			}
+		default:
+			klog.Infof("Invalidating device checkpoint: nodeBootID %q != current %q", storedBootID, currentBootID)
+			needsRecreate = true
+		}
+	}
+
+	if !found || needsRecreate {
+		klog.Infof("Create empty device checkpoint")
+		cp = &Checkpoint{V2: &CheckpointV2{NodeBootID: currentBootID}}
+		if err := s.createDeviceCheckpoint(ctx, cp); err != nil {
+			return nil, fmt.Errorf("unable to create fresh device checkpoint: %w", err)
+		}
+		if err := s.reconcileDeviceCheckpointState(cp); err != nil {
+			return nil, err
+		}
+	}
+	return cp, nil
+}
+
+func (s *DeviceState) reconcileDeviceCheckpointState(cp *Checkpoint) error {
 	if err := s.localIPCManager.Reconcile(cp.V2.PreparedClaims); err != nil {
 		return fmt.Errorf("unable to reconcile local IPC directories: %w", err)
 	}
@@ -882,41 +909,125 @@ func (s *DeviceState) reconcileCheckpointState(cp *Checkpoint) error {
 	return nil
 }
 
-func (s *DeviceState) createCheckpoint(ctx context.Context, cp *Checkpoint) error {
-	klog.V(6).Info("acquire cplock (create cp)")
-	release, err := s.cplock.Acquire(ctx, flock.WithTimeout(10*time.Second))
+func (s *DeviceState) createDeviceCheckpoint(ctx context.Context, cp *Checkpoint) error {
+	klog.V(6).Info("acquire deviceCpLock (createDeviceCheckpoint)")
+	release, err := s.deviceCpLock.Acquire(ctx, flock.WithTimeout(10*time.Second))
 	if err != nil {
-		return fmt.Errorf("error acquiring cplock: %w", err)
+		return fmt.Errorf("error acquiring deviceCpLock: %w", err)
 	}
 	defer release()
-	klog.V(7).Info("acquired cplock (createCheckpoint)")
+	klog.V(7).Info("acquired deviceCpLock (createDeviceCheckpoint)")
 	err = s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFileBasename, cp)
-	klog.V(7).Info("create cp: done")
+	klog.V(7).Info("create device checkpoint: done")
 	if err != nil {
 		return err
 	}
 	return nil
 }
 
-func (s *DeviceState) getCheckpoint(ctx context.Context) (*Checkpoint, error) {
-	klog.V(7).Info("acquire cplock (getCheckpoint)")
-	release, err := s.cplock.Acquire(ctx, flock.WithTimeout(10*time.Second))
+func (s *DeviceState) getDeviceCheckpoint(ctx context.Context) (*Checkpoint, error) {
+	klog.V(7).Info("acquire cplock (getDeviceCheckpoint)")
+	release, err := s.deviceCpLock.Acquire(ctx, flock.WithTimeout(10*time.Second))
 	if err != nil {
 		return nil, fmt.Errorf("error acquiring cplock: %w", err)
 	}
 	defer release()
-	klog.V(7).Info("acquired cplock (getCheckpoint)")
+	klog.V(7).Info("acquired cplock (getDeviceCheckpoint)")
 
 	checkpoint := &Checkpoint{}
 	if err := s.checkpointManager.GetCheckpoint(DriverPluginCheckpointFileBasename, checkpoint); err != nil {
 		if errors.Is(err, cperrors.CorruptCheckpointError{}) {
-			logCheckpointDiff(s.config.DriverPluginPath(), checkpoint)
+			logDeviceCheckpointDiff(s.config.DriverPluginPath(), checkpoint)
 		}
 		return nil, err
 	}
 
-	klog.V(7).Info("checkpoint read")
+	klog.V(7).Info("device checkpoint read")
 	return checkpoint.ToLatestVersion(), nil
+}
+
+func (s *DeviceState) getPerGPUAllocatableDevicesFromCheckpoint(deviceCheckpoint *Checkpoint) (*PerGPUAllocatableDevices, error) {
+	perGPUAllocatable := &PerGPUAllocatableDevices{
+		allocatablesMap: make(map[PCIBusID]AllocatableDevices),
+	}
+	if deviceCheckpoint == nil {
+		return perGPUAllocatable, nil
+	}
+
+	for _, preparedClaim := range deviceCheckpoint.V2.PreparedClaims {
+		// Here we purposely only look at claims in the PrepareCompleted state.
+		// Partially prepared claims do not have any device information stored.
+		// So we do a best-effort alignment of the devices to the ones allocated
+		// to the claim during regular device enumeration.
+		if preparedClaim.CheckpointState != ClaimCheckpointStatePrepareCompleted {
+			continue
+		}
+		for _, group := range preparedClaim.PreparedDevices {
+			for _, preparedDevice := range group.Devices {
+				switch preparedDevice.Type() {
+				case GpuDeviceType:
+					gpuDevName := preparedDevice.Gpu.Device.DeviceName
+					glt := preparedDevice.Gpu.Info
+					gst, err := NewGpuSpecTupleFromCanonicalName(gpuDevName)
+					if err != nil {
+						return nil, fmt.Errorf("failed to parse gpu device name %q: %w", gpuDevName, err)
+					}
+					allDevs := perGPUAllocatable.GetAllDevices()
+					gpuDev := allDevs.GetGPUDeviceByUUID(glt.UUID)
+					// Check if the GPU device is already discovered.
+					// This can happen if there are a mix of admin and non-admin claims.
+					if gpuDev == nil {
+						allocatable, err := s.nvdevlib.DiscoverGpuDeviceByUUID(gst.Index, glt.UUID)
+						if err != nil {
+							return nil, fmt.Errorf("failed to discover gpu device (uuid: %q) %q: %w", glt.UUID, gpuDevName, err)
+						}
+						err = perGPUAllocatable.AddAllocatableDevice(allocatable)
+						if err != nil {
+							return nil, fmt.Errorf("failed to add allocatable for gpu device %q (uuid: %q): %w", gpuDevName, glt.UUID, err)
+						}
+					}
+				case MigDynamicDeviceType, MigStaticDeviceType:
+					migDevName := preparedDevice.Mig.Device.DeviceName
+					mlt := preparedDevice.Mig.Concrete
+					mst, err := NewMigSpecTupleFromCanonicalName(migDevName)
+					if err != nil {
+						return nil, fmt.Errorf("failed to parse mig device name %q: %w", migDevName, err)
+					}
+					allDevs := perGPUAllocatable.GetAllDevices()
+					gpuDev := allDevs.GetGPUDeviceByUUID(mlt.ParentUUID)
+					// Check if the parent GPU device is already discovered.
+					// This can happen if there are a mix of admin and non-admin claims or
+					// another MIG device on the same parent GPU exists.
+					if gpuDev == nil {
+						allocatable, err := s.nvdevlib.DiscoverGpuDeviceByUUID(mst.ParentIndex, mlt.ParentUUID)
+						if err != nil {
+							return nil, fmt.Errorf("failed to discover gpu device (uuid: %q) for mig %q: %w", mlt.ParentUUID, migDevName, err)
+						}
+						err = perGPUAllocatable.AddAllocatableDevice(allocatable)
+						if err != nil {
+							return nil, fmt.Errorf("failed to add allocatable for gpu device %q (uuid: %q): %w", allocatable.CanonicalName(), mlt.ParentUUID, err)
+						}
+					}
+				case VfioDeviceType:
+					vfioDevName := preparedDevice.Vfio.Device.DeviceName
+					vlt := preparedDevice.Vfio.Info
+					vst, err := NewVfioSpecTupleFromCanonicalName(vfioDevName)
+					if err != nil {
+						return nil, fmt.Errorf("failed to parse vfio device name %q: %w", vfioDevName, err)
+					}
+					allocatable, err := s.nvdevlib.discoverVfioDeviceByPciBusID(vst.Index, vlt.PciBusID)
+					if err != nil {
+						return nil, fmt.Errorf("failed to discover vfio device %q (pcibusid: %q): %w", vfioDevName, vlt.PciBusID, err)
+					}
+					err = perGPUAllocatable.AddAllocatableDevice(allocatable)
+					if err != nil {
+						return nil, fmt.Errorf("failed to add allocatable for vfio device %q (pciBusID: %q): %w", allocatable.CanonicalName(), vlt.PciBusID, err)
+					}
+				}
+			}
+		}
+	}
+	return perGPUAllocatable, nil
 }
 
 // logCheckpointDiff is invoked when GetCheckpoint returns
@@ -926,11 +1037,11 @@ func (s *DeviceState) getCheckpoint(ctx context.Context) (*Checkpoint, error) {
 // somewhere in the checkpoint type graph (see issue 1080). Emit a unified diff
 // between the on-disk bytes and what the current binary would re-marshal, so an
 // operator can spot the offending fields immediately.
-func logCheckpointDiff(driverPluginPath string, deserialized *Checkpoint) {
+func logDeviceCheckpointDiff(driverPluginPath string, deserialized *Checkpoint) {
 	ondisk, rerr := os.ReadFile(filepath.Join(driverPluginPath, DriverPluginCheckpointFileBasename))
 	remarshaled, merr := json.Marshal(deserialized)
 	if rerr != nil || merr != nil {
-		klog.Errorf("checkpoint failed checksum verification; diagnostic dump unavailable (readErr=%v, marshalErr=%v)", rerr, merr)
+		klog.Errorf("device checkpoint failed checksum verification; diagnostic dump unavailable (readErr=%v, marshalErr=%v)", rerr, merr)
 		return
 	}
 	var a, b bytes.Buffer
@@ -944,10 +1055,10 @@ func logCheckpointDiff(driverPluginPath string, deserialized *Checkpoint) {
 		Context:  3,
 	})
 	if derr != nil {
-		klog.Errorf("checkpoint failed checksum verification; diff computation failed: %v. on-disk: %s. re-marshaled: %s", derr, ondisk, remarshaled)
+		klog.Errorf("device checkpoint failed checksum verification; diff computation failed: %v. on-disk: %s. re-marshaled: %s", derr, ondisk, remarshaled)
 		return
 	}
-	klog.Errorf("checkpoint failed checksum verification; unified diff (on-disk vs re-marshaled by current binary):\n%s", diff)
+	klog.Errorf("device checkpoint failed checksum verification; unified diff (on-disk vs re-marshaled by current binary):\n%s", diff)
 }
 
 // Read checkpoint from store, perform mutation, and write checkpoint back. Any
@@ -956,19 +1067,19 @@ func logCheckpointDiff(driverPluginPath string, deserialized *Checkpoint) {
 // certain that multiple read-mutate-write actions never overlap. Currently,
 // this is also ensured by the global PU lock -- but this inner lock is
 // explicit, tested, and can replace the global PU lock if desired.
-func (s *DeviceState) updateCheckpoint(ctx context.Context, mutate func(*Checkpoint)) error {
+func (s *DeviceState) updateDeviceCheckpoint(ctx context.Context, mutate func(*Checkpoint)) error {
 	tucp0 := time.Now()
-	klog.V(7).Info("acquire cplock (updateCheckpoint)")
-	release, err := s.cplock.Acquire(ctx, flock.WithTimeout(10*time.Second))
+	klog.V(7).Info("acquire deviceCpLock (updateDeviceCheckpoint)")
+	release, err := s.deviceCpLock.Acquire(ctx, flock.WithTimeout(10*time.Second))
 	if err != nil {
-		return fmt.Errorf("error acquiring cplock: %w", err)
+		return fmt.Errorf("error acquiring deviceCpLock: %w", err)
 	}
 	defer release()
-	klog.V(7).Info("acquired cplock (updateCheckpoint)")
+	klog.V(7).Info("acquired deviceCpLock (updateDeviceCheckpoint)")
 
 	checkpoint := &Checkpoint{}
 	if err := s.checkpointManager.GetCheckpoint(DriverPluginCheckpointFileBasename, checkpoint); err != nil {
-		return fmt.Errorf("updateCheckpoint: unable to get checkpoint: %w", err)
+		return fmt.Errorf("unable to get device checkpoint: %w", err)
 	}
 
 	// Potentially migrate to newest version. This also creates an empty
@@ -979,21 +1090,21 @@ func (s *DeviceState) updateCheckpoint(ctx context.Context, mutate func(*Checkpo
 
 	err = s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFileBasename, cp)
 	if err != nil {
-		return fmt.Errorf("unable to create checkpoint: %w", err)
+		return fmt.Errorf("unable to create device checkpoint: %w", err)
 	}
-	klog.V(6).Infof("t_checkpoint_update_total %.3f s", time.Since(tucp0).Seconds())
+	klog.V(6).Infof("t_device_checkpoint_update_total %.3f s", time.Since(tucp0).Seconds())
 	syncPreparedDevicesGaugeFromCheckpoint(s.config.flags.nodeName, cp)
 	return nil
 }
 
-func (s *DeviceState) deleteClaimFromCheckpoint(ctx context.Context, claimRef kubeletplugin.NamespacedObject) error {
-	err := s.updateCheckpoint(ctx, func(cp *Checkpoint) {
+func (s *DeviceState) deleteClaimFromDeviceCheckpoint(ctx context.Context, claimRef kubeletplugin.NamespacedObject) error {
+	err := s.updateDeviceCheckpoint(ctx, func(cp *Checkpoint) {
 		delete(cp.V2.PreparedClaims, string(claimRef.UID))
 	})
 	if err != nil {
-		return fmt.Errorf("unable to update checkpoint: %w", err)
+		return fmt.Errorf("unable to update device checkpoint: %w", err)
 	}
-	klog.V(6).Infof("Deleted claim from checkpoint: %s", claimRef.String())
+	klog.V(6).Infof("Deleted claim from device checkpoint: %s", claimRef.String())
 	return nil
 }
 
@@ -1163,7 +1274,7 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 			switch allocatableDevice.Type() {
 			case GpuDeviceType:
 				preparedDevice.Gpu = &PreparedGpu{
-					Info:   allocatableDevice.Gpu,
+					Info:   allocatableDevice.Gpu.LiveTuple(),
 					Device: device,
 				}
 			case MigStaticDeviceType:
@@ -1183,7 +1294,7 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 					// persist data to disk that may be useful for cleaning up a
 					// partial prepare more reliably (such as the MIG device UUID).
 					tcmig0 := time.Now()
-					migdev, err := s.nvdevlib.createMigDevice(migspec)
+					migdev, err := s.nvdevlib.CreateMigDevice(migspec)
 					klog.V(6).Infof("t_prep_create_mig_dev %.3f s (claim %s)", time.Since(tcmig0).Seconds(), ResourceClaimToString(claim))
 					if err != nil {
 						return nil, fmt.Errorf("error creating MIG device: %w", err)
@@ -1195,8 +1306,16 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 				}
 			case VfioDeviceType:
 				preparedDevice.Vfio = &PreparedVfioDevice{
-					Info:   allocatableDevice.Vfio,
+					Info:   allocatableDevice.Vfio.LiveTuple(),
 					Device: device,
+				}
+
+				slice := s.generateSliceForGPU(nil, allocatableDevice.Vfio.PciBusID)
+				err = s.updateSliceCheckpoint(ctx, func(cp *SliceCheckpoint) {
+					cp.V1.SliceByPCIBusID[allocatableDevice.Vfio.PciBusID] = slice
+				})
+				if err != nil {
+					return nil, fmt.Errorf("error updating slice checkpoint: %w", err)
 				}
 			}
 
@@ -1231,15 +1350,15 @@ func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, dev
 		for _, device := range group.Devices {
 			switch device.Type() {
 			case GpuDeviceType:
-				klog.V(4).Infof("Unprepare: regular GPU: noop (GPU %s)", device.Gpu.Info.String())
+				klog.V(4).Infof("Unprepare: regular GPU: noop (GPU %s)", device.Gpu.Device.DeviceName)
 			case PreparedMigDeviceType:
 				if featuregates.Enabled(featuregates.DynamicMIG) {
 					mig := device.Mig.Concrete
 					if isConsumableSharesEnabled(s.config) && isMigDeviceInUseByOtherClaims(checkpoint, claimUID, mig.MigUUID, device.Mig.Device.DeviceName) {
-						klog.V(4).Infof("Unprepare: dynamic MIG device '%s' still in use by other claims, skipping deletion", mig.MigUUID)
+						klog.V(4).Infof("Unprepare: dynamic MIG device %q still in use by other claims, skipping deletion", mig.MigUUID)
 						continue
 					}
-					klog.V(4).Infof("Unprepare: tear down MIG device '%s' for claim '%s'", mig.MigUUID, claimUID)
+					klog.V(4).Infof("Unprepare: tear down MIG device %q for claim '%s'", mig.MigUUID, claimUID)
 					// Errors during MIG device deletion are generally rare but
 					// have to be expected, and should fail the
 					// NodeUnprepareResources() operation. This may for example
@@ -1247,7 +1366,7 @@ func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, dev
 					// client' and resolve itself soon; when the conflicting
 					// party goes away. Log an explicit warning, in addition to
 					// returning an error.
-					err := s.nvdevlib.deleteMigDevice(mig)
+					err := s.nvdevlib.DeleteMigDevice(mig)
 					if err != nil {
 						klog.Warningf("Error deleting MIG device %s (UUID %s): %s", device.Mig.Device.DeviceName, mig.MigUUID, err)
 						return false, fmt.Errorf("failed to delete MIG device %s (UUID %s): %w", device.Mig.Device.DeviceName, mig.MigUUID, err)
@@ -1315,6 +1434,13 @@ func (s *DeviceState) unprepareVfioDevices(ctx context.Context, devices Prepared
 		if err := s.vfioPciManager.Unconfigure(ctx, vfioAllocatable.Vfio); err != nil {
 			return fmt.Errorf("error unconfiguring vfio device %q: %w", vfioAllocatable.Vfio.CanonicalName(), err)
 		}
+		// VFIO unprepare is idempotent, so as long as the prepared device entry exists in the checkpoint,
+		// we can assume the GPU entry is still present in the slice checkpoint. This operation is also
+		// idempotent.
+		err := s.deleteGPUFromSliceCheckpoint(ctx, vfioAllocatable.Vfio.PciBusID)
+		if err != nil {
+			return fmt.Errorf("error deleting gpu entry from slice checkpoint: %w", err)
+		}
 	}
 	return nil
 }
@@ -1328,28 +1454,30 @@ func (s *DeviceState) unprepareVfioDevices(ctx context.Context, devices Prepared
 // TODO: Support MIGs as part of the PartitionableDevices integration with the PassthroughSupport feature gate.
 func (s *DeviceState) discoverSiblingAllocatables(device *AllocatableDevice) error {
 	switch device.Type() {
-	case GpuDeviceType:
-		if !featuregates.Enabled(featuregates.PassthroughSupport) || !s.nvdevlib.IsVfioEnabled() || !device.Gpu.vfioEnabled {
-			return nil
-		}
-		vfioAllocatable, err := s.nvdevlib.discoverVfioDevice(device.Gpu)
-		if err != nil {
-			return fmt.Errorf("error discovering vfio device: %w", err)
-		}
-		err = s.perGPUAllocatable.AddAllocatableDevice(vfioAllocatable)
-		if err != nil {
-			return fmt.Errorf("error adding allocatable device: %w", err)
-		}
+	case GpuDeviceType, MigStaticDeviceType, MigDynamicDeviceType:
+		return nil
 	case VfioDeviceType:
-		gpu, _, err := s.nvdevlib.discoverGPUByPCIBusID(device.Vfio.PciBusID)
+		allocatables := make(AllocatableDevices)
+		gpu, migs, err := s.nvdevlib.DiscoverGPUByPCIBusID(device.Vfio.index, device.Vfio.PciBusID)
 		if err != nil {
 			return fmt.Errorf("error discovering gpu by pci bus id: %w", err)
 		}
-		err = s.perGPUAllocatable.AddAllocatableDevice(gpu)
+		// We expect to receive the gpu device from nvml since we already driver-switched
+		// at this point.
+		if gpu == nil {
+			return fmt.Errorf("gpu device not found for pci bus id %q", device.Vfio.PciBusID)
+		}
+		allocatables[gpu.CanonicalName()] = gpu
+		device.Vfio.parent = gpu.Gpu
+		allocatables[device.CanonicalName()] = device
+		for _, mig := range migs {
+			allocatables[mig.CanonicalName()] = mig
+		}
+		// Replace all existing allocatable devices for the PCI Bus ID.
+		err = s.perGPUAllocatable.AddGPUAllocatables(device.GetGPUPCIBusID(), allocatables)
 		if err != nil {
 			return fmt.Errorf("error adding allocatable device: %w", err)
 		}
-		device.Vfio.parent = gpu.Gpu
 		// Always invalidate after rebinding, even if the minor is unchanged.
 		// getDeviceSpecsByUUIDAndMinor only refreshes entries with a mismatched
 		// minor, so a same-minor cache entry could hide a stale host device node.
@@ -1361,12 +1489,6 @@ func (s *DeviceState) discoverSiblingAllocatables(device *AllocatableDevice) err
 		if err := s.attachFabricManagerPartitions(gpu.Gpu); err != nil {
 			return fmt.Errorf("error attaching fabric manager partitions for gpu %q: %w", gpu.Gpu.CanonicalName(), err)
 		}
-	case MigStaticDeviceType:
-		// TODO: Implement once partitionable device is supported with PassthroughSupport feature gate.
-		return nil
-	case MigDynamicDeviceType:
-		// TODO: Implement once partitionable device is supported with PassthroughSupport feature gate.
-		return nil
 	}
 	return nil
 }
@@ -1852,12 +1974,21 @@ func (s *DeviceState) validateNoOverlappingPreparedDevices(checkpoint *Checkpoin
 	if len(requestedDevices) == 0 {
 		return nil
 	}
+	requestedDeviceAllocatables := make(AllocatableDevices)
+	for device := range requestedDevices {
+		dev := s.perGPUAllocatable.GetAllocatableDevice(device)
+		if dev == nil {
+			return fmt.Errorf("requested device %s not found in allocatable devices", device)
+		}
+		requestedDeviceAllocatables[device] = dev
+	}
 
 	for existingClaimUID, pc := range checkpoint.V2.PreparedClaims {
 		// Skip the current claim.
 		if existingClaimUID == claimUID {
 			continue
 		}
+		// TODO: compare against PrepareStarted claims as well.
 		if pc.CheckpointState != ClaimCheckpointStatePrepareCompleted {
 			continue
 		}
@@ -1869,12 +2000,25 @@ func (s *DeviceState) validateNoOverlappingPreparedDevices(checkpoint *Checkpoin
 			continue
 		}
 
+		preparedDeviceAllocatables := make(AllocatableDevices)
+		for device := range preparedDevices {
+			dev := s.perGPUAllocatable.GetAllocatableDevice(device)
+			// This is not expected to happen. During plugin startup, checkpointCleanupManager
+			// ensures all stale checkpoints are cleaned up.
+			if dev == nil {
+				return fmt.Errorf("prepared device %s not found in allocatable devices", device)
+			}
+			preparedDeviceAllocatables[device] = dev
+		}
+
 		// Check for overlaps between requested devices from the current claim and others.
-		for device := range requestedDevices {
-			if _, found := preparedDevices[device]; found {
+		for device, requestedDev := range requestedDeviceAllocatables {
+			// Check if requested device is already allocated to a different claim.
+			if _, found := preparedDeviceAllocatables[device]; found {
+				// With consumable shares enabled, we allow multiple allocations of the same device to different claims.
+				// Constraint is that they should share the same opaque configuration.
 				if isConsumableSharesEnabled(s.config) {
-					dev := s.perGPUAllocatable.GetAllocatableDevice(device)
-					if dev != nil && dev.Type() != VfioDeviceType {
+					if requestedDev != nil && requestedDev.Type() != VfioDeviceType {
 						existingConfig, err := s.getNormalizedDeviceConfig(pc.Status.Allocation, device)
 						if err != nil {
 							return fmt.Errorf("error resolving config for existing prepared claim %s on device %s: %w", existingClaimUID, device, err)
@@ -1893,6 +2037,17 @@ func (s *DeviceState) validateNoOverlappingPreparedDevices(checkpoint *Checkpoin
 					"requested device %s is already allocated to different claim %s",
 					device, existingClaimUID,
 				)
+			}
+			// Check if requested device shares the same parent PCI Bus ID as any of the prepared devices.
+			for name, preparedDev := range preparedDeviceAllocatables {
+				if requestedDev.GetGPUPCIBusID() != preparedDev.GetGPUPCIBusID() {
+					continue
+				}
+				// Requested device and prepared device should not have the same type when they belong
+				// to the same physical GPU. Eg: `gpu-0` and `gpu-0-mig-1g5gb-0-0` cannot both be requested.
+				if requestedDev.Type() != preparedDev.Type() {
+					return fmt.Errorf("requested device %s has conflicting configuration with device %s in already prepared claim %s", device, name, existingClaimUID)
+				}
 			}
 		}
 	}
@@ -2152,7 +2307,7 @@ func (s *DeviceState) deleteMigDevIfExistsAndNotUsedByCompletedClaim(ms *MigSpec
 	}
 
 	klog.V(1).Infof("MIG device corresponding to name %s found with UUID %s -- attempt to tear down", dname, mlt.MigUUID)
-	if err := s.nvdevlib.deleteMigDevice(mlt); err != nil {
+	if err := s.nvdevlib.DeleteMigDevice(mlt); err != nil {
 		return fmt.Errorf("failed to delete MIG device %s (deleteMigDevice): %w", dname, err)
 	}
 

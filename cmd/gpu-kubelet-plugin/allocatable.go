@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
 
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/klog/v2"
@@ -41,6 +42,7 @@ type PCIBusID = string
 
 type AllocatableDevices map[DeviceName]*AllocatableDevice
 type PerGPUAllocatableDevices struct {
+	sync.Mutex
 	allocatablesMap map[PCIBusID]AllocatableDevices
 }
 
@@ -248,19 +250,9 @@ func (d AllocatableDevices) UUIDs() []string {
 	return uuids
 }
 
-func (d *PerGPUAllocatableDevices) GetGPUDeviceByPCIBusID(pciBusID string) *AllocatableDevice {
-	if devices, ok := d.allocatablesMap[pciBusID]; ok {
-		for _, device := range devices {
-			if device.Type() != GpuDeviceType {
-				continue
-			}
-			return device
-		}
-	}
-	return nil
-}
-
 func (d *PerGPUAllocatableDevices) AddGPUAllocatables(pciBusID string, allocatables AllocatableDevices) error {
+	d.Lock()
+	defer d.Unlock()
 	if allocatables == nil {
 		return fmt.Errorf("allocatables is nil")
 	}
@@ -268,11 +260,14 @@ func (d *PerGPUAllocatableDevices) AddGPUAllocatables(pciBusID string, allocatab
 		d.allocatablesMap[pciBusID] = make(AllocatableDevices)
 	}
 	klog.Infof("Adding allocatables for PCI bus ID: %s", pciBusID)
+	delete(d.allocatablesMap, pciBusID)
 	d.allocatablesMap[pciBusID] = allocatables
 	return nil
 }
 
 func (d *PerGPUAllocatableDevices) AddAllocatableDevice(allocatable *AllocatableDevice) error {
+	d.Lock()
+	defer d.Unlock()
 	if allocatable == nil {
 		return fmt.Errorf("allocatable is nil")
 	}
@@ -286,6 +281,8 @@ func (d *PerGPUAllocatableDevices) AddAllocatableDevice(allocatable *Allocatable
 }
 
 func (d *PerGPUAllocatableDevices) GetAllocatableDevice(deviceName DeviceName) *AllocatableDevice {
+	d.Lock()
+	defer d.Unlock()
 	for _, devices := range d.allocatablesMap {
 		if device, ok := devices[deviceName]; ok {
 			return device
@@ -294,51 +291,31 @@ func (d *PerGPUAllocatableDevices) GetAllocatableDevice(deviceName DeviceName) *
 	return nil
 }
 
-func (d *PerGPUAllocatableDevices) GetAllDevices() AllocatableDevices {
+func (d *PerGPUAllocatableDevices) GetAllDevices(pciBusIDs ...string) AllocatableDevices {
+	d.Lock()
+	defer d.Unlock()
 	all := make(AllocatableDevices)
-	for _, devices := range d.allocatablesMap {
-		maps.Copy(all, devices)
+	if len(pciBusIDs) == 0 {
+		for _, devices := range d.allocatablesMap {
+			maps.Copy(all, devices)
+		}
+		return all
+	}
+	for _, pciBusID := range pciBusIDs {
+		if devices, ok := d.allocatablesMap[pciBusID]; ok {
+			maps.Copy(all, devices)
+		}
 	}
 	return all
 }
 
-// TODO: This needs a code comment, clarifying the complexity across device
-// types. This function is tied to PassthroughSuppert and hence for now
-// guaranteed to not be exercised when DynamicMIG is enabled.
-func (d *PerGPUAllocatableDevices) RemoveSiblingDevices(device *AllocatableDevice) {
-	var pciBusID string
-	switch device.Type() {
-	case GpuDeviceType:
-		pciBusID = device.Gpu.pciBusID
-	case VfioDeviceType:
-		pciBusID = device.Vfio.PciBusID
-	case MigStaticDeviceType:
-		// TODO: Implement once/if static MIG is supported in the context of
-		// PassthroughSupport.
-		return
-	case MigDynamicDeviceType:
-		// TODO: Implement once/if dynamic MIG is supported in the context of
-		// PassthroughSupport.
-		return
-	}
-
-	for _, sibling := range d.allocatablesMap[pciBusID] {
-		if sibling.Type() == device.Type() {
-			continue
-		}
-		switch sibling.Type() {
-		case GpuDeviceType:
-			delete(d.allocatablesMap[pciBusID], sibling.Gpu.CanonicalName())
-		case VfioDeviceType:
-			delete(d.allocatablesMap[pciBusID], sibling.Vfio.CanonicalName())
-		case MigStaticDeviceType:
-			// TODO
-			continue
-		case MigDynamicDeviceType:
-			// TODO
-			continue
-		}
-	}
+func (d *PerGPUAllocatableDevices) GetPCIBusIDs() []string {
+	d.Lock()
+	defer d.Unlock()
+	pciBusIDs := make([]string, 0, len(d.allocatablesMap))
+	// Iterate through `perGPUAllocatable` map in predictable order.
+	pciBusIDs = append(pciBusIDs, slices.Sorted(maps.Keys(d.allocatablesMap))...)
+	return pciBusIDs
 }
 
 // Taints returns a copy of the device's taints to prevent data races
