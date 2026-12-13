@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -84,6 +85,34 @@ func TestAcquireTimeout(t *testing.T) {
 	if elapsed < timeout {
 		t.Fatalf("Acquire() returned after %v, want at least %v", elapsed, timeout)
 	}
+}
+
+func TestAcquireTimeoutBeforeNextPoll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := lockPath(t)
+		release := mustAcquire(t, path)
+		// The lock becomes available after the timeout but before the first retry.
+		timer := time.AfterFunc(2*time.Second, release)
+		defer func() {
+			if timer.Stop() {
+				release()
+			}
+		}()
+
+		start := time.Now()
+		unlock, err := NewFlock(path).Acquire(context.Background(),
+			WithTimeout(time.Second), WithPollPeriod(3*time.Second))
+		if err == nil {
+			unlock()
+			t.Fatal("Acquire() acquired a lock released after the timeout")
+		}
+		if !strings.Contains(err.Error(), "timeout") {
+			t.Fatalf("Acquire() error = %v, want timeout error", err)
+		}
+		if elapsed := time.Since(start); elapsed != time.Second {
+			t.Fatalf("Acquire() returned after %v, want 1s", elapsed)
+		}
+	})
 }
 
 // While the lock is held, a second Acquire returns once its context is done,
