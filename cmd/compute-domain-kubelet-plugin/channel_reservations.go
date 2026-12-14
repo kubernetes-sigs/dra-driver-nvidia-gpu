@@ -113,7 +113,7 @@ func (s *DeviceState) isComputeDomainPreparedOnNode(domainID string) (bool, erro
 	if err != nil {
 		return false, fmt.Errorf("unable to get checkpoint: %w", err)
 	}
-	for _, claim := range cp.V2.PreparedClaims {
+	for _, claim := range cp.V3.PreparedClaims {
 		if claim.CheckpointState != ClaimCheckpointStatePrepareCompleted {
 			continue
 		}
@@ -148,7 +148,7 @@ func (s *DeviceState) assertImexChannelSharableByComputeDomain(id int, domainID 
 		return fmt.Errorf("unable to get checkpoint: %w", err)
 	}
 
-	for claimUID, claim := range cp.V2.PreparedClaims {
+	for claimUID, claim := range cp.V3.PreparedClaims {
 		// See assertImexChannelNotAllocated() for why non-completed
 		// preparations are ignored.
 		if claim.CheckpointState != ClaimCheckpointStatePrepareCompleted {
@@ -175,10 +175,10 @@ func (s *DeviceState) assertImexChannelSharableByComputeDomain(id int, domainID 
 // node. Claims still in PrepareStarted count as well: they may be waiting for
 // the IMEX daemon that removing the node label would tear down.
 func (s *DeviceState) isComputeDomainChannelInUseByOtherClaims(checkpoint *Checkpoint, claimUID string, domainID string) bool {
-	if checkpoint == nil || checkpoint.V2 == nil {
+	if checkpoint == nil || checkpoint.V3 == nil {
 		return false
 	}
-	for otherUID, otherClaim := range checkpoint.V2.PreparedClaims {
+	for otherUID, otherClaim := range checkpoint.V3.PreparedClaims {
 		if otherUID == claimUID {
 			continue
 		}
