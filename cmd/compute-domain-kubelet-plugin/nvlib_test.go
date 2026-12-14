@@ -72,6 +72,19 @@ func setNodeLocalFabricIPCForTest(t *testing.T, enabled bool) {
 	})
 }
 
+func setFabricManagerPartitioningForTest(t *testing.T, enabled bool) {
+	t.Helper()
+	previous := featuregates.Enabled(featuregates.FabricManagerPartitioning)
+	require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{
+		string(featuregates.FabricManagerPartitioning): enabled,
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{
+			string(featuregates.FabricManagerPartitioning): previous,
+		}))
+	})
+}
+
 func TestDetectNodeLocalFabric(t *testing.T) {
 	for name, tc := range map[string]struct {
 		enabled   bool
@@ -86,6 +99,7 @@ func TestDetectNodeLocalFabric(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			setNodeLocalFabricIPCForTest(t, tc.enabled)
+			setFabricManagerPartitioningForTest(t, false)
 			hostRoot := t.TempDir()
 			devicesDir := filepath.Join(hostRoot, "proc", "driver", "nvidia-nvswitch", "devices")
 			if tc.fabric {

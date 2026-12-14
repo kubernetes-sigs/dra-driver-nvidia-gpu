@@ -20,22 +20,23 @@ For how time-slicing compares to MIG and the other sharing modes, refer to
 
 ## Feature status
 
-`TimeSlicingSettings` is an Alpha feature gate, disabled by default.
+`TimeSlicingSettings` is a Beta feature gate, enabled by default.
 
 | Feature gate | Default | Stage |
 |---|---|---|
-| `TimeSlicingSettings` | `false` | Alpha |
+| `TimeSlicingSettings` | `true` | Beta |
 
 Refer to the [feature gates reference](../../reference/feature-gates.md) for all available gates.
 
 ## Prerequisites
 
 - The DRA Driver for NVIDIA GPUs must be installed. Refer to [Installation](../../install.md).
-- The `TimeSlicingSettings` feature gate must be enabled. Refer to [Enabling the feature](#enabling-the-feature).
+- The `TimeSlicingSettings` feature gate must be enabled, which is the default. Refer to [Enabling the feature](#enabling-the-feature).
 
 ## Enabling the feature
 
-Enable the `TimeSlicingSettings` feature gate with `helm upgrade`:
+`TimeSlicingSettings` is enabled by default.
+If you previously set it to `false`, enable it with `helm upgrade`:
 
 ```bash
 helm upgrade dra-driver-nvidia-gpu oci://registry.k8s.io/dra-driver-nvidia/charts/dra-driver-nvidia-gpu \

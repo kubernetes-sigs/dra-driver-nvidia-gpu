@@ -73,7 +73,8 @@ For more information about full GPUs, MIG devices, and the resource types that s
 
 ## Feature availability
 
-Configured CUDA time-slicing, MPS, and consumable capacity are Alpha driver features and are disabled by default.
+Configured CUDA time-slicing and MPS are Beta driver features and are enabled by default.
+Consumable capacity is an Alpha driver feature and is disabled by default.
 The following table lists the requirements for each capability:
 
 | Capability | Driver feature gate | Kubernetes requirement |

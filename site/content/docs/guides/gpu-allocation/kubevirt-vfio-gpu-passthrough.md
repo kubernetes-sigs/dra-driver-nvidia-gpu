@@ -13,13 +13,13 @@ For KubeVirt feature gates, VM fields, and VM examples, refer to the [KubeVirt u
 
 ## Feature status
 
-This guide uses Alpha feature gates that are disabled by default:
+This guide uses the following feature gates:
 
 | Feature gate | Stage | Default | Description |
 |---|---|---|---|
 | `PassthroughSupport` | Alpha | `false` | Enables VFIO passthrough allocation. |
-| `DeviceMetadata` | Alpha | `false` | Exposes the VFIO API device required by KubeVirt. |
-| `FabricManagerPartitioning` | Alpha | `false` | Optionally constrains VFIO claims to partitions managed by Fabric Manager. |
+| `DeviceMetadata` | Beta | `true` | Exposes the VFIO API device required by KubeVirt. |
+| `FabricManagerPartitioning` | Beta | `true` | Optionally constrains VFIO claims to partitions managed by Fabric Manager. |
 
 Refer to the [feature gates reference](../../reference/feature-gates.md) and [constraints](../../reference/feature-gates.md#constraints) for details.
 
@@ -27,7 +27,7 @@ Refer to the [feature gates reference](../../reference/feature-gates.md) and [co
 
 - Meet the general driver [prerequisites](../../prerequisites.md).
 - **IOMMU enabled** on GPU nodes intended for VFIO passthrough. Without IOMMU, the GPU kubelet plugin continues serving normal GPU devices but does not advertise VFIO devices.
-- Enable the `PassthroughSupport` and `DeviceMetadata` feature gates in the DRA Driver.
+- Enable the `PassthroughSupport` feature gate in the DRA Driver, and keep the `DeviceMetadata` feature gate enabled, which is the default.
 - Use **KubeVirt v1.8.0 or later** with the **`GPUsWithDRA`** feature gate enabled. This gate is enabled by default from KubeVirt v1.9.0, so it only needs to be set explicitly on v1.8.x.
 
 ### NVIDIA Grace VFIO module selection
@@ -103,7 +103,7 @@ For example, on NVIDIA Grace systems, the kubelet plugin automatically selects t
 
 ## Install the DRA Driver
 
-Install the driver with passthrough support and device metadata:
+Install the driver with passthrough support. Device metadata is enabled by default:
 
 ```bash
 helm upgrade -i dra-driver-nvidia-gpu oci://registry.k8s.io/dra-driver-nvidia/charts/dra-driver-nvidia-gpu \
@@ -114,8 +114,7 @@ helm upgrade -i dra-driver-nvidia-gpu oci://registry.k8s.io/dra-driver-nvidia/ch
     --set resources.computeDomains.enabled=false \
     --set gpuResourcesEnabledOverride=true \
     --set nvidiaDriverRoot=/ \
-    --set featureGates.PassthroughSupport=true \
-    --set featureGates.DeviceMetadata=true
+    --set featureGates.PassthroughSupport=true
 ```
 
 Set `nvidiaDriverRoot` based on how the NVIDIA driver is installed on your nodes:
@@ -132,25 +131,17 @@ claims with `vfio.gpu.nvidia.com` device classes.
 The partitioning also supports full-GPU claims and does not depend on `PassthroughSupport`.
 This guide already enables `PassthroughSupport` because the base resource is
 VFIO.
+The `FabricManagerPartitioning` gate is enabled by default, and takes effect
+only on nodes where the GPU kubelet plugin can use Fabric Manager.
 
-Before enabling the gate, configure Fabric Manager with `FABRIC_MODE=1` and
+To use it, configure Fabric Manager with `FABRIC_MODE=1` and
 add a `partitionN` constraint to each VFIO claim that needs NVSwitch
 connectivity, so that it selects one complete published partition.
 Refer to [Fabric Manager partitioning](fabric-manager-partitioning.md) for
 platform prerequisites, claim migration, topology inspection, and
 troubleshooting.
 
-Enable the optional gate on the existing Helm release:
-
-```bash
-helm upgrade -i dra-driver-nvidia-gpu oci://registry.k8s.io/dra-driver-nvidia/charts/dra-driver-nvidia-gpu \
-    --version {{< param "driver_version" >}} \
-    --namespace dra-driver-nvidia-gpu \
-    --reuse-values \
-    --set featureGates.FabricManagerPartitioning=true
-```
-
-With the gate enabled, VFIO ResourceSlice devices publish `gpuModuleID` and
+On those nodes, VFIO ResourceSlice devices publish `gpuModuleID` and
 the `partitionN` attributes reported for each physical GPU.
 For claims with a `partitionN` constraint, the GPU kubelet plugin activates the
 exact partition before binding the selected GPUs to VFIO and deactivates it

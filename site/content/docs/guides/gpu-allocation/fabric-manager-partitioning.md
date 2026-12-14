@@ -21,8 +21,7 @@ Choose a base resource type first:
 | VFIO passthrough (`vfio.gpu.nvidia.com`) | Supported | `FabricManagerPartitioning`, `PassthroughSupport` |
 | MIG slice (`mig.nvidia.com`) | Not supported | — |
 
-`FabricManagerPartitioning` does not require `PassthroughSupport`.
-Enable `PassthroughSupport` only when you also need VFIO devices.
+`FabricManagerPartitioning` is a Beta feature gate, enabled by default.
 For all other feature-gate dependencies and incompatibilities, refer to
 [Feature gate constraints](../../reference/feature-gates.md#constraints).
 
@@ -87,15 +86,15 @@ The driver verifies that it can find the Fabric Manager client library,
 connect to Fabric Manager, and read the reported topology.
 The driver cannot verify that the platform is in the supported-product list or
 identify how Fabric Manager was started.
-Verify the platform support and the environment variables configuration before enabling
-the feature.
+Verify the platform support and the environment variables configuration before
+running Fabric Manager with `FABRIC_MODE=1`.
 
-Update the claims that need NVSwitch connectivity before enabling this
-feature.
+Update the claims that need NVSwitch connectivity before you run Fabric
+Manager with `FABRIC_MODE=1`.
 On a participating Fabric Manager node, only claims with a
 `gpu.nvidia.com/partitionN` `matchAttribute` constraint activate a partition.
 Existing claims without the constraint keep running, but their GPUs do not
-use the NVSwitch fabric while the gate is enabled.
+use the NVSwitch fabric.
 Selecting GPUs with a CEL expression on `gpuModuleID` or `partitionN` does not
 activate a partition.
 
@@ -111,31 +110,25 @@ configuration supported.
 
 ## Enable Fabric Manager partitioning
 
-Enable the gate on the existing Helm release:
-
-```bash
-helm upgrade -i dra-driver-nvidia-gpu oci://registry.k8s.io/dra-driver-nvidia/charts/dra-driver-nvidia-gpu \
-    --version {{< param "driver_version" >}} \
-    --namespace dra-driver-nvidia-gpu \
-    --reuse-values \
-    --set featureGates.FabricManagerPartitioning=true
-```
-
-For VFIO allocations, also enable `PassthroughSupport` and follow the
+`FabricManagerPartitioning` is enabled by default, so you do not need to set
+any feature gate.
+For VFIO allocations, enable `PassthroughSupport` and follow the
 [KubeVirt VFIO GPU passthrough guide](kubevirt-vfio-gpu-passthrough.md) for
-the remaining VFIO prerequisites:
-
-```bash
-helm upgrade -i dra-driver-nvidia-gpu oci://registry.k8s.io/dra-driver-nvidia/charts/dra-driver-nvidia-gpu \
-    --version {{< param "driver_version" >}} \
-    --namespace dra-driver-nvidia-gpu \
-    --reuse-values \
-    --set featureGates.FabricManagerPartitioning=true \
-    --set featureGates.PassthroughSupport=true
-```
+the remaining VFIO prerequisites.
 
 On nodes where the driver does not detect an NVSwitch or an NVLink 5
 switch-managed fabric, it skips Fabric Manager initialization.
+
+To turn off Fabric Manager partitioning on every node, disable the gate on the
+existing Helm release:
+
+```bash
+helm upgrade -i dra-driver-nvidia-gpu oci://registry.k8s.io/dra-driver-nvidia/charts/dra-driver-nvidia-gpu \
+    --version {{< param "driver_version" >}} \
+    --namespace dra-driver-nvidia-gpu \
+    --reuse-values \
+    --set featureGates.FabricManagerPartitioning=false
+```
 
 ## Inspect the published partitions
 
@@ -317,7 +310,7 @@ kubectl logs -n dra-driver-nvidia-gpu \
 | `partitionN matchAttribute constraint must apply to every full-GPU and VFIO request` | Apply the `partitionN` constraint to all full-GPU and VFIO requests in the claim, or move the other requests to a separate claim. |
 | Pod runs but GPUs have no NVLink connectivity | Confirm that the claim has a `matchAttribute: gpu.nvidia.com/partitionN` constraint. Claims without it do not activate a partition. |
 | `no member for GPU` or missing FM attributes | Compare the GPU UUID and PCI address with the members returned by FM, or the NVML module ID when FM omits identities. GPUs missing from the FM topology have no partition attributes; conflicting identities are rejected. |
-| No FM attributes on the node | Confirm that the gate is enabled and that the driver detects an NVSwitch or NVLink 5 switch-managed fabric on the node. |
+| No FM attributes on the node | Confirm that the gate is not set to `false` and that the driver detects an NVSwitch or NVLink 5 switch-managed fabric on the node. |
 
 If a VFIO workload remains in `ContainerCreating` after its partition is
 selected, continue with the VFIO-specific

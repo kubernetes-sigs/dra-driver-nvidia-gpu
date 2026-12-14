@@ -137,6 +137,19 @@ Check for the existence of an element in a list
 {{- end }}
 
 {{/*
+Check whether a driver feature gate is enabled, falling back to the gate's
+default in the driver when featureGates does not set it. Returns "true" or an
+empty string. Usage:
+  include "dra-driver-nvidia-gpu.featureGateEnabled" (dict "root" . "gate" "MPSSupport" "default" true)
+*/}}
+{{- define "dra-driver-nvidia-gpu.featureGateEnabled" -}}
+  {{- $gates := .root.Values.featureGates | default dict -}}
+  {{- if dig .gate .default $gates -}}
+    true
+  {{- end -}}
+{{- end }}
+
+{{/*
 Filter a list by a set of valid values
 */}}
 {{- define "dra-driver-nvidia-gpu.filterList" -}}

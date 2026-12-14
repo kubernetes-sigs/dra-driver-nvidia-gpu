@@ -18,6 +18,7 @@ package featuregates
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -81,9 +82,7 @@ const (
 	// set exactly matches the claim's allocated physical GPUs; a non-matching
 	// set fails Prepare. ResourceClaims should constrain allocation with
 	// matchAttribute on gpu.nvidia.com/partitionN. Requires Fabric Manager
-	// running with FABRIC_MODE=1. Independent of PassthroughSupport: with both
-	// gates on, full-GPU and VFIO claims are partitioned; with only this gate
-	// on, only full-GPU claims are.
+	// running with FABRIC_MODE=1. Applicable to full-GPU and VFIO claims.
 	FabricManagerPartitioning featuregate.Feature = "FabricManagerPartitioning"
 
 	// HostManagedIMEXDaemon gates whether the imex deployment mode
@@ -145,12 +144,22 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
 			PreRelease: featuregate.Alpha,
 			Version:    version.MajorMinor(0, 2),
 		},
+		{
+			Default:    true,
+			PreRelease: featuregate.Beta,
+			Version:    version.MajorMinor(0, 6),
+		},
 	},
 	MPSSupport: {
 		{
 			Default:    false,
 			PreRelease: featuregate.Alpha,
 			Version:    version.MajorMinor(0, 2),
+		},
+		{
+			Default:    true,
+			PreRelease: featuregate.Beta,
+			Version:    version.MajorMinor(0, 6),
 		},
 	},
 	IMEXDaemonsWithDNSNames: {
@@ -201,12 +210,22 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
 			PreRelease: featuregate.Alpha,
 			Version:    version.MajorMinor(0, 4),
 		},
+		{
+			Default:    true,
+			PreRelease: featuregate.Beta,
+			Version:    version.MajorMinor(0, 6),
+		},
 	},
 	FabricManagerPartitioning: {
 		{
 			Default:    false,
 			PreRelease: featuregate.Alpha,
 			Version:    version.MajorMinor(0, 5),
+		},
+		{
+			Default:    true,
+			PreRelease: featuregate.Beta,
+			Version:    version.MajorMinor(0, 6),
 		},
 	},
 	HostManagedIMEXDaemon: {
@@ -302,30 +321,55 @@ func newFeatureGates(version *version.Version) featuregate.MutableVersionedFeatu
 
 // ValidateFeatureGates validates feature gate dependencies and returns an error if
 // any dependencies are not satisfied.
+//
+// Beta gates are enabled by default, so a conflict may involve a gate the user
+// never set. The errors therefore name the settings that resolve the conflict
+// rather than silently disabling a gate on the user's behalf.
 func ValidateFeatureGates() error {
 	// ComputeDomainCliques requires IMEXDaemonsWithDNSNames
 	if Enabled(ComputeDomainCliques) && !Enabled(IMEXDaemonsWithDNSNames) {
-		return fmt.Errorf("feature gate %s requires %s to also be enabled", ComputeDomainCliques, IMEXDaemonsWithDNSNames)
+		return requiresError(ComputeDomainCliques, IMEXDaemonsWithDNSNames)
 	}
 
 	// Static IMEX daemons register in cliques and serve reserved channels.
 	if Enabled(ComputeDomainDaemonSet) {
 		for _, required := range []featuregate.Feature{ComputeDomainCliques, ComputeDomainChannelReservations} {
 			if !Enabled(required) {
-				return fmt.Errorf("feature gate %s requires %s to also be enabled", ComputeDomainDaemonSet, required)
+				return requiresError(ComputeDomainDaemonSet, required)
 			}
 		}
 	}
 
 	if Enabled(PassthroughSupport) && Enabled(NVMLDeviceHealthCheck) {
-		return fmt.Errorf("feature gate %s is currently mutually exclusive with %s", PassthroughSupport, NVMLDeviceHealthCheck)
-	}
-
-	if Enabled(DeviceMetadata) && !Enabled(PassthroughSupport) {
-		return fmt.Errorf("feature gate %s requires %s to also be enabled", DeviceMetadata, PassthroughSupport)
+		return mutuallyExclusiveError(PassthroughSupport, NVMLDeviceHealthCheck)
 	}
 
 	return nil
+}
+
+func requiresError(feature, required featuregate.Feature) error {
+	return fmt.Errorf("feature gate %s requires %s to also be enabled: set %s=true or %s=false%s",
+		feature, required, required, feature, enabledByDefaultNote(feature))
+}
+
+func mutuallyExclusiveError(a, b featuregate.Feature) error {
+	return fmt.Errorf("feature gate %s is currently mutually exclusive with %s: set %s=false or %s=false%s",
+		a, b, a, b, enabledByDefaultNote(a, b))
+}
+
+// enabledByDefaultNote names the enabled gates that the user did not set
+// explicitly, which would otherwise be a confusing part of a conflict.
+func enabledByDefaultNote(features ...featuregate.Feature) string {
+	var defaulted []string
+	for _, f := range features {
+		if Enabled(f) && !FeatureGates().ExplicitlySet(f) {
+			defaulted = append(defaulted, string(f))
+		}
+	}
+	if len(defaulted) == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (%s enabled by default)", strings.Join(defaulted, ", "))
 }
 
 // Enabled returns true if the specified feature gate is enabled in the global FeatureGates singleton.
