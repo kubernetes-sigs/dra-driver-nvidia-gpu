@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	resourceapi "k8s.io/api/resource/v1"
+	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/fabricmanager"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
@@ -137,13 +138,89 @@ func TestFabricPartitionLifecycleGPUIdentity(t *testing.T) {
 				device = &AllocatableDevice{Vfio: &VfioDeviceInfo{UUID: "synthetic-vfio-uuid", parent: gpu}}
 			}
 			state := &DeviceState{fmManager: manager, config: &Config{flags: &Flags{}}, perGPUAllocatable: &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{PCIBusID(gpu.pciBusID): {"device": device}}}}
-			claim := &resourceapi.ResourceClaim{Status: resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{Results: []resourceapi.DeviceRequestAllocationResult{{Driver: DriverName, Device: "device"}}}}}}
+			claim := &resourceapi.ResourceClaim{Status: resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{Results: []resourceapi.DeviceRequestAllocationResult{{Driver: DriverName, Request: "gpus", Device: "device"}}}}}}
+			require.NoError(t, state.activateFabricPartition(claim))
+			require.Empty(t, client.activatedIDs, "claim without a partition constraint must not activate")
+			claim.Spec.Devices.Constraints = []resourceapi.DeviceConstraint{{
+				Requests:       []string{"gpus"},
+				MatchAttribute: ptr.To(resourceapi.FullyQualifiedName(DriverName + "/partition1")),
+			}}
 			require.NoError(t, state.activateFabricPartition(claim))
 			require.Equal(t, []int{33}, client.activatedIDs)
 			require.NoError(t, state.activateFabricPartition(claim))
 			require.Equal(t, []int{33}, client.activatedIDs, "retry must not reactivate")
 			require.NoError(t, state.deactivateFabricPartition("claim", &PreparedClaim{Status: claim.Status}, nil))
 			require.Equal(t, []int{33}, client.deactivatedIDs)
+		})
+	}
+}
+
+func TestActivateFabricPartitionRequiresPartitionConstraint(t *testing.T) {
+	partition2 := resourceapi.FullyQualifiedName(DriverName + "/partition2")
+	for name, tc := range map[string]struct {
+		modules       []int
+		constraints   []resourceapi.DeviceConstraint
+		selector      string
+		wantActivated []int
+		wantError     bool
+	}{
+		"CEL-pinned pair": {
+			modules:       []int{4, 3},
+			selector:      `device.attributes["gpu.nvidia.com"].type == "gpu" && device.attributes["gpu.nvidia.com"].partition2 == 18`,
+			wantActivated: []int{18},
+		},
+		"unconstrained pair across partitions": {
+			modules: []int{1, 3},
+		},
+		"unconstrained pair forming a partition": {
+			modules: []int{4, 3},
+		},
+		"constrained pair": {
+			modules:       []int{4, 3},
+			constraints:   []resourceapi.DeviceConstraint{{Requests: []string{"gpus"}, MatchAttribute: &partition2}},
+			wantActivated: []int{18},
+		},
+		"constrained pair not matching a partition": {
+			modules:     []int{1, 3},
+			constraints: []resourceapi.DeviceConstraint{{Requests: []string{"gpus"}, MatchAttribute: &partition2}},
+			wantError:   true,
+		},
+		"constraint on another request": {
+			modules:     []int{4, 3},
+			constraints: []resourceapi.DeviceConstraint{{Requests: []string{"other"}, MatchAttribute: &partition2}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			partitions, gpus := a100FabricIdentityFixture()
+			client := &testFMClient{partitions: partitions}
+			manager, err := fabricmanager.Open(client)
+			require.NoError(t, err)
+			defer manager.Close()
+			allocatables := make(map[PCIBusID]AllocatableDevices)
+			var results []resourceapi.DeviceRequestAllocationResult
+			for _, module := range tc.modules {
+				gpu := gpus[module]
+				device := fmt.Sprintf("gpu-%d", module)
+				allocatables[PCIBusID(gpu.pciBusID)] = AllocatableDevices{device: &AllocatableDevice{Gpu: gpu}}
+				results = append(results, resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: "gpus", Device: device})
+			}
+			state := &DeviceState{fmManager: manager, perGPUAllocatable: &PerGPUAllocatableDevices{allocatablesMap: allocatables}}
+			request := resourceapi.DeviceRequest{Name: "gpus", Exactly: &resourceapi.ExactDeviceRequest{}}
+			if tc.selector != "" {
+				request.Exactly.Selectors = []resourceapi.DeviceSelector{{CEL: &resourceapi.CELDeviceSelector{Expression: tc.selector}}}
+			}
+			claim := &resourceapi.ResourceClaim{
+				Spec:   resourceapi.ResourceClaimSpec{Devices: resourceapi.DeviceClaim{Requests: []resourceapi.DeviceRequest{request}, Constraints: tc.constraints}},
+				Status: resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{Results: results}}},
+			}
+			err = state.activateFabricPartition(claim)
+			if tc.wantError {
+				require.Error(t, err)
+				require.Empty(t, client.activatedIDs)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantActivated, client.activatedIDs)
 		})
 	}
 }

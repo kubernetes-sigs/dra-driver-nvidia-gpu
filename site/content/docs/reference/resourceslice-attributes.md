@@ -290,7 +290,11 @@ constraints:
   matchAttribute: gpu.nvidia.com/partition2
 ```
 
-You can also use a CEL selector for a known node-local module identifier:
+The driver activates a Fabric Manager partition only for claims with a
+`partitionN` `matchAttribute` constraint.
+
+You can also use a CEL selector for a known node-local module identifier.
+A selector alone does not activate a partition:
 
 ```text
 device.attributes['gpu.nvidia.com'].gpuModuleID == 1
