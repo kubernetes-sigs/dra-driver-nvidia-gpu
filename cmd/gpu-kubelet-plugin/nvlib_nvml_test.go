@@ -112,9 +112,10 @@ func (d fakeNVDevice) GetGpuInstancePossiblePlacements(*nvml.GpuInstanceProfileI
 
 type fakeNVMLGPU struct {
 	nvml.Device
-	migDevice nvml.Device
-	gi        nvml.GpuInstance
-	giProfile nvml.GpuInstanceProfileInfo
+	migDevice      nvml.Device
+	gi             nvml.GpuInstance
+	getInstanceRet nvml.Return
+	giProfile      nvml.GpuInstanceProfileInfo
 	// giProfiles maps a GPU instance profile index to its info. When nil,
 	// index 0 maps to giProfile. Unmapped indices yield ERROR_NOT_SUPPORTED.
 	giProfiles      map[int]nvml.GpuInstanceProfileInfo
@@ -136,7 +137,7 @@ func (d *fakeNVMLGPU) GetMigDeviceHandleByIndex(int) (nvml.Device, nvml.Return) 
 }
 
 func (d *fakeNVMLGPU) GetGpuInstanceById(int) (nvml.GpuInstance, nvml.Return) {
-	return d.gi, nvml.SUCCESS
+	return d.gi, d.getInstanceRet
 }
 
 // GetGpuInstances models NVML listing the GPU instances of a profile,

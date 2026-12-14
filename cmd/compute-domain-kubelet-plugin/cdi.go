@@ -262,9 +262,14 @@ func (cdi *CDIHandler) CreateClaimSpecFile(claimUID string, preparedDevices Prep
 	return cdi.cache.WriteSpec(spec.Raw(), specName)
 }
 
+// DeleteClaimSpecFileIfExists removes the claim's CDI spec and succeeds if it is
+// already absent, so Unprepare can retry the cleanup.
 func (cdi *CDIHandler) DeleteClaimSpecFileIfExists(claimUID string) error {
 	specName := cdiapi.GenerateTransientSpecName(cdi.vendor, cdi.claimClass, claimUID)
-	return cdi.cache.RemoveSpec(specName)
+	if err := cdi.cache.RemoveSpec(specName); err != nil {
+		return fmt.Errorf("unable to delete CDI spec file for claim %s: %w", claimUID, err)
+	}
+	return nil
 }
 
 func (cdi *CDIHandler) GetStandardDevice(device *AllocatableDevice) string {

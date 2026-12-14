@@ -32,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
+	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -312,6 +313,8 @@ func TestResourceClaimRequestsReturnOnceEveryClaimHasAResult(t *testing.T) {
 func testRequestDriver(t *testing.T, lockHeld bool) *driver {
 	t.Helper()
 
+	cache, err := cdiapi.NewCache(cdiapi.WithSpecDirs(t.TempDir()), cdiapi.WithAutoRefresh(false))
+	require.NoError(t, err)
 	lockPath := filepath.Join(t.TempDir(), DriverPrepUprepFlockFileName)
 	if lockHeld {
 		release, err := flock.NewFlock(lockPath).Acquire(t.Context())
@@ -320,7 +323,10 @@ func testRequestDriver(t *testing.T, lockHeld bool) *driver {
 	}
 	return &driver{
 		pulock: flock.NewFlock(lockPath),
-		state:  &DeviceState{checkpointManager: &fakeCheckpointManager{checkpoint: checkpointWithClaims(nil)}},
+		state: &DeviceState{
+			checkpointManager: &fakeCheckpointManager{checkpoint: checkpointWithClaims(nil)},
+			cdi:               &CDIHandler{cache: cache, vendor: cdiVendor, claimClass: cdiClaimClass},
+		},
 	}
 }
 

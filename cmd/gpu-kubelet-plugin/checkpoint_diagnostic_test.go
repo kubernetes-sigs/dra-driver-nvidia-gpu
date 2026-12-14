@@ -26,9 +26,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"k8s.io/klog/v2"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
-	cperrors "k8s.io/kubernetes/pkg/kubelet/checkpointmanager/errors"
 
+	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager"
+	cperrors "sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager/errors"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flock"
 )
 
@@ -78,7 +78,7 @@ func TestCheckpointChecksumDiagnostics(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(dir, DriverPluginCheckpointFileBasename), tc.data, 0600))
 			cp, err := state.getCheckpoint(context.Background())
 			require.Nil(t, cp)
-			require.ErrorIs(t, err, cperrors.CorruptCheckpointError{})
+			require.ErrorIs(t, err, cperrors.ErrCorruptCheckpoint)
 			klog.Flush()
 			if tc.v3 {
 				require.ErrorIs(t, err, errV3Checksum)

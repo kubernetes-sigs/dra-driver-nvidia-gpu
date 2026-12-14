@@ -19,8 +19,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -32,15 +37,18 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	"k8s.io/utils/ptr"
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
+	cdispec "tags.cncf.io/container-device-interface/specs-go"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	configapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager"
+	cperrors "sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager/errors"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/common"
 	pkgflags "sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flags"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/imex"
@@ -89,13 +97,21 @@ func (m *fakeCheckpointManager) GetCheckpoint(_ string, checkpoint checkpointman
 	return nil
 }
 
-func (m *fakeCheckpointManager) RemoveCheckpoint(_ string) error {
-	m.checkpoint = nil
-	return nil
-}
-
 func (m *fakeCheckpointManager) ListCheckpoints() ([]string, error) {
 	return m.list, nil
+}
+
+type checkpointReplacementError struct {
+	checkpointmanager.CheckpointManager
+	err error
+}
+
+func (m checkpointReplacementError) CreateCheckpoint(key string, cp checkpointmanager.Checkpoint) error {
+	if err := m.CheckpointManager.CreateCheckpoint(key, cp); err != nil {
+		return err
+	}
+	// Model a directory sync failure after the updated checkpoint is visible.
+	return &cperrors.CheckpointReplacedError{Err: m.err}
 }
 
 func TestGetOpaqueDeviceConfigs(t *testing.T) {
@@ -824,9 +840,12 @@ func TestDeleteExpiredPrepareAbortedClaimsFromCheckpoint(t *testing.T) {
 	assert.Contains(t, stored, "completed")
 }
 
-func TestUnprepareMissingClaimIsNoop(t *testing.T) {
+func TestUnprepareSucceedsWithoutClaimOrCDISpec(t *testing.T) {
+	cache, err := cdiapi.NewCache(cdiapi.WithSpecDirs(t.TempDir()), cdiapi.WithAutoRefresh(false))
+	require.NoError(t, err)
 	state := &DeviceState{
 		checkpointManager: &fakeCheckpointManager{checkpoint: checkpointWithClaims(nil)},
+		cdi:               &CDIHandler{cache: cache, vendor: cdiVendor, claimClass: cdiClaimClass},
 	}
 	claimRef := kubeletplugin.NamespacedObject{
 		NamespacedName: types.NamespacedName{
@@ -836,9 +855,87 @@ func TestUnprepareMissingClaimIsNoop(t *testing.T) {
 		UID: "missing-uid",
 	}
 
-	err := state.Unprepare(context.Background(), claimRef)
+	require.NoError(t, state.Unprepare(t.Context(), claimRef))
+}
 
-	require.NoError(t, err)
+func TestUnprepareRetriesCDICleanupAfterCheckpointReplacement(t *testing.T) {
+	const claimUID = "claim-uid"
+	const nodeName = "checkpoint-compute-domain-metrics"
+	claimRef := kubeletplugin.NamespacedObject{
+		UID:            claimUID,
+		NamespacedName: types.NamespacedName{Namespace: "default", Name: "claim"},
+	}
+	syncErr := errors.New("sync checkpoint directory after replacement")
+	for name, initialState := range map[string]ClaimCheckpointState{
+		"completed claim removed":         ClaimCheckpointStatePrepareCompleted,
+		"partial claim marked as aborted": ClaimCheckpointStatePrepareStarted,
+	} {
+		t.Run(name, func(t *testing.T) {
+			edits := &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{Env: []string{"TEST=1"}}}
+			preparedDevices := PreparedDevices{{
+				ConfigState: DeviceConfigState{containerEdits: edits},
+				Devices: PreparedDeviceList{{Channel: &PreparedComputeDomainChannel{
+					Info:   &ComputeDomainChannelInfo{ID: sharedChannelID},
+					Device: &CheckpointedDevice{DeviceName: imex.ChannelDeviceName},
+				}}},
+			}}
+			cp := checkpointWithClaims(map[string]PreparedClaim{
+				claimUID: {
+					CheckpointState: initialState,
+					PreparedDevices: preparedDevices,
+					Status: claimStatus([]resourceapi.DeviceRequestAllocationResult{
+						allocationResult("channel-request", DriverName, "channel-0", nil),
+					}),
+				},
+			})
+			manager, err := checkpointmanager.NewCheckpointManager(t.TempDir())
+			require.NoError(t, err)
+			require.NoError(t, manager.CreateCheckpoint(DriverPluginCheckpointFileBasename, cp))
+
+			cdiDir := t.TempDir()
+			cache, err := cdiapi.NewCache(cdiapi.WithSpecDirs(cdiDir), cdiapi.WithAutoRefresh(false))
+			require.NoError(t, err)
+			state := testDeviceState()
+			state.config = hostManagedConfig()
+			state.config.flags.nodeName = nodeName
+			state.checkpointManager = checkpointReplacementError{CheckpointManager: manager, err: syncErr}
+			state.cdi = &CDIHandler{cache: cache, vendor: cdiVendor, claimClass: cdiClaimClass}
+			require.NoError(t, state.cdi.CreateClaimSpecFile(claimUID, preparedDevices))
+			specs, err := os.ReadDir(cdiDir)
+			require.NoError(t, err)
+			require.Len(t, specs, 1)
+			specPath := filepath.Join(cdiDir, specs[0].Name())
+
+			syncPreparedDevicesGaugeFromCheckpoint(nodeName, cp)
+			if initialState == ClaimCheckpointStatePrepareCompleted {
+				requirePreparedDeviceGauge(t, nodeName, ComputeDomainChannelType, 1)
+			}
+			require.ErrorIs(t, state.Unprepare(t.Context(), claimRef), syncErr)
+			requirePreparedDeviceGauge(t, nodeName, ComputeDomainChannelType, 0)
+			stored, err := state.getCheckpoint()
+			require.NoError(t, err)
+			if initialState == ClaimCheckpointStatePrepareCompleted {
+				require.NotContains(t, stored.V3.PreparedClaims, claimUID)
+				require.FileExists(t, specPath)
+			} else {
+				require.Equal(t, ClaimCheckpointStatePrepareAborted, stored.V3.PreparedClaims[claimUID].CheckpointState)
+				require.NoFileExists(t, specPath, "periodic cleanup will skip a claim marked PrepareAborted")
+			}
+
+			require.NoError(t, state.Unprepare(t.Context(), claimRef))
+			requirePreparedDeviceGauge(t, nodeName, ComputeDomainChannelType, 0)
+			require.NoFileExists(t, specPath)
+			require.NoError(t, state.Unprepare(t.Context(), claimRef))
+		})
+	}
+}
+
+func requirePreparedDeviceGauge(t *testing.T, nodeName, deviceType string, count int) {
+	t.Helper()
+	response := httptest.NewRecorder()
+	legacyregistry.Handler().ServeHTTP(response, httptest.NewRequest("GET", "/metrics", nil))
+	want := fmt.Sprintf("nvidia_dra_prepared_devices{device_type=%q,driver=%q,node=%q} %d\n", deviceType, DriverName, nodeName, count)
+	require.True(t, strings.Contains(response.Body.String(), want), "missing metric sample %q", want)
 }
 
 func hostManagedConfig() *Config {

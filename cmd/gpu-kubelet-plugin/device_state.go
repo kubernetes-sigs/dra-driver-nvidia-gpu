@@ -23,7 +23,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -40,8 +39,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/klog/v2"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
-	cperrors "k8s.io/kubernetes/pkg/kubelet/checkpointmanager/errors"
 	"k8s.io/mount-utils"
 	"k8s.io/utils/ptr"
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
@@ -49,6 +46,8 @@ import (
 	"github.com/sirupsen/logrus"
 
 	configapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager"
+	cperrors "sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager/errors"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/common"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/lookup/root"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/bootid"
@@ -381,6 +380,14 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 		return nil, fmt.Errorf("unable to prepare claim %v: %w", claimUID, err)
 	}
 
+	var reusedMIGDevices map[DeviceName]*MigLiveTuple
+	if featuregates.Enabled(featuregates.DynamicMIG) {
+		reusedMIGDevices, err = s.resolveReusedMIGDevices(claim, cp)
+		if err != nil {
+			return nil, fmt.Errorf("unable to prepare claim %v: %w", claimUID, err)
+		}
+	}
+
 	if featuregates.Enabled(featuregates.MPSSupport) {
 		if err := s.validateMpsClaim(claim); err != nil {
 			return nil, fmt.Errorf("unable to prepare claim %v: %w", claimUID, err)
@@ -412,7 +419,7 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 	}
 
 	tprep0 := time.Now()
-	preparedDevices, err := s.prepareDevices(ctx, claim, cp)
+	preparedDevices, err := s.prepareDevices(ctx, claim, cp, reusedMIGDevices)
 	klog.V(6).Infof("t_prep_core %.3f s (claim %s)", time.Since(tprep0).Seconds(), ResourceClaimToString(claim))
 	if err != nil {
 		return nil, fmt.Errorf("failed to prepare devices: %w", err)
@@ -550,14 +557,12 @@ func (s *DeviceState) DestroyUnknownMIGDevices(ctx context.Context) {
 }
 
 // Unprepare returns true when cleanup removes a Dynamic MIG XID taint and the
-// caller must republish the ResourceSlice.
+// caller must republish the ResourceSlice, including after a directory sync error.
 // TODO: May be replace this bool with a general resource-change result if Unprepare
 // starts reporting other changes that require republishing.
 func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.NamespacedObject) (bool, error) {
 	s.Lock()
-	// Deferred first so that it runs after Unlock: a taint cleared by
-	// unprepareDevices is reported once, after Unprepare finishes, even when
-	// a later step fails.
+	// Run after Unlock so health watchers can read the updated state.
 	defer s.notifyTaintsChanged()
 	defer s.Unlock()
 	klog.V(6).Infof("Unprepare() for claim '%s'", claimRef.String())
@@ -578,14 +583,14 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 		return false, nil
 	}
 
-	var taintRemoved bool
+	var destroyedMIGDevices []DeviceName
 	switch pc.CheckpointState {
 	case ClaimCheckpointStatePrepareStarted:
 		if err := s.unpreparePartiallyPreparedClaim(ctx, claimUID, pc, checkpoint); err != nil {
 			return false, fmt.Errorf("failed to unprepare partially prepared claim %s: %w", claimRef.String(), err)
 		}
 	case ClaimCheckpointStatePrepareCompleted:
-		taintRemoved, err = s.unprepareDevices(ctx, claimUID, pc.PreparedDevices, checkpoint)
+		destroyedMIGDevices, err = s.unprepareDevices(ctx, claimUID, pc.PreparedDevices, checkpoint)
 		if err != nil {
 			return false, fmt.Errorf("failed to unprepare devices for claim %s: %w", claimRef.String(), err)
 		}
@@ -655,9 +660,20 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 	// PreparedClaims map.
 	err = s.deleteClaimFromCheckpoint(ctx, claimRef)
 	if err != nil {
-		return false, fmt.Errorf("error deleting claim from checkpoint: %w", err)
+		err = fmt.Errorf("error deleting claim from checkpoint: %w", err)
+		if _, replaced := errors.AsType[*cperrors.CheckpointReplacedError](err); !replaced {
+			return false, err
+		}
 	}
-	return taintRemoved, nil
+	// Keep the taints until readers can no longer discover the destroyed MIG
+	// instances through this claim's checkpoint entry.
+	var taintRemoved bool
+	for _, name := range destroyedMIGDevices {
+		if s.clearDynamicMIGXIDTaint(name) {
+			taintRemoved = true
+		}
+	}
+	return taintRemoved, err
 }
 
 // Rollback previously partially prepared claim.
@@ -896,10 +912,11 @@ func (s *DeviceState) createCheckpoint(ctx context.Context, cp *Checkpoint) erro
 	klog.V(7).Info("acquired cplock (createCheckpoint)")
 	err = s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFileBasename, cp)
 	klog.V(7).Info("create cp: done")
-	if err != nil {
-		return err
+	if _, replaced := errors.AsType[*cperrors.CheckpointReplacedError](err); replaced {
+		// Startup returns before reconciling the new checkpoint on this path.
+		syncPreparedDevicesGaugeFromCheckpoint(s.config.flags.nodeName, cp)
 	}
-	return nil
+	return err
 }
 
 func (s *DeviceState) getCheckpoint(ctx context.Context) (*Checkpoint, error) {
@@ -923,7 +940,7 @@ func (s *DeviceState) getCheckpointForBoot(ctx context.Context, currentBootID st
 	if err := s.checkpointManager.GetCheckpoint(DriverPluginCheckpointFileBasename, reader); err != nil {
 		if errors.Is(err, errV3Checksum) {
 			klog.Errorf("checkpoint failed checksum verification: %v", err)
-		} else if errors.Is(err, cperrors.CorruptCheckpointError{}) {
+		} else if errors.Is(err, cperrors.ErrCorruptCheckpoint) {
 			logCheckpointDiff(s.config.DriverPluginPath(), &checkpoint.Checkpoint)
 		}
 		return nil, err
@@ -934,14 +951,14 @@ func (s *DeviceState) getCheckpointForBoot(ctx context.Context, currentBootID st
 }
 
 // logCheckpointDiff is invoked when GetCheckpoint returns
-// CorruptCheckpointError: the on-disk JSON deserialized cleanly but the
+// ErrCorruptCheckpoint: the on-disk JSON deserialized cleanly but the
 // checksum recomputed at verification time disagrees with the one encoded in
 // the file. The typical cause is a backward-incompatible field addition
 // somewhere in the checkpoint type graph (see issue 1080). Emit a unified diff
 // between the on-disk bytes and what the current binary would re-marshal, so an
 // operator can spot the offending fields immediately.
 func logCheckpointDiff(driverPluginPath string, deserialized *Checkpoint) {
-	ondisk, rerr := os.ReadFile(filepath.Join(driverPluginPath, DriverPluginCheckpointFileBasename))
+	ondisk, rerr := checkpointmanager.ReadCheckpointFile(driverPluginPath, DriverPluginCheckpointFileBasename)
 	remarshaled, merr := json.Marshal(deserialized)
 	if rerr != nil || merr != nil {
 		klog.Errorf("checkpoint failed checksum verification; diagnostic dump unavailable (readErr=%v, marshalErr=%v)", rerr, merr)
@@ -995,11 +1012,13 @@ func (s *DeviceState) updateCheckpoint(ctx context.Context, mutate func(*Checkpo
 	mutate(cp)
 
 	err = s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFileBasename, cp)
+	if _, replaced := errors.AsType[*cperrors.CheckpointReplacedError](err); err == nil || replaced {
+		syncPreparedDevicesGaugeFromCheckpoint(s.config.flags.nodeName, cp)
+	}
 	if err != nil {
 		return fmt.Errorf("unable to create checkpoint: %w", err)
 	}
 	klog.V(6).Infof("t_checkpoint_update_total %.3f s", time.Since(tucp0).Seconds())
-	syncPreparedDevicesGaugeFromCheckpoint(s.config.flags.nodeName, cp)
 	return nil
 }
 
@@ -1064,7 +1083,7 @@ func (s *DeviceState) validateAdminAccessRequest(claim *resourceapi.ResourceClai
 	return nil
 }
 
-func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.ResourceClaim, cp *Checkpoint) (PreparedDevices, error) {
+func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.ResourceClaim, cp *Checkpoint, reusedMIGDevices map[DeviceName]*MigLiveTuple) (PreparedDevices, error) {
 	if claim.Status.Allocation == nil {
 		return nil, fmt.Errorf("claim not yet allocated")
 	}
@@ -1190,9 +1209,9 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 				}
 			case MigDynamicDeviceType:
 				migspec := allocatableDevice.MigDynamic
-				if existingMig := s.getPreparedMigDevice(cp, device.DeviceName); existingMig != nil {
+				if existingMig := reusedMIGDevices[device.DeviceName]; existingMig != nil {
 					preparedDevice.Mig = &PreparedMigDevice{
-						Concrete: existingMig.Concrete,
+						Concrete: existingMig,
 						Device:   device,
 					}
 				} else {
@@ -1232,15 +1251,17 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 	return preparedDevices, nil
 }
 
-func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, devices PreparedDevices, checkpoint *Checkpoint) (bool, error) {
+// unprepareDevices returns the Dynamic MIG instances it tore down. The caller
+// can clear their taints once the claim's removal from the checkpoint is visible.
+func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, devices PreparedDevices, checkpoint *Checkpoint) ([]DeviceName, error) {
 	klog.V(6).Infof("Unpreparing claim '%s', previously prepared devices from checkpoint: %v", claimUID, devices.GetDeviceNames())
-	var taintRemoved bool
+	var destroyedMIGDevices []DeviceName
 	for _, group := range devices {
 		// Unconfigure the vfio-pci devices.
 		if featuregates.Enabled(featuregates.PassthroughSupport) && s.nvdevlib.IsVfioEnabled() {
 			err := s.unprepareVfioDevices(ctx, group.Devices.VfioDevices())
 			if err != nil {
-				return false, fmt.Errorf("error unpreparing VFIO devices: %w", err)
+				return nil, fmt.Errorf("error unpreparing VFIO devices: %w", err)
 			}
 		}
 
@@ -1267,11 +1288,9 @@ func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, dev
 					err := s.nvdevlib.deleteMigDevice(mig)
 					if err != nil {
 						klog.Warningf("Error deleting MIG device %s (UUID %s): %s", device.Mig.Device.DeviceName, mig.MigUUID, err)
-						return false, fmt.Errorf("failed to delete MIG device %s (UUID %s): %w", device.Mig.Device.DeviceName, mig.MigUUID, err)
+						return nil, fmt.Errorf("failed to delete MIG device %s (UUID %s): %w", device.Mig.Device.DeviceName, mig.MigUUID, err)
 					}
-					if s.clearDynamicMIGXIDTaint(device.Mig.Device.DeviceName) {
-						taintRemoved = true
-					}
+					destroyedMIGDevices = append(destroyedMIGDevices, device.Mig.Device.DeviceName)
 				} else {
 					klog.V(4).Infof("Unprepare: static MIG: noop (MIG %s)", device.Mig.Concrete.MigUUID)
 				}
@@ -1282,7 +1301,7 @@ func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, dev
 		if featuregates.Enabled(featuregates.MPSSupport) {
 			mpsControlDaemon := s.mpsManager.NewMpsControlDaemon(claimUID, group)
 			if err := mpsControlDaemon.Stop(ctx); err != nil {
-				return false, fmt.Errorf("error stopping MPS control daemon: %w", err)
+				return nil, fmt.Errorf("error stopping MPS control daemon: %w", err)
 			}
 		}
 		// Reset when time-slicing was applied at prepare (true), or when the
@@ -1308,14 +1327,14 @@ func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, dev
 							klog.Warningf("Unprepare: skip resetting time-slice policy for GPU %s: %v", gpuUUID, err)
 							continue
 						}
-						return false, fmt.Errorf("error setting timeslice for GPU %s: %w", gpuUUID, err)
+						return nil, fmt.Errorf("error setting timeslice for GPU %s: %w", gpuUUID, err)
 					}
 				}
 			}
 		}
 
 	}
-	return taintRemoved, nil
+	return destroyedMIGDevices, nil
 }
 
 // unprepareVfioDevices rebinds each passthrough GPU from vfio-pci back to the
@@ -1430,6 +1449,32 @@ func (s *DeviceState) validateClaimCDIDeviceNodes(claim *resourceapi.ResourceCla
 		}
 	}
 	return nil
+}
+
+// resolveReusedMIGDevices verifies the checkpointed instances Prepare will
+// reuse and returns their live identities without changing the old claims.
+func (s *DeviceState) resolveReusedMIGDevices(claim *resourceapi.ResourceClaim, checkpoint *Checkpoint) (map[DeviceName]*MigLiveTuple, error) {
+	if claim.Status.Allocation == nil {
+		return nil, nil
+	}
+	reused := make(map[DeviceName]*MigLiveTuple)
+	for _, result := range claim.Status.Allocation.Devices.Results {
+		if result.Driver != DriverName {
+			continue
+		}
+		device := s.perGPUAllocatable.GetAllocatableDevice(result.Device)
+		if device == nil || device.Type() != MigDynamicDeviceType {
+			continue
+		}
+		if existing := s.getPreparedMigDevice(checkpoint, result.Device); existing != nil {
+			identity, err := s.nvdevlib.resolveMigDevice(device.MigDynamic, existing.Concrete)
+			if err != nil {
+				return nil, fmt.Errorf("cannot reuse checkpointed MIG device %s: %w", result.Device, err)
+			}
+			reused[result.Device] = identity
+		}
+	}
+	return reused, nil
 }
 
 func (s *DeviceState) applyConfig(ctx context.Context, config configapi.Interface, claim *resourceapi.ResourceClaim, results []*resourceapi.DeviceRequestAllocationResult, cp *Checkpoint) (*DeviceConfigState, error) {

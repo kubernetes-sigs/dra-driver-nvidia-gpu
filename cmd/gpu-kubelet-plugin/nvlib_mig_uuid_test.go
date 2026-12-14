@@ -92,7 +92,7 @@ func TestGetMigDeviceUUID(t *testing.T) {
 			{uuid: "MIG-aaaa", giID: 7, ciID: 0},
 			nil, // empty slot (ERROR_NOT_FOUND)
 			nil, // slot with non-ERROR_NOT_FOUND error
-			{uuid: "MIG-bad-gi", giID: 8, ciID: 0, giIDRet: nvml.ERROR_UNKNOWN},
+			{uuid: "MIG-bad-gi", giID: 8, ciID: 0, giIDRet: nvml.ERROR_GPU_IS_LOST},
 			{uuid: "MIG-bad-ci", giID: 8, ciID: 0, ciIDRet: nvml.ERROR_UNKNOWN},
 			{uuid: "MIG-bbbb", giID: 8, ciID: 0},
 			{uuid: "MIG-cccc", giID: 8, ciID: 1},
@@ -121,8 +121,22 @@ func TestGetMigDeviceUUID(t *testing.T) {
 	_, err = getMigDeviceUUID(parent, 8, 2)
 	require.ErrorContains(t, err, "error getting UUID of MIG device at index 7")
 
-	_, err = getMigDeviceUUID(parent, 9, 0)
-	require.Error(t, err)
+	_, err = getMigDeviceUUID(parent, 8, 3)
+	require.ErrorIs(t, err, nvml.ERROR_INVALID_ARGUMENT)
+	require.ErrorIs(t, err, nvml.ERROR_GPU_IS_LOST)
+	require.ErrorIs(t, err, nvml.ERROR_UNKNOWN)
+	require.ErrorContains(t, err, "GI 8 / CI 3")
+	require.ErrorContains(t, err, "GetMigDeviceHandleByIndex(2)")
+	require.ErrorContains(t, err, "GetGpuInstanceId() at MIG index 3")
+	require.ErrorContains(t, err, "GetComputeInstanceId() at MIG index 4 (GI 8)")
+
+	emptyParent := &fakeParentDevice{migs: []*fakeMigDevice{
+		nil,
+		{giIDRet: nvml.ERROR_NOT_FOUND},
+		{giID: 8, ciIDRet: nvml.ERROR_NOT_FOUND},
+	}}
+	_, err = getMigDeviceUUID(emptyParent, 8, 3)
+	require.EqualError(t, err, "no MIG device found for GI 8 / CI 3")
 
 	parent.maxCountRet = nvml.ERROR_UNKNOWN
 	_, err = getMigDeviceUUID(parent, 7, 0)

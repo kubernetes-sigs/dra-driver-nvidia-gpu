@@ -25,7 +25,7 @@ import (
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/checksum"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager/checksum"
 )
 
 var errV3Checksum = errors.New("verify v3 payload")

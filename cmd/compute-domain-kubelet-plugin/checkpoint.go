@@ -20,7 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/checksum"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager/checksum"
 )
 
 type Checkpoint struct {

@@ -33,9 +33,10 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/checksum"
-	cperrors "k8s.io/kubernetes/pkg/kubelet/checkpointmanager/errors"
+
+	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager/checksum"
+	cperrors "sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager/errors"
 )
 
 func checkpointTestState() *CheckpointV3 {
@@ -270,12 +271,18 @@ func TestCheckpointLegacyFixtures(t *testing.T) {
 		t.Run(version, func(t *testing.T) {
 			original, err := os.ReadFile(filepath.Join("testdata", "checkpoint-"+version+".json"))
 			require.NoError(t, err)
-			legacy := readTestCheckpoint(t, original)
+			dir := t.TempDir()
+			store, err := checkpointmanager.NewCheckpointManager(dir)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, DriverPluginCheckpointFileBasename), original, 0600))
+			legacy := &Checkpoint{}
+			require.NoError(t, store.GetCheckpoint(DriverPluginCheckpointFileBasename, legacy))
 			require.Nil(t, legacy.V3)
 			upgraded, err := legacy.ToLatestVersion()
 			require.NoError(t, err)
 			require.NotEmpty(t, upgraded.V3.PreparedClaims)
-			rewritten, err := upgraded.MarshalCheckpoint()
+			require.NoError(t, store.CreateCheckpoint(DriverPluginCheckpointFileBasename, upgraded))
+			rewritten, err := os.ReadFile(filepath.Join(dir, DriverPluginCheckpointFileBasename))
 			require.NoError(t, err)
 			var projected map[string]json.RawMessage
 			require.NoError(t, json.Unmarshal(rewritten, &projected))
@@ -458,8 +465,7 @@ func TestDecodeV3VerifiesBeforeTypedDecode(t *testing.T) {
 		require.NoError(t, err)
 		_, err = decodeCheckpointV3(raw, observer)
 		require.Error(t, err)
-		var corrupt *cperrors.CorruptCheckpointError
-		require.ErrorAs(t, err, &corrupt)
+		require.ErrorIs(t, err, cperrors.ErrCorruptCheckpoint)
 		assert.False(t, observer.called)
 	}
 	observer := &decodeObserver{}
@@ -525,8 +531,7 @@ func FuzzV3PayloadIntegrity(f *testing.F) {
 		raw, err = json.Marshal(original)
 		require.NoError(t, err)
 		_, err = decodeCheckpointV3(raw, &state)
-		var corrupt *cperrors.CorruptCheckpointError
-		if !errors.As(err, &corrupt) {
+		if !errors.Is(err, cperrors.ErrCorruptCheckpoint) {
 			t.Fatalf("changed payload must fail integrity before decoding: %v", err)
 		}
 	})

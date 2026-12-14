@@ -18,15 +18,32 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	resourceapi "k8s.io/api/resource/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/version"
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	coreclientset "k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/component-base/featuregate"
+	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
+	"k8s.io/dynamic-resource-allocation/resourceslice"
+
+	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager"
+	cperrors "sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager/errors"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flock"
 )
 
 // fakeClientWithVersion returns a fake core clientset whose discovery endpoint
@@ -175,6 +192,222 @@ func TestUnprepareResourceClaimsEmpty(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, results)
 	assert.NotNil(t, results)
+}
+
+type checkpointWriteFailure struct {
+	checkpointmanager.CheckpointManager
+	replaced bool
+	err      error
+}
+
+func (m checkpointWriteFailure) CreateCheckpoint(key string, cp checkpointmanager.Checkpoint) error {
+	if !m.replaced {
+		return m.err
+	}
+	if err := m.CheckpointManager.CreateCheckpoint(key, cp); err != nil {
+		return err
+	}
+	return &cperrors.CheckpointReplacedError{Err: m.err}
+}
+
+type testResourcePublisher func(resourceslice.DriverResources)
+
+func (publish testResourcePublisher) PublishResources(_ context.Context, resources resourceslice.DriverResources) error {
+	publish(resources)
+	return nil
+}
+
+func (testResourcePublisher) Stop() {}
+
+func TestPublishResourcesKeepsNewestHealthTaint(t *testing.T) {
+	enableDynamicMIGForTest(t)
+
+	const nodeName = "test-node"
+	parent := newPartTestGpu(nil, 0)
+	parent.pciBusID = "0000:01:00.0"
+	mig := &AllocatableDevice{MigDynamic: newPartTestMigSpec(parent, 0, 1)}
+	taint := resourceapi.DeviceTaint{Key: TaintKeyXID, Value: "48", Effect: resourceapi.DeviceTaintEffectNoSchedule}
+	config := &Config{flags: &Flags{nodeName: nodeName}}
+
+	cleanupSnapshotReady := make(chan struct{})
+	allowCleanupPublication := make(chan struct{})
+	healthPublicationQueued := make(chan struct{})
+	published := make(chan []resourceapi.DeviceTaint, 2)
+	d := &driver{
+		state: &DeviceState{perGPUAllocatable: &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{
+			parent.pciBusID: {mig.CanonicalName(): mig},
+		}}},
+		pluginhelper: testResourcePublisher(func(resources resourceslice.DriverResources) {
+			taints := resources.Pools[nodeName].Slices[0].Devices[0].Taints
+			if len(taints) == 0 {
+				close(cleanupSnapshotReady)
+				<-allowCleanupPublication
+				published <- taints
+				return
+			}
+			published <- taints
+			close(healthPublicationQueued)
+		}),
+	}
+
+	cleanupErr := make(chan error, 1)
+	go func() { cleanupErr <- d.publishResources(t.Context(), config) }()
+	<-cleanupSnapshotReady
+
+	healthPublicationStarted := make(chan struct{})
+	healthErr := make(chan error, 1)
+	go func() {
+		d.state.AddDeviceTaint(mig, &taint)
+		close(healthPublicationStarted)
+		healthErr <- d.publishResources(t.Context(), config)
+	}()
+	<-healthPublicationStarted
+
+	// An unguarded health publication can queue its snapshot while the cleanup
+	// publication is paused. Give it that opportunity before resuming cleanup.
+	select {
+	case <-healthPublicationQueued:
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(allowCleanupPublication)
+
+	require.NoError(t, <-cleanupErr)
+	require.NoError(t, <-healthErr)
+	require.Empty(t, <-published)
+	require.Equal(t, []resourceapi.DeviceTaint{taint}, <-published)
+}
+
+func requirePreparedDeviceGauge(t *testing.T, nodeName, deviceType string, count int) {
+	t.Helper()
+	response := httptest.NewRecorder()
+	legacyregistry.Handler().ServeHTTP(response, httptest.NewRequest("GET", "/metrics", nil))
+	want := fmt.Sprintf("nvidia_dra_prepared_devices{device_type=%q,driver=%q,node=%q} %d\n", deviceType, DriverName, nodeName, count)
+	require.True(t, strings.Contains(response.Body.String(), want), "missing metric sample %q", want)
+}
+
+func TestUnprepareClearsMIGTaintAfterCheckpointReplacement(t *testing.T) {
+	testGates := map[featuregate.Feature]bool{
+		featuregates.DynamicMIG:            true,
+		featuregates.NVMLDeviceHealthCheck: true,
+		featuregates.MPSSupport:            false,
+		featuregates.PassthroughSupport:    false,
+		featuregates.ConsumableShares:      true,
+	}
+	gates := featuregates.FeatureGates()
+	previous, desired := make(map[string]bool, len(testGates)), make(map[string]bool, len(testGates))
+	for gate, enabled := range testGates {
+		previous[string(gate)] = gates.Enabled(gate)
+		desired[string(gate)] = enabled
+	}
+	t.Cleanup(func() {
+		require.NoError(t, gates.SetFromMap(previous))
+	})
+	require.NoError(t, gates.SetFromMap(desired))
+
+	const nodeName = "checkpoint-mig-metrics"
+	const claimUID = "claim-uid"
+	claimRef := kubeletplugin.NamespacedObject{UID: claimUID}
+	checkpointErr := errors.New("checkpoint write failed")
+	for name, replaced := range map[string]bool{
+		"write fails before replacement": false,
+		"directory sync fails":           true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			parent := newPartTestGpu(nil, 0)
+			parent.pciBusID = "0000:01:00.0"
+			mig := &AllocatableDevice{MigDynamic: newPartTestMigSpec(parent, 0, 1)}
+			taint := resourceapi.DeviceTaint{Key: TaintKeyXID, Effect: resourceapi.DeviceTaintEffectNoSchedule}
+			mig.AddOrUpdateTaint(&taint)
+			prepared := newPreparedMigDevice(mig.CanonicalName(), "MIG-test")
+			prepared.Mig.Concrete.ParentUUID = parent.UUID
+			status := resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{
+				Devices: resourceapi.DeviceAllocationResult{Results: []resourceapi.DeviceRequestAllocationResult{{
+					Request: "request", Driver: DriverName, Pool: nodeName, Device: mig.CanonicalName(),
+				}}},
+			}}
+			state := newCleanupTestDeviceState(t, &Checkpoint{V3: &CheckpointV3{PreparedClaims: PreparedClaimsByUID{
+				claimUID: {
+					CheckpointState: ClaimCheckpointStatePrepareCompleted,
+					Status:          status,
+					PreparedDevices: PreparedDevices{{Devices: PreparedDeviceList{prepared}}},
+				},
+			}}})
+			manager := state.checkpointManager
+			state.checkpointManager = checkpointWriteFailure{CheckpointManager: manager, replaced: replaced, err: checkpointErr}
+			dir := t.TempDir()
+			state.config = &Config{flags: &Flags{nodeName: nodeName, consumableShares: "unlimited"}}
+			state.cdi = &CDIHandler{cdiRoot: dir}
+			state.localIPCManager = NewLocalIPCManager(dir, nil)
+			state.perGPUAllocatable = &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{
+				parent.pciBusID: {mig.CanonicalName(): mig},
+			}}
+			var teardown []string
+			gpu := &fakeNVMLGPU{
+				migDevice: &fakeNVMLMigDevice{uuid: prepared.Mig.Concrete.MigUUID},
+				gi: &fakeNVMLGpuInstance{
+					ci:     &fakeNVMLComputeInstance{events: &teardown},
+					events: &teardown,
+				},
+			}
+			state.nvdevlib = &deviceLib{
+				gpuInfosByUUID:  map[string]*GpuInfo{parent.UUID: parent},
+				devhandleByUUID: map[string]nvml.Device{parent.UUID: gpu},
+			}
+			var publishedTaints [][]resourceapi.DeviceTaint
+			d := &driver{
+				state:  state,
+				pulock: flock.NewFlock(filepath.Join(dir, DriverPrepUprepFlockFileName)),
+				pluginhelper: testResourcePublisher(func(resources resourceslice.DriverResources) {
+					slice := resources.Pools[nodeName].Slices[0]
+					require.Len(t, slice.Devices, 1)
+					require.Equal(t, mig.CanonicalName(), slice.Devices[0].Name)
+					publishedTaints = append(publishedTaints, slice.Devices[0].Taints)
+				}),
+			}
+
+			sharedClaim := &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{UID: "shared-claim"}, Status: status}
+			cp, err := state.getCheckpoint(t.Context())
+			require.NoError(t, err)
+			syncPreparedDevicesGaugeFromCheckpoint(nodeName, cp)
+			requirePreparedDeviceGauge(t, nodeName, PreparedMigDeviceType, 1)
+			require.NoError(t, state.validateNoOverlappingPreparedDevices(cp, sharedClaim))
+			reused, err := state.resolveReusedMIGDevices(sharedClaim, cp)
+			require.NoError(t, err)
+			devices, err := state.prepareDevices(t.Context(), sharedClaim, cp, reused)
+			require.NoError(t, err)
+			require.Equal(t, []string{prepared.Mig.Concrete.MigUUID}, devices.MigDeviceUUIDs())
+
+			require.ErrorIs(t, d.nodeUnprepareResource(t.Context(), claimRef), checkpointErr)
+			require.Equal(t, []string{"destroy-ci", "destroy-gi"}, teardown)
+			gpu.migDevice = nil
+			gpu.getInstanceRet = nvml.ERROR_NOT_SUPPORTED
+			cp, err = state.getCheckpoint(t.Context())
+			require.NoError(t, err)
+			if replaced {
+				require.NotContains(t, cp.V3.PreparedClaims, claimUID)
+				requirePreparedDeviceGauge(t, nodeName, PreparedMigDeviceType, 0)
+				require.Empty(t, mig.Taints())
+				require.Len(t, publishedTaints, 1)
+			} else {
+				require.Contains(t, cp.V3.PreparedClaims, claimUID)
+				requirePreparedDeviceGauge(t, nodeName, PreparedMigDeviceType, 1)
+				require.Equal(t, []resourceapi.DeviceTaint{taint}, mig.Taints())
+				require.Empty(t, publishedTaints)
+
+				// A claim that was already allocated can still reach Prepare.
+				require.NoError(t, state.validateNoOverlappingPreparedDevices(cp, sharedClaim))
+				_, err := state.resolveReusedMIGDevices(sharedClaim, cp)
+				require.ErrorContains(t, err, "cannot reuse checkpointed MIG device")
+			}
+			state.checkpointManager = manager
+			require.NoError(t, d.nodeUnprepareResource(t.Context(), claimRef))
+			requirePreparedDeviceGauge(t, nodeName, PreparedMigDeviceType, 0)
+			require.Len(t, publishedTaints, 1)
+			require.Empty(t, publishedTaints[0])
+			require.Empty(t, mig.Taints())
+			require.Equal(t, []string{"destroy-ci", "destroy-gi"}, teardown)
+		})
+	}
 }
 
 func TestWatchHealthStatusUnsupported(t *testing.T) {
