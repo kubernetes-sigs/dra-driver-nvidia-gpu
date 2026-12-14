@@ -119,12 +119,11 @@ func (l *deviceLib) detectFabricManagerFabric() error {
 		return nil
 	}
 
+	// A detection failure must not prevent the plugin from starting on nodes
+	// without a usable fabric; treat it as no fabric.
 	hasFabric, err := fm.HasFabricManagerFabric(l.devRoot)
 	if err != nil {
-		if partitioning {
-			return fmt.Errorf("failed to detect Fabric Manager fabric: %w", err)
-		}
-		klog.Warningf("NodeLocalFabricIPC disabled on this node: failed to detect Fabric Manager fabric: %v", err)
+		klog.Warningf("Fabric Manager features disabled on this node: failed to detect Fabric Manager fabric: %v", err)
 		return nil
 	}
 

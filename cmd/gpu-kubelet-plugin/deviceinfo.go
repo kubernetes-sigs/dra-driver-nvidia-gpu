@@ -68,6 +68,11 @@ type GpuInfo struct {
 	// includes this GPU. Used to publish the `partition1`/`partition2`/
 	// `partition4`/`partition8` device attributes.
 	partitionsBySize map[int]int
+
+	// fabricManagerAvailable is set once this GPU has been checked against a
+	// usable Fabric Manager. Without it, gpuModuleID and partitionN are not
+	// published, as if FabricManagerPartitioning were disabled.
+	fabricManagerAvailable bool
 }
 
 type GpuSpecTuple struct {
@@ -290,6 +295,11 @@ func (d *GpuInfo) Attributes() map[resourceapi.QualifiedName]resourceapi.DeviceA
 // membership is resolved at discovery time (see attachFabricManagerPartitions).
 func (d *GpuInfo) addFabricManagerAttributes(attrs map[resourceapi.QualifiedName]resourceapi.DeviceAttribute) {
 	if d == nil {
+		return
+	}
+
+	if !d.fabricManagerAvailable {
+		klog.V(4).Infof("Fabric Manager not available for %s; skipping Fabric Manager attributes", d.CanonicalName())
 		return
 	}
 

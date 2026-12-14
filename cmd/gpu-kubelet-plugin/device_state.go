@@ -49,7 +49,6 @@ import (
 	"github.com/sirupsen/logrus"
 
 	configapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
-	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/common"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/lookup/root"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/bootid"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/fabricmanager"
@@ -111,36 +110,6 @@ type DeviceState struct {
 	// can report it once the locks are released, on success and error paths
 	// alike.
 	taintsChanged atomic.Bool
-}
-
-// newFabricManager opens a Fabric Manager connection when the
-// FabricManagerPartitioning feature is enabled and this node has an
-// NVSwitch/NVLink fabric. It returns (nil, nil) when Fabric Manager is not
-// applicable (feature disabled, mock NVML in use, or no fabric detected).
-func newFabricManager(nvdevlib *deviceLib, driver *root.Driver) (*fabricmanager.Manager, error) {
-	if common.UsingAltProcDevices() {
-		klog.Infof("Mock NVML proc is in use; skipping Fabric Manager")
-		return nil, nil
-	}
-
-	hasFabric, err := fabricmanager.HasFabricManagerFabric(nvdevlib.hostRoot)
-	if err != nil {
-		return nil, fmt.Errorf("FabricManagerPartitioning enabled but fabric detection failed: %w", err)
-	}
-	if !hasFabric {
-		klog.Infof("FabricManagerPartitioning enabled but no NVSwitch/NVLink5 fabric detected on this node; skipping Fabric Manager")
-		return nil, nil
-	}
-
-	libPath, err := driver.LibraryPath("libnvfm.so")
-	if err != nil {
-		return nil, fmt.Errorf("FabricManagerPartitioning enabled but fabric manager library not found: %w", err)
-	}
-	fmManager, err := fabricmanager.OpenFabricManager(libPath)
-	if err != nil {
-		return nil, fmt.Errorf("FabricManagerPartitioning enabled but Fabric Manager could not be opened: %w", err)
-	}
-	return fmManager, nil
 }
 
 func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
@@ -266,22 +235,14 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 	}
 
 	if featuregates.Enabled(featuregates.FabricManagerPartitioning) {
-		fmManager, err := newFabricManager(nvdevlib, driver)
-		if err != nil {
-			return nil, err
-		}
-		state.fmManager = fmManager
+		state.fmManager = fabricmanager.NewFabricManagerIfAvailable(nvdevlib.hostRoot, driver)
 	}
 
 	// Attach Fabric Manager partition mappings to every discovered GPU. The
 	// FM Manager (owned by DeviceState) matches GPU identities to the partition
 	// members. VFIO devices publish the mapping via their parent GpuInfo.
 	if state.fabricManagerPartitioningEnabled() {
-		for _, gpu := range nvdevlib.gpuInfosByUUID {
-			if err := state.attachFabricManagerPartitions(gpu); err != nil {
-				return nil, fmt.Errorf("attaching fabric manager partitions for GPU %s: %w", gpu.CanonicalName(), err)
-			}
-		}
+		state.attachFabricManagerPartitionsToAll(nvdevlib.gpuInfosByUUID)
 	}
 
 	return state, nil
@@ -1920,6 +1881,7 @@ func (s *DeviceState) attachFabricManagerPartitions(gpu *GpuInfo) error {
 	if !found {
 		klog.Warningf("GPU UUID %q PCI %q has no Fabric Manager member; skipping partition attributes", gpu.UUID, gpu.pciBusID)
 		gpu.partitionsBySize = nil
+		gpu.fabricManagerAvailable = true
 		return nil
 	}
 	bySize, err := s.fmManager.GetPartitionsBySizeByPhysicalID(physicalID)
@@ -1928,7 +1890,31 @@ func (s *DeviceState) attachFabricManagerPartitions(gpu *GpuInfo) error {
 	}
 	klog.V(4).Infof("Fabric Manager: GPU UUID %s PCI %s NVML module ID %d maps to physical ID %d", gpu.UUID, gpu.pciBusID, gpu.gpuModuleID, physicalID)
 	gpu.partitionsBySize = bySize
+	gpu.fabricManagerAvailable = true
 	return nil
+}
+
+// attachFabricManagerPartitionsToAll attaches partition mappings to every
+// discovered GPU. If any GPU cannot be matched against the Fabric Manager
+// topology, Fabric Manager partitioning is disabled on this node, so that no
+// GPU publishes a partial view of the topology.
+func (s *DeviceState) attachFabricManagerPartitionsToAll(gpus map[string]*GpuInfo) {
+	for _, gpu := range gpus {
+		err := s.attachFabricManagerPartitions(gpu)
+		if err == nil {
+			continue
+		}
+		klog.Warningf("Fabric Manager partitioning disabled on this node: attaching partitions for GPU %s: %v", gpu.CanonicalName(), err)
+		for _, g := range gpus {
+			g.partitionsBySize = nil
+			g.fabricManagerAvailable = false
+		}
+		if err := s.fmManager.Close(); err != nil {
+			klog.Warningf("Error closing Fabric Manager: %v", err)
+		}
+		s.fmManager = nil
+		return
+	}
 }
 
 func (s *DeviceState) fabricManagerPartitioningEnabled() bool {

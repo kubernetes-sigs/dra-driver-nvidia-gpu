@@ -22,7 +22,32 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/lookup/root"
 )
+
+func TestOpenIfAvailableUnavailable(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fabric bool
+		broken bool
+	}{
+		"no fabric":         {},
+		"detection error":   {broken: true},
+		"library not found": {fabric: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hostRoot := t.TempDir()
+			if tc.fabric {
+				require.NoError(t, os.MkdirAll(filepath.Join(hostRoot, "proc", "driver", "nvidia-nvswitch", "devices", "0000:01:00.0"), 0755))
+			}
+			if tc.broken {
+				require.NoError(t, os.WriteFile(filepath.Join(hostRoot, "proc"), nil, 0600))
+			}
+			driver := root.New(root.WithDriverRoot(t.TempDir()))
+			require.Nil(t, NewFabricManagerIfAvailable(hostRoot, driver))
+		})
+	}
+}
 
 func TestHasFabricManagerFabric(t *testing.T) {
 	t.Run("no fabric hardware", func(t *testing.T) {

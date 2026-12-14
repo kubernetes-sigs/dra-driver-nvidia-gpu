@@ -258,6 +258,75 @@ func TestResolveFabricPartitionIdentityValidation(t *testing.T) {
 	}
 }
 
+func TestFabricManagerAttributesRequireUsableFabricManager(t *testing.T) {
+	oldGate := featuregates.Enabled(featuregates.FabricManagerPartitioning)
+	require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{string(featuregates.FabricManagerPartitioning): true}))
+	t.Cleanup(func() {
+		require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{string(featuregates.FabricManagerPartitioning): oldGate}))
+	})
+	_, gpus := a100FabricIdentityFixture()
+	gpu := gpus[3]
+	gpu.partitionsBySize = map[int]int{1: 33}
+
+	state := &DeviceState{}
+	require.False(t, state.fabricManagerPartitioningEnabled())
+	require.NoError(t, state.attachFabricManagerPartitions(gpu))
+
+	attrs := make(map[resourceapi.QualifiedName]resourceapi.DeviceAttribute)
+	gpu.addFabricManagerAttributes(attrs)
+	require.Empty(t, attrs, "full GPU must not publish FM attributes without a usable Fabric Manager")
+
+	vfio := &VfioDeviceInfo{UUID: "synthetic-vfio-uuid", parent: gpu}
+	device := vfio.GetDevice()
+	require.NotContains(t, device.Attributes, resourceapi.QualifiedName("gpuModuleID"))
+	require.NotContains(t, device.Attributes, resourceapi.QualifiedName("partition1"))
+}
+
+func TestAttachFabricManagerPartitionsToAllDisablesOnError(t *testing.T) {
+	oldGate := featuregates.Enabled(featuregates.FabricManagerPartitioning)
+	require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{string(featuregates.FabricManagerPartitioning): true}))
+	t.Cleanup(func() {
+		require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{string(featuregates.FabricManagerPartitioning): oldGate}))
+	})
+	partitions, gpus := a100FabricIdentityFixture()
+	manager, err := fabricmanager.Open(&testFMClient{partitions: partitions})
+	require.NoError(t, err)
+	state := &DeviceState{fmManager: manager}
+
+	byUUID := make(map[string]*GpuInfo)
+	for _, gpu := range gpus {
+		byUUID[gpu.UUID] = gpu
+	}
+	state.attachFabricManagerPartitionsToAll(byUUID)
+	require.True(t, state.fabricManagerPartitioningEnabled())
+	for _, gpu := range gpus {
+		require.True(t, gpu.fabricManagerAvailable)
+		require.NotEmpty(t, gpu.partitionsBySize)
+	}
+
+	// A GPU whose UUID conflicts with the FM topology makes the topology
+	// unusable on this node.
+	partitions, gpus = a100FabricIdentityFixture()
+	manager, err = fabricmanager.Open(&testFMClient{partitions: partitions})
+	require.NoError(t, err)
+	state = &DeviceState{fmManager: manager}
+	gpus[3].UUID = "GPU-other"
+	byUUID = make(map[string]*GpuInfo)
+	for _, gpu := range gpus {
+		byUUID[gpu.UUID] = gpu
+	}
+	state.attachFabricManagerPartitionsToAll(byUUID)
+	require.False(t, state.fabricManagerPartitioningEnabled())
+	require.Nil(t, state.fmManager)
+	for _, gpu := range gpus {
+		require.False(t, gpu.fabricManagerAvailable)
+		require.Empty(t, gpu.partitionsBySize)
+		attrs := make(map[resourceapi.QualifiedName]resourceapi.DeviceAttribute)
+		gpu.addFabricManagerAttributes(attrs)
+		require.Empty(t, attrs)
+	}
+}
+
 // H100 and later FM topologies can omit UUID and PCI identity entirely. In
 // that representation, FM physical IDs equal the NVML module IDs.
 func TestFabricPartitionWithoutFMIdentity(t *testing.T) {
