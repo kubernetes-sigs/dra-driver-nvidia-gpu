@@ -44,6 +44,75 @@ Disable a plugin you do not need with no impact on the other:
 
 When GPU allocation is enabled, the chart also creates DeviceClass resources for full GPUs, MIG slices, and VFIO passthrough. Individual device types still require the appropriate hardware and [feature gates](feature-gates/).
 
+### GPU availability profiles
+
+Helm settings are requested when profiles are not configured or a node has no profile selection.
+To narrow what a node advertises, set `gpuDriverConfig.configMapName` to an existing ConfigMap in the
+driver namespace and set the Node label `resource.nvidia.com/kubelet-plugin.config` to the desired key.
+The chart mounts the ConfigMap read-only at `/available-configs`. For example, a `full-gpu` key can contain:
+
+```yaml
+data:
+  full-gpu: |
+    apiVersion: config.resource.nvidia.com/v1alpha1
+    kind: KubeletPluginConfig
+    gpu:
+      resources:
+        fullGpu:
+          enabled: true
+        mig:
+          mode: none
+        vfio:
+          enabled: false
+```
+
+In a selected profile, omitted device types are disabled. MIG modes are `none`, `static`, and `dynamic`.
+Dynamic MIG and VFIO can only be selected if their respective Helm feature gates are already enabled;
+profiles do not override global gate exclusions or hardware requirements.
+
+The plugin reads the selected profile at startup. Editing the ConfigMap or node label alone does not
+restart it. Restart that node's plugin Pod to evaluate a label change. A same-key edit can still show
+`applied` until restart; check the current Pod's logs and the Node's
+`resource.nvidia.com/kubelet-plugin.config.state` label (`applied` or `pending`).
+
+Helm does not manage or watch the ConfigMap. A live install or upgrade reads its `data` and
+`binaryData` to set `checksum/config` on the Pod template. With `RollingUpdate`, a changed checksum
+rolls the DaemonSet.
+
+Before a planned policy cutover, quiesce GPU allocations on affected nodes and wait for Unprepare
+to finish; the startup check cannot prevent a concurrent scheduler allocation. Do the same before
+switching in either direction between a plugin with profile support and one without it. A plugin
+without profile support ignores the saved profile and can prepare claims under Helm defaults, so
+the saved profile may not describe those claims after re-upgrading.
+
+For an existing release, update the named ConfigMap and upgrade with the same release, namespace,
+and chart version:
+
+```bash
+namespace=nvidia-dra-driver-gpu
+release=dra-driver-nvidia-gpu
+chart=./deployments/helm/dra-driver-nvidia-gpu
+
+kubectl --namespace "$namespace" apply -f gpu-profiles.yaml &&
+  helm upgrade "$release" "$chart" --namespace "$namespace" --reuse-values
+```
+
+The Helm identity needs `get` access to the ConfigMap; a denied lookup fails rendering. An absent
+ConfigMap or offline render yields no automatic checksum. Adding or removing the annotation can
+also roll Pods. Set `kubeletPlugin.podAnnotations["checksum/config"]` to skip lookup or supply an
+offline checksum; remove that override to resume automatic hashing.
+
+If you supply custom kubelet-plugin RBAC, retain the chart's `get` and `patch` permissions on Nodes
+and `list` permission on ResourceClaims.
+
+The checksum requests a Pod rollout; it does not confirm that the requested policy applied.
+A missing or invalid selected key is rejected.
+At startup, the claim check can defer switching profiles or returning to Helm settings, keeping the
+previous authorized policy active until a later restart. If the first selected startup cannot safely
+switch because claims exist and no previous settings are known, remove the label and restart under
+unchanged Helm settings.
+Do not change the global gates or backing hardware while claims still depend on them.
+
 ## ComputeDomain IMEX
 
 | Value | Default | Description |
