@@ -983,13 +983,15 @@ func (m *ComputeDomainDaemonSetManager) updateStatus(ctx context.Context, cdds *
 		switch {
 		case cdds.Spec.UpdateStrategy.Type != nvapi.ComputeDomainDaemonSetUpdateStrategyRollingUpdate:
 			rollout.Reason, rollout.Message = "WaitingForPodDeletion", fmt.Sprintf("%d IMEX daemons run an outdated revision, delete their pods to update them", outdated)
-		case len(plan.stalled) > 0:
-			rollout.Reason, rollout.Message = "ProgressDeadlineExceeded", stalledMessage(plan.stalled, progressDeadline(cdds.Spec.UpdateStrategy.RollingUpdate))
 		case cdds.Spec.UpdateStrategy.RollingUpdate != nil && cdds.Spec.UpdateStrategy.RollingUpdate.Paused:
 			rollout.Reason, rollout.Message = "Paused", fmt.Sprintf("%d IMEX daemons run an outdated revision", outdated)
 		default:
 			rollout.Reason, rollout.Message = "RollingUpdate", fmt.Sprintf("%d IMEX daemons run an outdated revision", outdated)
 		}
+	}
+	// The last batch can miss the deadline after every pod has picked up the revision.
+	if len(plan.stalled) > 0 {
+		rollout.Reason, rollout.Message = "ProgressDeadlineExceeded", stalledMessage(plan.stalled, progressDeadline(cdds.Spec.UpdateStrategy.RollingUpdate))
 	}
 	outdated := metav1.Condition{Type: nvapi.ComputeDomainDaemonSetConditionTemplateOutdated, Status: metav1.ConditionFalse, Reason: "TemplateCurrent",
 		Message: "the daemons run the pod template of this driver"}
@@ -1020,7 +1022,7 @@ func stalledMessage(stalled []*staticClique, deadline time.Duration) string {
 	for _, c := range stalled {
 		cliques = append(cliques, fmt.Sprintf("%s (%s)", c.id, c.stalled))
 	}
-	return truncate(fmt.Sprintf("%d cliques are not available %s after their last change, and the rollout waits for them. "+
+	return truncate(fmt.Sprintf("%d cliques are not available %s after their last change. "+
 		"Fix or roll back spec.image, cordon nodes that cannot run a daemon, or delete stuck pods: %s",
 		len(stalled), deadline, strings.Join(cliques, ", ")))
 }

@@ -381,6 +381,47 @@ func TestComputeDomainDaemonSetReportsStalledRollout(t *testing.T) {
 	assert.Equal(t, "RollingUpdate", rollout.Reason)
 }
 
+func TestComputeDomainDaemonSetReportsStalledRolloutAfterAllPodsUpdated(t *testing.T) {
+	nodes, _ := testCliques(1, 1, "")
+	cdds := testComputeDomainDaemonSet()
+	cdds.Spec.UpdateStrategy = nvapi.ComputeDomainDaemonSetUpdateStrategy{
+		Type:          nvapi.ComputeDomainDaemonSetUpdateStrategyRollingUpdate,
+		RollingUpdate: &nvapi.ComputeDomainDaemonSetRollingUpdate{},
+	}
+	f := newCDDSFixture(t, cdds, nodes[0])
+	f.sync(t)
+	ds := f.daemonSet(t)
+	hash := ds.Spec.Template.Annotations[staticDaemonTemplateHashKey]
+
+	ctx := context.Background()
+	pod := daemonPod("c0-n0", hash, -1)
+	pod.CreationTimestamp = metav1.NewTime(rolloutNow.Add(-time.Hour))
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name:  "compute-domain-daemon",
+		State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+	}}
+	_, err := f.core.CoreV1().Pods("driver").Create(ctx, pod, metav1.CreateOptions{})
+	require.NoError(t, err)
+	ds.Status.DesiredNumberScheduled = 1
+	_, err = f.core.AppsV1().DaemonSets("driver").UpdateStatus(ctx, ds, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	f.refresh(t)
+	f.sync(t)
+
+	status := f.cdds(t).Status
+	assert.EqualValues(t, 1, status.UpdatedNumberScheduled)
+	assert.Equal(t, status.DesiredNumberScheduled, status.UpdatedNumberScheduled)
+	assert.Zero(t, status.NumberReady)
+	require.Len(t, status.Cliques, 1)
+	assert.Equal(t, nvapi.ComputeDomainDaemonSetCliqueStalled, status.Cliques[0].State)
+	assert.True(t, meta.IsStatusConditionFalse(status.Conditions, nvapi.ComputeDomainDaemonSetConditionReady))
+	rollout := meta.FindStatusCondition(status.Conditions, nvapi.ComputeDomainDaemonSetConditionRolloutInProgress)
+	require.NotNil(t, rollout)
+	assert.Equal(t, metav1.ConditionFalse, rollout.Status)
+	assert.Equal(t, "ProgressDeadlineExceeded", rollout.Reason)
+	assert.Contains(t, rollout.Message, "c0 (node c0-n0: pod imex-c0-n0 container compute-domain-daemon CrashLoopBackOff)")
+}
+
 func TestComputeDomainDaemonSetDeletion(t *testing.T) {
 	cdds := testComputeDomainDaemonSet()
 	clique := &nvapi.ComputeDomainClique{ObjectMeta: metav1.ObjectMeta{
