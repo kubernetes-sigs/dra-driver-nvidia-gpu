@@ -41,7 +41,12 @@ how to write CEL selectors, refer to
 
 | Feature gate | Default | Stage |
 |---|---|---|
-| `DynamicMIG` | `false` | Alpha |
+| `DynamicMIG` | `false` | Beta |
+
+`DynamicMIG` is disabled by default.
+A future release will enable it by default. If your cluster relies on static
+MIG, set `DynamicMIG=false` explicitly so that an upgrade does not delete your
+MIG devices.
 
 `DynamicMIG` is mutually exclusive with the following feature gates. The driver
 returns a validation error at startup if any of these are enabled together:

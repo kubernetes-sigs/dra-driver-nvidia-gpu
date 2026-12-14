@@ -27,8 +27,8 @@ helm install dra-driver-nvidia-gpu oci://registry.k8s.io/dra-driver-nvidia/chart
 ```
 
 Gates that you do not set keep their default.
-Because Beta gates are enabled by default, disabling one Beta gate can conflict with another Beta gate that you did not set, such as disabling `IMEXDaemonsWithDNSNames` while `ComputeDomainCliques` keeps its default.
-In that case, the driver components fail to start and log the settings that resolve the conflict.
+Because most Beta gates are enabled by default, disabling one Beta gate can conflict with another Beta gate that you did not set, such as disabling `IMEXDaemonsWithDNSNames` while `ComputeDomainCliques` keeps its default.
+In that case, the driver components fail to start and log which gates conflict.
 Refer to [Constraints](#constraints).
 
 ## Available feature gates
@@ -41,7 +41,7 @@ The Kubernetes column identifies additional Kubernetes version or Kubernetes fea
 | `MPSSupport` | Beta | `true` | No requirements. | Enables Multi-Process Service (MPS) sharing strategy in `GpuConfig` and `MigDeviceConfig`. The Helm chart grants the GPU kubelet plugin permission to manage MPS control daemon Deployments unless you set this gate to `false`. |
 | `IMEXDaemonsWithDNSNames` | Beta | `true` | No requirements. | IMEX daemons use DNS names instead of raw IP addresses for peer communication. Required by `ComputeDomainCliques`. |
 | `PassthroughSupport` | Alpha | `false` | v1.34 through v1.35 requires `DRAPartitionableDevices=true` on the kube-apiserver and kube-scheduler.  v1.36 and later enables `DRAPartitionableDevices` by default. See [Kubernetes feature gates](https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/#DRAPartitionableDevices). | Enables VFIO passthrough device allocation using `VfioDeviceConfig`. See [KubeVirt VFIO GPU Passthrough](../guides/gpu-allocation/kubevirt-vfio-gpu-passthrough.md) |
-| `DynamicMIG` | Alpha | `false` | v1.34 through v1.35 requires `DRAPartitionableDevices=true` on the kube-apiserver and kube-scheduler.  v1.36 and later enables `DRAPartitionableDevices` by default. See [Kubernetes feature gates](https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/#DRAPartitionableDevices). | Enables dynamic MIG device allocation and reconfiguration. See [MIG](../guides/gpu-allocation/mig.md). |
+| `DynamicMIG` | Beta | `false` | v1.34 through v1.35 requires `DRAPartitionableDevices=true` on the kube-apiserver and kube-scheduler.  v1.36 and later enables `DRAPartitionableDevices` by default. See [Kubernetes feature gates](https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/#DRAPartitionableDevices). | Enables dynamic MIG device allocation and reconfiguration. Enabling it deletes existing MIG devices that are not in use by a prepared claim. A future release will enable it by default, so set `DynamicMIG=false` explicitly on clusters that rely on static MIG. See [MIG](../guides/gpu-allocation/mig.md). |
 | `NVMLDeviceHealthCheck` | Alpha | `false` | No requirements. | Enables GPU health checking using NVML. |
 | `ComputeDomainCliques` | Beta | `true` | No requirements. | Uses `ComputeDomainClique` CRD objects to track IMEX daemon membership. Requires `IMEXDaemonsWithDNSNames`. |
 | `CrashOnNVLinkFabricErrors` | Beta | `true` | No requirements. | Causes the kubelet plugin to crash rather than fall back to non-fabric mode when NVLink fabric errors are detected. |

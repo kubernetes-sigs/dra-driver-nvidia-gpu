@@ -146,6 +146,7 @@ resources:
 #   MPSSupport: true                   # MPS sharing strategy; grants the kubelet plugin RBAC to manage MPS control daemon Deployments
 #   DeviceMetadata: true               # Mount a device metadata file into the containers of every prepared GPU claim
 #   FabricManagerPartitioning: true    # Fabric Manager partitions; ignored on nodes where Fabric Manager cannot be used
+#   DynamicMIG: false                  # Dynamic MIG; deletes MIG devices not used by a prepared claim; set false explicitly to keep static MIG
 #   NVMLDeviceHealthCheck: false       # GPU Health Checking using NVML
 #   HostManagedIMEXDaemon: false       # Gate allowing resources.computeDomains.imex.daemonLifecycle=hostManaged
 #   NodeLocalFabricIPC: false          # Run node-local IMEX and expose its channel without an MNNVL clique

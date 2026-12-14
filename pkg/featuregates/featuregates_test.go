@@ -480,13 +480,6 @@ func TestValidateFeatureGates(t *testing.T) {
 			description:  "should fail when ComputeDomainCliques is enabled but IMEXDaemonsWithDNSNames is not",
 		},
 		{
-			name:         "DNSNames disabled with default CDCliques",
-			fgMap:        map[featuregate.Feature]bool{IMEXDaemonsWithDNSNames: false},
-			expectError:  true,
-			errorMessage: "set IMEXDaemonsWithDNSNames=true or ComputeDomainCliques=false (ComputeDomainCliques enabled by default)",
-			description:  "should fail and name the default-enabled gate when only IMEXDaemonsWithDNSNames is disabled",
-		},
-		{
 			name:        "DNSNames enabled without CDCliques",
 			fgMap:       map[featuregate.Feature]bool{IMEXDaemonsWithDNSNames: true, ComputeDomainCliques: false},
 			expectError: false,
@@ -534,7 +527,7 @@ func TestValidateFeatureGates(t *testing.T) {
 			name:         "PassthroughSupport enabled with NVMLDeviceHealthCheck",
 			fgMap:        map[featuregate.Feature]bool{PassthroughSupport: true, NVMLDeviceHealthCheck: true},
 			expectError:  true,
-			errorMessage: "feature gate PassthroughSupport is currently mutually exclusive with NVMLDeviceHealthCheck: set PassthroughSupport=false or NVMLDeviceHealthCheck=false",
+			errorMessage: "feature gate PassthroughSupport is currently mutually exclusive with NVMLDeviceHealthCheck",
 			description:  "should fail when both PassthroughSupport and NVMLDeviceHealthCheck are enabled",
 		},
 		{

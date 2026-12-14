@@ -18,7 +18,6 @@ package featuregates
 
 import (
 	"fmt"
-	"strings"
 	"sync"
 
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -176,11 +175,18 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
 			Version:    version.MajorMinor(0, 3),
 		},
 	},
+	// DynamicMIG stays disabled in Beta because enabling it destroys MIG
+	// devices that no prepared claim uses, which breaks static MIG setups.
 	DynamicMIG: {
 		{
 			Default:    false,
 			PreRelease: featuregate.Alpha,
 			Version:    version.MajorMinor(0, 3),
+		},
+		{
+			Default:    false,
+			PreRelease: featuregate.Beta,
+			Version:    version.MajorMinor(0, 6),
 		},
 	},
 	NVMLDeviceHealthCheck: {
@@ -321,55 +327,26 @@ func newFeatureGates(version *version.Version) featuregate.MutableVersionedFeatu
 
 // ValidateFeatureGates validates feature gate dependencies and returns an error if
 // any dependencies are not satisfied.
-//
-// Beta gates are enabled by default, so a conflict may involve a gate the user
-// never set. The errors therefore name the settings that resolve the conflict
-// rather than silently disabling a gate on the user's behalf.
 func ValidateFeatureGates() error {
 	// ComputeDomainCliques requires IMEXDaemonsWithDNSNames
 	if Enabled(ComputeDomainCliques) && !Enabled(IMEXDaemonsWithDNSNames) {
-		return requiresError(ComputeDomainCliques, IMEXDaemonsWithDNSNames)
+		return fmt.Errorf("feature gate %s requires %s to also be enabled", ComputeDomainCliques, IMEXDaemonsWithDNSNames)
 	}
 
 	// Static IMEX daemons register in cliques and serve reserved channels.
 	if Enabled(ComputeDomainDaemonSet) {
 		for _, required := range []featuregate.Feature{ComputeDomainCliques, ComputeDomainChannelReservations} {
 			if !Enabled(required) {
-				return requiresError(ComputeDomainDaemonSet, required)
+				return fmt.Errorf("feature gate %s requires %s to also be enabled", ComputeDomainDaemonSet, required)
 			}
 		}
 	}
 
 	if Enabled(PassthroughSupport) && Enabled(NVMLDeviceHealthCheck) {
-		return mutuallyExclusiveError(PassthroughSupport, NVMLDeviceHealthCheck)
+		return fmt.Errorf("feature gate %s is currently mutually exclusive with %s", PassthroughSupport, NVMLDeviceHealthCheck)
 	}
 
 	return nil
-}
-
-func requiresError(feature, required featuregate.Feature) error {
-	return fmt.Errorf("feature gate %s requires %s to also be enabled: set %s=true or %s=false%s",
-		feature, required, required, feature, enabledByDefaultNote(feature))
-}
-
-func mutuallyExclusiveError(a, b featuregate.Feature) error {
-	return fmt.Errorf("feature gate %s is currently mutually exclusive with %s: set %s=false or %s=false%s",
-		a, b, a, b, enabledByDefaultNote(a, b))
-}
-
-// enabledByDefaultNote names the enabled gates that the user did not set
-// explicitly, which would otherwise be a confusing part of a conflict.
-func enabledByDefaultNote(features ...featuregate.Feature) string {
-	var defaulted []string
-	for _, f := range features {
-		if Enabled(f) && !FeatureGates().ExplicitlySet(f) {
-			defaulted = append(defaulted, string(f))
-		}
-	}
-	if len(defaulted) == 0 {
-		return ""
-	}
-	return fmt.Sprintf(" (%s enabled by default)", strings.Join(defaulted, ", "))
 }
 
 // Enabled returns true if the specified feature gate is enabled in the global FeatureGates singleton.
