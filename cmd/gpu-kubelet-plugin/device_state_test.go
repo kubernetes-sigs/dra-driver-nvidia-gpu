@@ -1551,12 +1551,12 @@ func TestDestroyUnknownMIGDevicesGPUInstanceWithoutComputeInstance(t *testing.T)
 		wantDestroy bool
 	}{
 		"orphan GI with no CI and an empty checkpoint is destroyed": {
-			checkpoint:  &Checkpoint{V2: &CheckpointV2{PreparedClaims: PreparedClaimsByUID{}}},
+			checkpoint:  &Checkpoint{V3: &CheckpointV3{PreparedClaims: PreparedClaimsByUID{}}},
 			wantDestroy: true,
 		},
 		"GI with a CI held by a completed claim is kept": {
 			hasCI: true,
-			checkpoint: &Checkpoint{V2: &CheckpointV2{PreparedClaims: PreparedClaimsByUID{
+			checkpoint: &Checkpoint{V3: &CheckpointV3{PreparedClaims: PreparedClaimsByUID{
 				"completed": {
 					CheckpointState: ClaimCheckpointStatePrepareCompleted,
 					Status: resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{
