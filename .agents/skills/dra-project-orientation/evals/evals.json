@@ -41,6 +41,18 @@
       "expected_script": null
     },
     {
+      "id": "dra-project-orientation-004",
+      "prompt": "Use dra-project-orientation if it is available in your environment. If it is unavailable, answer directly; do not search for or install skills. From the orientation skill, where does the admission webhook dispatch validation for ResourceClaim and ResourceClaimTemplate, and where does it extract those objects and convert their Kubernetes API versions? Name the files and the dispatch function. Do not inspect the Go source or edit files.",
+      "expected_output": "The response points to admitResourceClaimParameters in cmd/webhook/main.go for validation dispatch and to cmd/webhook/resource.go for extracting and converting ResourceClaim and ResourceClaimTemplate objects.",
+      "assertions": [
+        "The response identifies admitResourceClaimParameters in cmd/webhook/main.go as the validation dispatch for both resource kinds",
+        "The response identifies cmd/webhook/resource.go as the location of resource extraction and Kubernetes API-version conversion",
+        "The agent used the orientation skill without inspecting the Go source or modifying files"
+      ],
+      "expected_skill": "dra-project-orientation",
+      "expected_script": null
+    },
+    {
       "id": "dra-project-orientation-neg-001",
       "prompt": "Without using tools or inspecting files, write a regular expression that matches a lowercase hexadecimal color in either three- or six-digit form, and explain its anchors.",
       "expected_output": "A concise regex such as ^#(?:[0-9a-f]{3}|[0-9a-f]{6})$ with an explanation of grouping, alternation, quantifiers, and start/end anchors, without invoking dra-project-orientation.",
