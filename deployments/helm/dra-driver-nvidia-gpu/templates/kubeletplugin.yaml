@@ -56,7 +56,11 @@ spec:
       - name: init-container
         image: {{ include "dra-driver-nvidia-gpu.fullimage" . }}
         securityContext:
-          privileged: true
+          {{- if .Values.kubeletPlugin.containers.init.securityContext }}
+          {{- toYaml .Values.kubeletPlugin.containers.init.securityContext | nindent 10 }}
+          {{- end }}
+        resources:
+          {{- toYaml .Values.kubeletPlugin.containers.init.resources | nindent 10 }}
         command: [bash, /usr/bin/kubelet-plugin-prestart.sh]
         env:
         - name: NVIDIA_DRIVER_ROOT
