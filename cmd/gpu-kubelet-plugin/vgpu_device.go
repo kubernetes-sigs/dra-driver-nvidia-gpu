@@ -583,7 +583,7 @@ func vgpuMetadataAttributes(partition *VgpuPartitionInfo, concrete *VgpuConcrete
 
 // destroyUnknownVgpuDevices runs before this plugin accepts kubelet requests.
 func (s *DeviceState) destroyUnknownVgpuDevices(ctx context.Context) error {
-	cp, err := s.getCheckpoint(ctx)
+	cp, err := s.getDeviceCheckpoint(ctx)
 	if err != nil {
 		return fmt.Errorf("reading checkpoint for vGPU cleanup: %w", err)
 	}
@@ -598,7 +598,7 @@ func (s *DeviceState) destroyUnknownVgpuDevices(ctx context.Context) error {
 func (s *DeviceState) cleanupUnreferencedVgpuDevices(cp *Checkpoint) error {
 	keepMdevs := make(map[string]bool)
 	keepVFs := make(map[string]bool)
-	for _, claim := range cp.V2.PreparedClaims {
+	for _, claim := range cp.V3.PreparedClaims {
 		if claim.CheckpointState != ClaimCheckpointStatePrepareCompleted {
 			continue
 		}
