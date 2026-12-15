@@ -24,10 +24,12 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	kubefake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
@@ -37,6 +39,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	configapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
+	pkgflags "sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flags"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/imex"
 	nvfake "sigs.k8s.io/dra-driver-nvidia-gpu/pkg/nvidia.com/clientset/versioned/fake"
 	nvinformers "sigs.k8s.io/dra-driver-nvidia-gpu/pkg/nvidia.com/informers/externalversions"
@@ -829,6 +832,103 @@ func TestUnprepareDevicesHostManagedSkipsRemoveNodeLabel(t *testing.T) {
 	})
 
 	require.NoError(t, state.unprepareDevices(context.Background(), &status))
+}
+
+func TestInitCheckpointComputeDomainNodeLabel(t *testing.T) {
+	const currentBootID = "curr-boot"
+	tests := map[string]struct {
+		noCheckpoint bool
+		storedBootID string
+		mode         imex.Mode
+		omitNode     bool
+		wantErr      string
+		wantLabel    string
+		wantBootID   string
+		wantActions  int
+	}{
+		"boot ID mismatch clears stale label": {
+			storedBootID: "prev-boot",
+			wantBootID:   currentBootID,
+			wantActions:  1,
+		},
+		"boot ID mismatch skips host-managed mode": {
+			storedBootID: "prev-boot",
+			mode:         imex.ModeHostManaged,
+			wantLabel:    "cd-a",
+			wantBootID:   currentBootID,
+		},
+		"boot ID mismatch preserves checkpoint on patch error": {
+			storedBootID: "prev-boot",
+			omitNode:     true,
+			wantErr:      "unable to remove stale ComputeDomain node label",
+			wantBootID:   "prev-boot",
+			wantActions:  1,
+		},
+		"same boot ID preserves label": {
+			storedBootID: currentBootID,
+			wantLabel:    "cd-a",
+			wantBootID:   currentBootID,
+		},
+		"missing checkpoint preserves label": {
+			noCheckpoint: true,
+			wantLabel:    "cd-a",
+			wantBootID:   currentBootID,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			var objs []runtime.Object
+			if !tc.omitNode {
+				objs = append(objs, &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+					Name:   "node-1",
+					Labels: map[string]string{computeDomainLabelKey: "cd-a", "keep": "yes"},
+				}})
+			}
+			core := kubefake.NewSimpleClientset(objs...)
+			mode := tc.mode
+			if mode == "" {
+				mode = imex.ModeDriverManaged
+			}
+			cfg := &Config{
+				flags:      &Flags{nodeName: "node-1"},
+				clientsets: pkgflags.ClientSets{Core: core},
+				imexConfig: imex.Config{Mode: mode},
+			}
+			mgr, err := checkpointmanager.NewCheckpointManager(t.TempDir())
+			require.NoError(t, err)
+			state := &DeviceState{
+				config:               cfg,
+				checkpointManager:    mgr,
+				computeDomainManager: &ComputeDomainManager{config: cfg},
+			}
+			if !tc.noCheckpoint {
+				require.NoError(t, state.createCheckpoint(&Checkpoint{V2: &CheckpointV2{NodeBootID: tc.storedBootID}}))
+			}
+
+			err = state.initCheckpoint(context.Background(), currentBootID)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Len(t, core.Actions(), tc.wantActions)
+
+			if !tc.omitNode {
+				node, err := core.CoreV1().Nodes().Get(context.Background(), "node-1", metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantLabel, node.Labels[computeDomainLabelKey])
+				if tc.wantLabel == "" {
+					assert.NotContains(t, node.Labels, computeDomainLabelKey)
+				}
+				assert.Equal(t, "yes", node.Labels["keep"])
+			}
+
+			cp, err := state.getCheckpoint()
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantBootID, cp.GetNodeBootID())
+		})
+	}
 }
 
 func testDeviceState() *DeviceState {
