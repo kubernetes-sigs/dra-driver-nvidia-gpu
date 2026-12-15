@@ -238,6 +238,17 @@ func newApp() *cli.App {
 			return err
 		},
 		Action: func(c *cli.Context) error {
+			clientSets, err := flags.kubeClientConfig.NewClientSets()
+			if err != nil {
+				return fmt.Errorf("create client: %w", err)
+			}
+
+			// Gates disabled here can leave a dependent gate or IMEX setting
+			// unsatisfied, so this must run before the validation below.
+			if err := pkgflags.DisableFeatureGatesUnsupportedByServer(clientSets.Core.Discovery()); err != nil {
+				return fmt.Errorf("feature gate Kubernetes version check failed: %w", err)
+			}
+
 			// Validate feature gate dependencies
 			if err := featuregates.ValidateFeatureGates(); err != nil {
 				return fmt.Errorf("feature gate validation failed: %w", err)
@@ -257,11 +268,6 @@ func newApp() *cli.App {
 			if imexConfig.StaticDaemon() && !flags.gpuCliqueLabelEnabled {
 				klog.Infof("Enabling the %s node label for static IMEX daemons", gpuCliqueLabelKey)
 				flags.gpuCliqueLabelEnabled = true
-			}
-
-			clientSets, err := flags.kubeClientConfig.NewClientSets()
-			if err != nil {
-				return fmt.Errorf("create client: %w", err)
 			}
 
 			config := &Config{

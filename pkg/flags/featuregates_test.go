@@ -22,6 +22,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v2"
+	apiversion "k8s.io/apimachinery/pkg/version"
+	fakediscovery "k8s.io/client-go/discovery/fake"
+	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/component-base/featuregate"
 
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
@@ -141,6 +144,87 @@ func TestFeatureGateConfigSetFromMap(t *testing.T) {
 			string(testValidEnabledFeature): false,
 		})
 		require.NoError(t, err, "Should be able to reset feature to disabled state")
+	})
+}
+
+func TestDisableFeatureGatesUnsupportedByServer(t *testing.T) {
+	// TimeSlicingSettings is enabled by default and requires Kubernetes 1.32;
+	// DRAListTypeAttributes is disabled by default and requires 1.36.
+	tests := map[string]struct {
+		gitVersion  string
+		set         map[string]bool
+		wantEnabled map[featuregate.Feature]bool
+		wantErr     bool
+	}{
+		"older server disables a default-enabled gate": {
+			gitVersion:  "v1.31.0",
+			wantEnabled: map[featuregate.Feature]bool{featuregates.TimeSlicingSettings: false},
+		},
+		"supported server keeps a default-enabled gate": {
+			gitVersion:  "v1.32.0",
+			wantEnabled: map[featuregate.Feature]bool{featuregates.TimeSlicingSettings: true},
+		},
+		"explicitly set gates are left alone": {
+			gitVersion: "v1.31.0",
+			set: map[string]bool{
+				string(featuregates.TimeSlicingSettings):   true,
+				string(featuregates.DRAListTypeAttributes): true,
+			},
+			wantEnabled: map[featuregate.Feature]bool{
+				featuregates.TimeSlicingSettings:   true,
+				featuregates.DRAListTypeAttributes: true,
+			},
+		},
+		"unparseable version fails": {
+			gitVersion:  "not-a-version",
+			wantEnabled: map[featuregate.Feature]bool{featuregates.TimeSlicingSettings: true},
+			wantErr:     true,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			useDefaultFeatureGates(t)
+			require.NoError(t, featuregates.FeatureGates().SetFromMap(tc.set))
+
+			client := &fakediscovery.FakeDiscovery{
+				Fake:               &clienttesting.Fake{},
+				FakedServerVersion: &apiversion.Info{GitVersion: tc.gitVersion},
+			}
+			err := DisableFeatureGatesUnsupportedByServer(client)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			for feature, want := range tc.wantEnabled {
+				require.Equal(t, want, featuregates.Enabled(feature), "feature %s", feature)
+			}
+		})
+	}
+}
+
+// useDefaultFeatureGates resets every global feature gate to its default for
+// the duration of the test. Other tests set AllBeta and AllAlpha, which
+// override every gate of that stage that is not set explicitly.
+func useDefaultFeatureGates(t *testing.T) {
+	t.Helper()
+	fg := featuregates.FeatureGates()
+	explicit := map[string]bool{}
+	for feature := range fg.GetAll() {
+		if fg.ExplicitlySet(feature) {
+			explicit[string(feature)] = fg.Enabled(feature)
+		}
+	}
+	reset := func() {
+		for feature := range fg.GetAll() {
+			require.NoError(t, fg.ResetFeatureValueToDefault(feature))
+		}
+	}
+	reset()
+	t.Cleanup(func() {
+		reset()
+		require.NoError(t, fg.SetFromMap(explicit))
 	})
 }
 

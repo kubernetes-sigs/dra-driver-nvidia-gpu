@@ -18,6 +18,7 @@ package featuregates
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -134,153 +135,228 @@ const (
 //   ~25.3 -> 0.1, ~25.8 -> 0.2, ~25.12 -> 0.3, ~26.4 -> 0.4
 //
 
+// featureSpec describes a project-specific feature gate.
+type featureSpec struct {
+	// minKubernetesVersion is the oldest Kubernetes minor release in which
+	// every upstream API and feature gate this gate relies on is at least
+	// Beta. Kubelet plugins disable the gate at startup
+	// when the API server is older, unless the user set it explicitly. A
+	// default-enabled gate must not have a lower minimum than the
+	// default-enabled gates it requires (see ValidateFeatureGates), otherwise
+	// disabling those leaves an invalid default combination behind.
+	minKubernetesVersion *version.Version
+	// versionedSpecs is the gate's lifecycle, keyed by driver SemVer.
+	versionedSpecs featuregate.VersionedSpecs
+}
+
 // defaultFeatureGates contains the default settings for all project-specific feature gates.
 // These will be registered with the standard Kubernetes feature gate system.
-var defaultFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
+var defaultFeatureGates = map[featuregate.Feature]featureSpec{
 	TimeSlicingSettings: {
-		{
-			Default:    false,
-			PreRelease: featuregate.Alpha,
-			Version:    version.MajorMinor(0, 2),
-		},
-		{
-			Default:    true,
-			PreRelease: featuregate.Beta,
-			Version:    version.MajorMinor(0, 6),
+		minKubernetesVersion: version.MajorMinor(1, 32),
+		versionedSpecs: featuregate.VersionedSpecs{
+			{
+				Default:    false,
+				PreRelease: featuregate.Alpha,
+				Version:    version.MajorMinor(0, 2),
+			},
+			{
+				Default:    true,
+				PreRelease: featuregate.Beta,
+				Version:    version.MajorMinor(0, 6),
+			},
 		},
 	},
 	MPSSupport: {
-		{
-			Default:    false,
-			PreRelease: featuregate.Alpha,
-			Version:    version.MajorMinor(0, 2),
-		},
-		{
-			Default:    true,
-			PreRelease: featuregate.Beta,
-			Version:    version.MajorMinor(0, 6),
+		minKubernetesVersion: version.MajorMinor(1, 32),
+		versionedSpecs: featuregate.VersionedSpecs{
+			{
+				Default:    false,
+				PreRelease: featuregate.Alpha,
+				Version:    version.MajorMinor(0, 2),
+			},
+			{
+				Default:    true,
+				PreRelease: featuregate.Beta,
+				Version:    version.MajorMinor(0, 6),
+			},
 		},
 	},
 	IMEXDaemonsWithDNSNames: {
-		{
-			Default:    true,
-			PreRelease: featuregate.Beta,
-			Version:    version.MajorMinor(0, 2),
+		minKubernetesVersion: version.MajorMinor(1, 32),
+		versionedSpecs: featuregate.VersionedSpecs{
+			{
+				Default:    true,
+				PreRelease: featuregate.Beta,
+				Version:    version.MajorMinor(0, 2),
+			},
 		},
 	},
+	// PassthroughSupport needs DRAPartitionableDevices (Beta in 1.36).
 	PassthroughSupport: {
-		{
-			Default:    false,
-			PreRelease: featuregate.Alpha,
-			Version:    version.MajorMinor(0, 3),
+		minKubernetesVersion: version.MajorMinor(1, 36),
+		versionedSpecs: featuregate.VersionedSpecs{
+			{
+				Default:    false,
+				PreRelease: featuregate.Alpha,
+				Version:    version.MajorMinor(0, 3),
+			},
 		},
 	},
 	// DynamicMIG stays disabled in Beta because enabling it destroys MIG
 	// devices that no prepared claim uses, which breaks static MIG setups.
+	// It needs DRAPartitionableDevices (Beta in 1.36).
 	DynamicMIG: {
-		{
-			Default:    false,
-			PreRelease: featuregate.Alpha,
-			Version:    version.MajorMinor(0, 3),
-		},
-		{
-			Default:    false,
-			PreRelease: featuregate.Beta,
-			Version:    version.MajorMinor(0, 6),
+		minKubernetesVersion: version.MajorMinor(1, 36),
+		versionedSpecs: featuregate.VersionedSpecs{
+			{
+				Default:    false,
+				PreRelease: featuregate.Alpha,
+				Version:    version.MajorMinor(0, 3),
+			},
+			{
+				Default:    false,
+				PreRelease: featuregate.Beta,
+				Version:    version.MajorMinor(0, 6),
+			},
 		},
 	},
+	// NVMLDeviceHealthCheck needs DRADeviceTaints (Beta in 1.36).
 	NVMLDeviceHealthCheck: {
-		{
-			Default:    false,
-			PreRelease: featuregate.Alpha,
-			Version:    version.MajorMinor(0, 3),
+		minKubernetesVersion: version.MajorMinor(1, 36),
+		versionedSpecs: featuregate.VersionedSpecs{
+			{
+				Default:    false,
+				PreRelease: featuregate.Alpha,
+				Version:    version.MajorMinor(0, 3),
+			},
 		},
 	},
 	ComputeDomainCliques: {
-		{
-			Default:    true,
-			PreRelease: featuregate.Beta,
-			Version:    version.MajorMinor(0, 3),
+		minKubernetesVersion: version.MajorMinor(1, 32),
+		versionedSpecs: featuregate.VersionedSpecs{
+			{
+				Default:    true,
+				PreRelease: featuregate.Beta,
+				Version:    version.MajorMinor(0, 3),
+			},
 		},
 	},
 	CrashOnNVLinkFabricErrors: {
-		{
-			Default:    true,
-			PreRelease: featuregate.Beta,
-			Version:    version.MajorMinor(0, 3),
+		minKubernetesVersion: version.MajorMinor(1, 32),
+		versionedSpecs: featuregate.VersionedSpecs{
+			{
+				Default:    true,
+				PreRelease: featuregate.Beta,
+				Version:    version.MajorMinor(0, 3),
+			},
 		},
 	},
 	DeviceMetadata: {
-		{
-			Default:    false,
-			PreRelease: featuregate.Alpha,
-			Version:    version.MajorMinor(0, 4),
-		},
-		{
-			Default:    true,
-			PreRelease: featuregate.Beta,
-			Version:    version.MajorMinor(0, 6),
+		minKubernetesVersion: version.MajorMinor(1, 32),
+		versionedSpecs: featuregate.VersionedSpecs{
+			{
+				Default:    false,
+				PreRelease: featuregate.Alpha,
+				Version:    version.MajorMinor(0, 4),
+			},
+			{
+				Default:    true,
+				PreRelease: featuregate.Beta,
+				Version:    version.MajorMinor(0, 6),
+			},
 		},
 	},
 	FabricManagerPartitioning: {
-		{
-			Default:    false,
-			PreRelease: featuregate.Alpha,
-			Version:    version.MajorMinor(0, 5),
-		},
-		{
-			Default:    true,
-			PreRelease: featuregate.Beta,
-			Version:    version.MajorMinor(0, 6),
+		minKubernetesVersion: version.MajorMinor(1, 32),
+		versionedSpecs: featuregate.VersionedSpecs{
+			{
+				Default:    false,
+				PreRelease: featuregate.Alpha,
+				Version:    version.MajorMinor(0, 5),
+			},
+			{
+				Default:    true,
+				PreRelease: featuregate.Beta,
+				Version:    version.MajorMinor(0, 6),
+			},
 		},
 	},
 	HostManagedIMEXDaemon: {
-		{
-			Default:    false,
-			PreRelease: featuregate.Alpha,
-			Version:    version.MajorMinor(0, 5),
+		minKubernetesVersion: version.MajorMinor(1, 32),
+		versionedSpecs: featuregate.VersionedSpecs{
+			{
+				Default:    false,
+				PreRelease: featuregate.Alpha,
+				Version:    version.MajorMinor(0, 5),
+			},
 		},
 	},
 	NodeLocalFabricIPC: {
-		{
-			Default:    false,
-			PreRelease: featuregate.Alpha,
-			Version:    version.MajorMinor(0, 6),
+		minKubernetesVersion: version.MajorMinor(1, 32),
+		versionedSpecs: featuregate.VersionedSpecs{
+			{
+				Default:    false,
+				PreRelease: featuregate.Alpha,
+				Version:    version.MajorMinor(0, 6),
+			},
 		},
 	},
+	// DRAListTypeAttributes needs the Kubernetes gate of the same name (Beta
+	// in 1.38).
 	DRAListTypeAttributes: {
-		{
-			Default:    false,
-			PreRelease: featuregate.Alpha,
-			Version:    version.MajorMinor(0, 4),
+		minKubernetesVersion: version.MajorMinor(1, 38),
+		versionedSpecs: featuregate.VersionedSpecs{
+			{
+				Default:    false,
+				PreRelease: featuregate.Alpha,
+				Version:    version.MajorMinor(0, 4),
+			},
 		},
 	},
+	// ConsumableShares needs DRAConsumableCapacity (Beta in 1.36).
 	ConsumableShares: {
-		{
-			Default:    false,
-			PreRelease: featuregate.Alpha,
-			Version:    version.MajorMinor(0, 5),
+		minKubernetesVersion: version.MajorMinor(1, 36),
+		versionedSpecs: featuregate.VersionedSpecs{
+			{
+				Default:    false,
+				PreRelease: featuregate.Alpha,
+				Version:    version.MajorMinor(0, 5),
+			},
 		},
 	},
 	LocalIPCDirectory: {
-		{
-			Default:    false,
-			PreRelease: featuregate.Alpha,
-			Version:    version.MajorMinor(0, 6),
+		minKubernetesVersion: version.MajorMinor(1, 32),
+		versionedSpecs: featuregate.VersionedSpecs{
+			{
+				Default:    false,
+				PreRelease: featuregate.Alpha,
+				Version:    version.MajorMinor(0, 6),
+			},
 		},
 	},
+	// ComputeDomainChannelReservations needs DRAConsumableCapacity,
+	// DRADeviceBindingConditions and DRADeviceTaints (all Beta in 1.36), and
+	// DRAResourceClaimDeviceStatus (Beta in 1.33).
 	ComputeDomainChannelReservations: {
-		{
-			Default:    false,
-			PreRelease: featuregate.Alpha,
-			Version:    version.MajorMinor(0, 6),
+		minKubernetesVersion: version.MajorMinor(1, 36),
+		versionedSpecs: featuregate.VersionedSpecs{
+			{
+				Default:    false,
+				PreRelease: featuregate.Alpha,
+				Version:    version.MajorMinor(0, 6),
+			},
 		},
 	},
+	// ComputeDomainDaemonSet requires ComputeDomainChannelReservations.
 	ComputeDomainDaemonSet: {
-		{
-			Default:    false,
-			PreRelease: featuregate.Alpha,
-			Version:    version.MajorMinor(0, 6),
+		minKubernetesVersion: version.MajorMinor(1, 36),
+		versionedSpecs: featuregate.VersionedSpecs{
+			{
+				Default:    false,
+				PreRelease: featuregate.Alpha,
+				Version:    version.MajorMinor(0, 6),
+			},
 		},
 	},
 }
@@ -314,7 +390,11 @@ func newFeatureGates(version *version.Version) featuregate.MutableVersionedFeatu
 	utilruntime.Must(logsapi.AddFeatureGates(fg))
 
 	// Add project-specific feature gates
-	utilruntime.Must(fg.AddVersioned(defaultFeatureGates))
+	versionedSpecs := make(map[featuregate.Feature]featuregate.VersionedSpecs, len(defaultFeatureGates))
+	for feature, spec := range defaultFeatureGates {
+		versionedSpecs[feature] = spec.versionedSpecs
+	}
+	utilruntime.Must(fg.AddVersioned(versionedSpecs))
 
 	// Override default logging feature gate values
 	loggingOverrides := map[string]bool{
@@ -347,6 +427,45 @@ func ValidateFeatureGates() error {
 	}
 
 	return nil
+}
+
+// MinKubernetesVersion returns the oldest Kubernetes minor release that
+// supports a project-specific feature gate, or nil for any other gate.
+func MinKubernetesVersion(feature featuregate.Feature) *version.Version {
+	return defaultFeatureGates[feature].minKubernetesVersion
+}
+
+// DisableUnsupportedFeatureGates disables every project-specific feature gate
+// that is enabled by default and whose minimum Kubernetes version is newer
+// than serverVersion, and returns the disabled gates sorted by name. Gates the
+// user set explicitly are left as they are.
+func DisableUnsupportedFeatureGates(serverVersion *version.Version) ([]featuregate.Feature, error) {
+	return disableUnsupportedFeatureGates(FeatureGates(), defaultFeatureGates, serverVersion)
+}
+
+func disableUnsupportedFeatureGates(fg featuregate.MutableVersionedFeatureGate, specs map[featuregate.Feature]featureSpec, serverVersion *version.Version) ([]featuregate.Feature, error) {
+	var unsupported []featuregate.Feature
+	for feature, spec := range specs {
+		if fg.ExplicitlySet(feature) || !fg.Enabled(feature) {
+			continue
+		}
+		if !serverVersion.AtLeast(spec.minKubernetesVersion) {
+			unsupported = append(unsupported, feature)
+		}
+	}
+	if len(unsupported) == 0 {
+		return nil, nil
+	}
+	slices.Sort(unsupported)
+
+	disabled := make(map[string]bool, len(unsupported))
+	for _, feature := range unsupported {
+		disabled[string(feature)] = false
+	}
+	if err := fg.SetFromMap(disabled); err != nil {
+		return nil, fmt.Errorf("disable feature gates unsupported by Kubernetes %s: %w", serverVersion, err)
+	}
+	return unsupported, nil
 }
 
 // Enabled returns true if the specified feature gate is enabled in the global FeatureGates singleton.

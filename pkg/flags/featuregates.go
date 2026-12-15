@@ -17,10 +17,14 @@ limitations under the License.
 package flags
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/spf13/pflag"
 	"github.com/urfave/cli/v2"
+	"k8s.io/apimachinery/pkg/util/version"
+	"k8s.io/client-go/discovery"
+	"k8s.io/klog/v2"
 
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 )
@@ -51,4 +55,29 @@ func (f *FeatureGateConfig) Flags() []cli.Flag {
 		flags = append(flags, pflagToCLI(flag, "Feature Gates:"))
 	})
 	return flags
+}
+
+// DisableFeatureGatesUnsupportedByServer disables the default-enabled feature
+// gates that require a newer Kubernetes release than the API server runs.
+// Gates the user set explicitly are left as they are.
+func DisableFeatureGatesUnsupportedByServer(client discovery.ServerVersionInterface) error {
+	info, err := client.ServerVersion()
+	if err != nil {
+		return fmt.Errorf("get Kubernetes server version: %w", err)
+	}
+	serverVersion, err := version.ParseGeneric(info.GitVersion)
+	if err != nil {
+		return fmt.Errorf("parse Kubernetes server version %q: %w", info.GitVersion, err)
+	}
+
+	disabled, err := featuregates.DisableUnsupportedFeatureGates(serverVersion)
+	if err != nil {
+		return err
+	}
+	for _, feature := range disabled {
+		klog.Warningf("Disabled default-enabled feature gate %s: it requires Kubernetes %s or later, but the API server runs %s; set %s=true explicitly to keep it enabled",
+			feature, featuregates.MinKubernetesVersion(feature), info.GitVersion, feature)
+	}
+	klog.Infof("Feature gates after checking Kubernetes %s: %#v", info.GitVersion, featuregates.ToMap())
+	return nil
 }
