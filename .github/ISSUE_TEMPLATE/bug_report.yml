@@ -119,15 +119,15 @@ body:
         - "ComputeDomainCliques (disabled)"
         - "CrashOnNVLinkFabricErrors (disabled)"
         - "DRAListTypeAttributes (enabled)"
-        - "DeviceMetadata (enabled)"
+        - "DeviceMetadata (disabled)"
         - "DynamicMIG (enabled)"
-        - "FabricManagerPartitioning (enabled)"
+        - "FabricManagerPartitioning (disabled)"
         - "HostManagedIMEXDaemon (enabled)"
         - "IMEXDaemonsWithDNSNames (disabled)"
-        - "MPSSupport (enabled)"
+        - "MPSSupport (disabled)"
         - "NVMLDeviceHealthCheck (enabled)"
         - "PassthroughSupport (enabled)"
-        - "TimeSlicingSettings (enabled)"
+        - "TimeSlicingSettings (disabled)"
 
   - type: textarea
     id: helm-values

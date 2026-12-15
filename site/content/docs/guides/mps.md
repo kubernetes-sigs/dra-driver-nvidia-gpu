@@ -18,12 +18,12 @@ with no configuration, refer to [Time-slicing](./gpu-allocation/time-slicing.md)
 
 ## Feature status
 
-MPS is controlled by the `MPSSupport` feature gate, an Alpha feature that is
-disabled by default.
+MPS is controlled by the `MPSSupport` feature gate, a Beta feature that is
+enabled by default.
 
 | Feature gate | Stage | Default |
 |---|---|---|
-| `MPSSupport` | Alpha | `false` |
+| `MPSSupport` | Beta | `true` |
 
 See the [Feature gates reference](../reference/feature-gates.md) for all
 available gates and their constraints.
@@ -31,7 +31,7 @@ available gates and their constraints.
 ## Prerequisites
 
 - The DRA Driver for NVIDIA GPUs must be installed. See [Installation](../install.md).
-- The `MPSSupport` feature gate must be enabled. See [Enabling the feature](#enabling-the-feature).
+- The `MPSSupport` feature gate must be enabled, which is the default. See [Enabling the feature](#enabling-the-feature).
 - With `DynamicMIG` enabled, MPS is supported on full GPUs only.
   See [Limitations and considerations](#limitations-and-considerations).
 - To use multi-user mode (`multiUser: true`), the GPUs must be Volta
@@ -39,7 +39,8 @@ available gates and their constraints.
 
 ## Enabling the feature
 
-Enable the `MPSSupport` feature gate with `helm upgrade`:
+`MPSSupport` is enabled by default.
+If you previously set it to `false`, enable it with `helm upgrade`:
 
 ```bash
 helm upgrade dra-driver-nvidia-gpu oci://registry.k8s.io/dra-driver-nvidia/charts/dra-driver-nvidia-gpu \
@@ -267,6 +268,11 @@ GPU.
 - A claim that uses MPS and contains MIG devices must apply a single MPS
   sharing configuration to all of its devices.
 - MPS claims cannot be prepared when `ConsumableShares` is enabled with a non-disabled `consumableShares` mode.
+- MPS claims cannot be prepared on nodes where the GPU kubelet plugin uses
+  [Fabric Manager partitioning](./gpu-allocation/fabric-manager-partitioning.md),
+  which requires Fabric Manager with `FABRIC_MODE=1`.
+  On other nodes, the default-enabled `FabricManagerPartitioning` gate does
+  not affect MPS.
 - Setting `multiUser: true`
   requires GPUs of Volta architecture or newer; otherwise the claim fails to
   prepare.

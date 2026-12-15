@@ -81,9 +81,7 @@ const (
 	// set exactly matches the claim's allocated physical GPUs; a non-matching
 	// set fails Prepare. ResourceClaims should constrain allocation with
 	// matchAttribute on gpu.nvidia.com/partitionN. Requires Fabric Manager
-	// running with FABRIC_MODE=1. Independent of PassthroughSupport: with both
-	// gates on, full-GPU and VFIO claims are partitioned; with only this gate
-	// on, only full-GPU claims are.
+	// running with FABRIC_MODE=1. Applicable to full-GPU and VFIO claims.
 	FabricManagerPartitioning featuregate.Feature = "FabricManagerPartitioning"
 
 	// HostManagedIMEXDaemon gates whether the imex deployment mode
@@ -145,12 +143,22 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
 			PreRelease: featuregate.Alpha,
 			Version:    version.MajorMinor(0, 2),
 		},
+		{
+			Default:    true,
+			PreRelease: featuregate.Beta,
+			Version:    version.MajorMinor(0, 6),
+		},
 	},
 	MPSSupport: {
 		{
 			Default:    false,
 			PreRelease: featuregate.Alpha,
 			Version:    version.MajorMinor(0, 2),
+		},
+		{
+			Default:    true,
+			PreRelease: featuregate.Beta,
+			Version:    version.MajorMinor(0, 6),
 		},
 	},
 	IMEXDaemonsWithDNSNames: {
@@ -167,11 +175,18 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
 			Version:    version.MajorMinor(0, 3),
 		},
 	},
+	// DynamicMIG stays disabled in Beta because enabling it destroys MIG
+	// devices that no prepared claim uses, which breaks static MIG setups.
 	DynamicMIG: {
 		{
 			Default:    false,
 			PreRelease: featuregate.Alpha,
 			Version:    version.MajorMinor(0, 3),
+		},
+		{
+			Default:    false,
+			PreRelease: featuregate.Beta,
+			Version:    version.MajorMinor(0, 6),
 		},
 	},
 	NVMLDeviceHealthCheck: {
@@ -201,12 +216,22 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
 			PreRelease: featuregate.Alpha,
 			Version:    version.MajorMinor(0, 4),
 		},
+		{
+			Default:    true,
+			PreRelease: featuregate.Beta,
+			Version:    version.MajorMinor(0, 6),
+		},
 	},
 	FabricManagerPartitioning: {
 		{
 			Default:    false,
 			PreRelease: featuregate.Alpha,
 			Version:    version.MajorMinor(0, 5),
+		},
+		{
+			Default:    true,
+			PreRelease: featuregate.Beta,
+			Version:    version.MajorMinor(0, 6),
 		},
 	},
 	HostManagedIMEXDaemon: {
@@ -319,10 +344,6 @@ func ValidateFeatureGates() error {
 
 	if Enabled(PassthroughSupport) && Enabled(NVMLDeviceHealthCheck) {
 		return fmt.Errorf("feature gate %s is currently mutually exclusive with %s", PassthroughSupport, NVMLDeviceHealthCheck)
-	}
-
-	if Enabled(DeviceMetadata) && !Enabled(PassthroughSupport) {
-		return fmt.Errorf("feature gate %s requires %s to also be enabled", DeviceMetadata, PassthroughSupport)
 	}
 
 	return nil

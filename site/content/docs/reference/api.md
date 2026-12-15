@@ -116,7 +116,7 @@ iommu:
 | `iommu.enableAPIDevice` | bool | Optional. Expose `/dev/iommu` or `/dev/vfio/vfio` to the workload. Defaults to `true`; set to `false` to opt out (for example, for Kata). Requires the [`DeviceMetadata`](feature-gates.md) feature gate. |
 
 {{% alert title="Note" %}}
-Requires [`PassthroughSupport`](feature-gates.md) (Alpha, default: false). `iommu.enableAPIDevice` additionally requires [`DeviceMetadata`](feature-gates.md) (Alpha, default: false).
+Requires [`PassthroughSupport`](feature-gates.md) (Alpha, default: false). `iommu.enableAPIDevice` additionally requires [`DeviceMetadata`](feature-gates.md) (Beta, default: true).
 {{% /alert %}}
 
 ### LocalIPCConfig

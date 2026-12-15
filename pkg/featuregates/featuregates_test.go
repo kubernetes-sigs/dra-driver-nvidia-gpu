@@ -144,10 +144,31 @@ func TestDefaultFeatureGates(t *testing.T) {
 		}, "Should be able to query real features")
 
 		// Test that real features have expected defaults
-		require.False(t, fg.Enabled(TimeSlicingSettings), "TimeSlicingSettings should be disabled by default (alpha)")
 		require.False(t, fg.Enabled(HostManagedIMEXDaemon), "HostManagedIMEXDaemon should be disabled by default (alpha)")
 		require.False(t, fg.Enabled(NodeLocalFabricIPC), "NodeLocalFabricIPC should be disabled by default (alpha)")
+		require.False(t, fg.Enabled(PassthroughSupport), "PassthroughSupport should be disabled by default (alpha)")
 	})
+}
+
+func TestGraduatedBetaFeatureGates(t *testing.T) {
+	for _, feature := range []featuregate.Feature{
+		TimeSlicingSettings,
+		MPSSupport,
+		DeviceMetadata,
+		FabricManagerPartitioning,
+	} {
+		t.Run(string(feature), func(t *testing.T) {
+			for _, emulationVersion := range []*utilversion.Version{featureGateEmulationVersion, TestVersion} {
+				fg := newFeatureGates(emulationVersion)
+				require.True(t, fg.Enabled(feature), "%s should be enabled by default at emulation version %s", feature, emulationVersion)
+				spec := fg.GetAll()[feature]
+				require.Equal(t, featuregate.Beta, spec.PreRelease)
+
+				require.NoError(t, fg.SetFromMap(map[string]bool{string(feature): false}))
+				require.False(t, fg.Enabled(feature), "%s should remain changeable", feature)
+			}
+		})
+	}
 }
 
 func TestEnabledConvenienceFunction(t *testing.T) {
@@ -440,10 +461,10 @@ func TestValidateFeatureGates(t *testing.T) {
 		description  string
 	}{
 		{
-			name:        "No features enabled",
+			name:        "Defaults",
 			fgMap:       map[featuregate.Feature]bool{},
 			expectError: false,
-			description: "should be valid when no features are enabled",
+			description: "should be valid when no feature gates are set explicitly",
 		},
 		{
 			name:        "CDCliques enabled with DNSNames enabled",
@@ -516,11 +537,10 @@ func TestValidateFeatureGates(t *testing.T) {
 			description: "should be valid when only PassthroughSupport is enabled",
 		},
 		{
-			name:         "DeviceMetadata enabled without PassthroughSupport",
-			fgMap:        map[featuregate.Feature]bool{DeviceMetadata: true, PassthroughSupport: false},
-			expectError:  true,
-			errorMessage: "feature gate DeviceMetadata requires PassthroughSupport to also be enabled",
-			description:  "should fail when DeviceMetadata is enabled but PassthroughSupport is not",
+			name:        "DeviceMetadata enabled without PassthroughSupport",
+			fgMap:       map[featuregate.Feature]bool{DeviceMetadata: true, PassthroughSupport: false},
+			expectError: false,
+			description: "should be valid when DeviceMetadata is enabled without PassthroughSupport",
 		},
 		{
 			name:        "DeviceMetadata enabled with PassthroughSupport",

@@ -198,8 +198,8 @@ This example requires at least two allocatable GPUs in your cluster.
 
 {{% alert color="warning" title="Fabric Manager partitions require one claim" %}}
 The example below creates two independent single-GPU claims. It does not request
-one two-GPU Fabric Manager partition. On a node with
-`FabricManagerPartitioning` enabled, use one claim with `count: 2` and
+one two-GPU Fabric Manager partition. On a node that uses
+Fabric Manager partitioning, use one claim with `count: 2` and
 `matchAttribute: gpu.nvidia.com/partition2` when both GPUs must form one
 Fabric Manager partition. Independent claims without a `partitionN` constraint
 do not activate a partition. See

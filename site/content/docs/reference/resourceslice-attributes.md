@@ -264,9 +264,11 @@ otherwise unavailable, the GPU kubelet plugin omits
 
 ## Fabric Manager partition attributes
 
-When you enable `FabricManagerPartitioning`, the GPU kubelet plugin publishes
-Fabric Manager attributes on full-GPU and VFIO devices when Fabric Manager
-reports the corresponding data.
+With `FabricManagerPartitioning` enabled, which is the default, the GPU kubelet
+plugin publishes Fabric Manager attributes on full-GPU and VFIO devices when
+Fabric Manager reports the corresponding data.
+On nodes where the plugin cannot use Fabric Manager, it publishes none of these
+attributes, including `gpuModuleID`.
 MIG devices do not receive these attributes.
 
 | Attribute | Meaning |
