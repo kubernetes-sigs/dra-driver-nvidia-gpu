@@ -24,6 +24,10 @@ By default, both resource plugins are enabled. If you only need one, the other c
 - To disable GPU allocation, add `--set resources.gpus.enabled=false`.
 
 {{% alert title="Note" %}}
+The commands on this page set `gpuResourcesEnabledOverride=true`, which every chart release up to 0.5.1 requires. Set it only when your GPU workloads use ResourceClaims, or you have enabled the `DRAExtendedResource` feature gate, and the NVIDIA GPU device plugin does not run on the same nodes. Without [KEP 5004](https://github.com/kubernetes/enhancements/issues/5004), the driver can't serve pods that request `nvidia.com/gpu` in their resource limits, so workloads written for the device plugin don't run as-is. KEP 5004 is enabled by default from Kubernetes v1.36, and chart releases after 0.5.1 require the flag only on clusters older than v1.36.
+{{% /alert %}}
+
+{{% alert title="Note" %}}
 On GKE, include `--set nvidiaDriverRoot=/home/kubernetes/bin/nvidia` so the driver uses the default NVIDIA driver install path on GKE.
 {{% /alert %}}
 
@@ -133,9 +137,9 @@ The following parameters are most commonly set at install time.
 | Parameter | Default | Description |
 |---|---|---|
 | `nvidiaDriverRoot` | `/` | Path to the GPU driver root on the host. If the NVIDIA GPU Operator manages the NVIDIA GPU driver on your nodes, set to `/run/nvidia/driver`, the default location for Operator managed drivers. For GKE, use `/home/kubernetes/bin/nvidia`. Incorrect values are a common error during install. |
-| `resources.gpus.enabled` | `true` | Enable the GPU kubelet plugin. Requires `gpuResourcesEnabledOverride=true`. |
+| `resources.gpus.enabled` | `true` | Enable the GPU kubelet plugin. Requires `gpuResourcesEnabledOverride=true` (chart releases after 0.5.1: only on Kubernetes older than v1.36). |
 | `resources.computeDomains.enabled` | `true` | Enable the ComputeDomain controller and kubelet plugin. |
-| `gpuResourcesEnabledOverride` | `false` | Required to enable GPU allocation resources. |
+| `gpuResourcesEnabledOverride` | `false` | Required to enable GPU allocation, because without KEP 5004 pods requesting `nvidia.com/gpu` are not served by the driver. Chart releases after 0.5.1 require it only on Kubernetes older than v1.36 and ignore it on v1.36 and later. |
 | `featureGates` | `{}` | Map of feature gate name to boolean. See [Feature gates](reference/feature-gates/) for available feature gates. |
 | `logVerbosity` | `4` | Log verbosity level (0–7). Higher values produce more output. |
 

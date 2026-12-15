@@ -37,6 +37,12 @@ nameOverride: ""
 fullnameOverride: ""
 namespaceOverride: ""
 selectorLabelsOverride: {}
+# Required on Kubernetes older than v1.36 to deploy GPU resources
+# (resources.gpus.enabled=true). There, KEP 5004 (DRA extended resources) is off
+# by default, so pods requesting 'nvidia.com/gpu' are not served by this driver.
+# Setting it confirms that your GPU workloads use ResourceClaims and that the
+# standard NVIDIA GPU device plugin does not run on the same nodes. Ignored on
+# v1.36+, where KEP 5004 is enabled by default.
 gpuResourcesEnabledOverride: false
 # Configure consumable shares support ("disabled", "memory", "unlimited", or a positive integer)
 consumableShares: ""
