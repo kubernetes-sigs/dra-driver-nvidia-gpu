@@ -30,8 +30,8 @@ require (
 	k8s.io/kubernetes v1.37.0
 	k8s.io/mount-utils v0.37.0
 	k8s.io/utils v0.0.0-20260626114624-be93311217bd
-	tags.cncf.io/container-device-interface v1.1.2
 	sigs.k8s.io/yaml v1.6.0
+	tags.cncf.io/container-device-interface v1.1.2
 	tags.cncf.io/container-device-interface/specs-go v1.1.1
 )
 
