@@ -18,7 +18,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -28,17 +27,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"text/template"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	"k8s.io/mount-utils"
@@ -47,6 +41,7 @@ import (
 	cdispec "tags.cncf.io/container-device-interface/specs-go"
 
 	configapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/mps"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 )
 
@@ -70,6 +65,7 @@ type MpsManager struct {
 	templatePath     string
 
 	nvdevlib *deviceLib
+	cdi      *CDIHandler
 }
 
 type MpsControlDaemon struct {
@@ -83,39 +79,6 @@ type MpsControlDaemon struct {
 	logDir    string
 	devices   UUIDProvider
 	manager   *MpsManager
-}
-
-type MpsControlDaemonTemplateData struct {
-	NodeName                        string
-	MpsControlDaemonNamespace       string
-	MpsControlDaemonName            string
-	CUDA_VISIBLE_DEVICES            string //nolint:stylecheck
-	DefaultActiveThreadPercentage   string
-	DefaultPinnedDeviceMemoryLimits map[string]string
-	MultiUser                       bool
-	NvidiaDriverRoot                string
-	MpsShmDirectory                 string
-	MpsPipeDirectory                string
-	MpsLogDirectory                 string
-	MpsImageName                    string
-	MpsImagePullPolicy              string
-	MpsImagePullSecretNames         []string
-	ServiceAccountName              string
-	FeatureGates                    map[string]bool
-	ChrootDriverRoot                bool
-}
-
-// driverRootHasShell reports whether the MPS control daemon can chroot into
-// the driver root. The daemon command, its MPS state mounts, and its probe all
-// follow this single decision.
-func driverRootHasShell(driverRoot string) bool {
-	for _, sh := range []string{"bin/sh", "usr/bin/sh"} {
-		info, err := os.Stat(filepath.Join(driverRoot, sh))
-		if err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
-			return true
-		}
-	}
-	return false
 }
 
 func NewTimeSlicingManager(deviceLib *deviceLib) *TimeSlicingManager {
@@ -141,16 +104,24 @@ func (t *TimeSlicingManager) SetTimeSlice(uuids []string, config *configapi.Time
 	return nil
 }
 
-func NewMpsManager(config *Config, deviceLib *deviceLib, hostDriverRoot, templatePath string) *MpsManager {
+func WithMpsCDIHandler(cdi *CDIHandler) func(*MpsManager) {
+	return func(m *MpsManager) { m.cdi = cdi }
+}
+
+func NewMpsManager(config *Config, deviceLib *deviceLib, hostDriverRoot, templatePath string, opts ...func(*MpsManager)) *MpsManager {
 	controlFilesRoot := filepath.Join(config.DriverPluginPath(), MpsControlFilesDirName)
 
-	return &MpsManager{
+	m := &MpsManager{
 		controlFilesRoot: controlFilesRoot,
 		hostDriverRoot:   hostDriverRoot,
 		templatePath:     templatePath,
 		config:           config,
 		nvdevlib:         deviceLib,
 	}
+	for _, opt := range opts {
+		opt(m)
+	}
+	return m
 }
 
 func (m *MpsManager) NewMpsControlDaemon(claimUID string, devices UUIDProvider) *MpsControlDaemon {
@@ -216,9 +187,21 @@ func (m *MpsControlDaemon) Start(ctx context.Context, config *configapi.MpsConfi
 
 	klog.Infof("Starting MPS control daemon for '%v', with settings: %+v", m.id, config)
 
+	if m.manager.cdi == nil {
+		return fmt.Errorf("MPS driver artifact discovery is not configured")
+	}
+	edits, err := m.manager.cdi.GetCommonEditsCached()
+	if err != nil {
+		return fmt.Errorf("discover MPS driver artifacts: %w", err)
+	}
+	artifacts, err := mps.FromCDI(edits.ContainerEdits, m.manager.config.flags.containerDriverRoot, m.manager.hostDriverRoot)
+	if err != nil {
+		return fmt.Errorf("prepare MPS driver artifacts: %w", err)
+	}
+
 	deviceUUIDs := m.devices.UUIDs()
 
-	templateData := MpsControlDaemonTemplateData{
+	templateData := mps.TemplateData{
 		NodeName:                        m.nodeName,
 		MpsControlDaemonNamespace:       m.namespace,
 		MpsControlDaemonName:            m.name,
@@ -226,7 +209,7 @@ func (m *MpsControlDaemon) Start(ctx context.Context, config *configapi.MpsConfi
 		DefaultActiveThreadPercentage:   "",
 		DefaultPinnedDeviceMemoryLimits: nil,
 		MultiUser:                       false,
-		NvidiaDriverRoot:                m.manager.hostDriverRoot,
+		Artifacts:                       artifacts,
 		MpsShmDirectory:                 m.shmDir,
 		MpsPipeDirectory:                m.pipeDir,
 		MpsLogDirectory:                 m.logDir,
@@ -235,7 +218,6 @@ func (m *MpsControlDaemon) Start(ctx context.Context, config *configapi.MpsConfi
 		MpsImagePullSecretNames:         m.manager.config.imagePullSecretNames,
 		ServiceAccountName:              m.manager.config.flags.serviceAccountName,
 		FeatureGates:                    featuregates.ToMap(),
-		ChrootDriverRoot:                driverRootHasShell(m.manager.config.flags.containerDriverRoot),
 	}
 
 	if config != nil && config.DefaultActiveThreadPercentage != nil {
@@ -260,7 +242,7 @@ func (m *MpsControlDaemon) Start(ctx context.Context, config *configapi.MpsConfi
 		}
 	}
 
-	deployment, err := renderMpsControlDaemonDeployment(m.manager.templatePath, templateData)
+	deployment, err := mps.RenderDeployment(m.manager.templatePath, templateData)
 	if err != nil {
 		return err
 	}
@@ -307,32 +289,6 @@ func (m *MpsControlDaemon) Start(ctx context.Context, config *configapi.MpsConfi
 	}
 
 	return nil
-}
-
-func renderMpsControlDaemonDeployment(templatePath string, templateData MpsControlDaemonTemplateData) (*appsv1.Deployment, error) {
-	tmpl, err := template.ParseFiles(templatePath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse template file: %w", err)
-	}
-
-	var deploymentYaml bytes.Buffer
-	if err := tmpl.Execute(&deploymentYaml, templateData); err != nil {
-		return nil, fmt.Errorf("failed to execute template: %w", err)
-	}
-
-	var unstructuredObj unstructured.Unstructured
-	err = yaml.Unmarshal(deploymentYaml.Bytes(), &unstructuredObj)
-	if err != nil {
-		return nil, fmt.Errorf("failed to unmarshal yaml: %w", err)
-	}
-
-	var deployment appsv1.Deployment
-	err = runtime.DefaultUnstructuredConverter.FromUnstructured(unstructuredObj.UnstructuredContent(), &deployment)
-	if err != nil {
-		return nil, fmt.Errorf("failed to convert unstructured data to typed object: %w", err)
-	}
-
-	return &deployment, nil
 }
 
 func (m *MpsControlDaemon) AssertReady(ctx context.Context) error {

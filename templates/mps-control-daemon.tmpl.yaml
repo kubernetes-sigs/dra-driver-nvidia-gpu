@@ -1,4 +1,3 @@
-{{- $root := "" }}{{ if .ChrootDriverRoot }}{{ $root = "/driver-root" }}{{ end -}}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -40,94 +39,72 @@ spec:
         args:
         - |-
           set -e
-          rm -f {{ $root }}/var/log/nvidia-mps/startup.log
+          rm -f /var/log/nvidia-mps/startup.log
+          /sbin/ldconfig "$@"
+          export PATH="$NVIDIA_MPS_BINARY_PATH:$PATH"
 
-          RUN=
-          {{- if .ChrootDriverRoot }}
-
-          # The shell can disappear between rendering and restarting the pod.
-          for sh in /driver-root/bin/sh /driver-root/usr/bin/sh; do
-            if [ -f "$sh" ] && [ -x "$sh" ]; then
-              RUN="chroot /driver-root sh -c"
-            fi
-          done
-          {{- end }}
-
-          if [ -z "$RUN" ]; then
-            # Keep host libc, shells and utilities out of the container runner.
-            mkdir -p /tmp/nvidia-libs
-            for dir in /driver-root/usr/lib64 /driver-root/usr/lib/x86_64-linux-gnu /driver-root/usr/lib/aarch64-linux-gnu /driver-root/usr/lib /driver-root/lib64 /driver-root/lib/x86_64-linux-gnu /driver-root/lib/aarch64-linux-gnu /driver-root/lib; do
-              for lib in "$dir"/libcuda.so* "$dir"/libnvidia-*.so*; do
-                link="/tmp/nvidia-libs/${lib##*/}"
-                if [ -e "$lib" ] && [ ! -e "$link" ] && [ ! -L "$link" ]; then
-                  ln -s "$lib" "$link"
-                fi
-              done
-            done
-            export LD_LIBRARY_PATH=/tmp/nvidia-libs
-            export CUDA_MPS_PIPE_DIRECTORY={{ $root }}/tmp/nvidia-mps
-            export CUDA_MPS_LOG_DIRECTORY={{ $root }}/var/log/nvidia-mps
-            container_shell=$(command -v sh)
-            run_mps() {
-              PATH="/driver-root/usr/bin:/driver-root/bin:/driver-root/usr/local/bin:$PATH" "$container_shell" -c "$@"
-            }
-            RUN=run_mps
-          fi
-
-          $RUN "nvidia-cuda-mps-control -d{{ if .MultiUser }} -M{{ end }}"
+          "$NVIDIA_MPS_CONTROL_PATH" -d{{ if .MultiUser }} -M{{ end }}
           {{- if .DefaultActiveThreadPercentage }}
-          $RUN "echo set_default_active_thread_percentage {{.DefaultActiveThreadPercentage}} | nvidia-cuda-mps-control"
+          echo set_default_active_thread_percentage {{.DefaultActiveThreadPercentage}} | "$NVIDIA_MPS_CONTROL_PATH"
           {{- end}}
           {{- range $id, $limit := .DefaultPinnedDeviceMemoryLimits }}
-          $RUN "echo set_default_device_pinned_mem_limit {{ $id }} {{ $limit }} | nvidia-cuda-mps-control"
+          echo set_default_device_pinned_mem_limit {{ $id }} {{ $limit }} | "$NVIDIA_MPS_CONTROL_PATH"
           {{- end}}
 
-          echo "startup complete" > {{ $root }}/var/log/nvidia-mps/startup.log
-
-          tail -n +1 -f {{ $root }}/var/log/nvidia-mps/control.log
+          echo "startup complete" > /var/log/nvidia-mps/startup.log
+          tail -n +1 -f /var/log/nvidia-mps/control.log
+        - mps-control-daemon
+        {{- range .Artifacts.LibraryDirectories }}
+        - {{ printf "%q" . }}
+        {{- end }}
         startupProbe:
           exec:
             command:
             - cat
-            - {{ $root }}/var/log/nvidia-mps/startup.log
+            - /var/log/nvidia-mps/startup.log
           initialDelaySeconds: 1
           periodSeconds: 1
         env:
         - name: CUDA_VISIBLE_DEVICES
-          value: "{{ .CUDA_VISIBLE_DEVICES }}"
+          value: {{ printf "%q" .CUDA_VISIBLE_DEVICES }}
+        - name: CUDA_MPS_PIPE_DIRECTORY
+          value: /tmp/nvidia-mps
+        - name: CUDA_MPS_LOG_DIRECTORY
+          value: /var/log/nvidia-mps
+        - name: NVIDIA_MPS_CONTROL_PATH
+          value: {{ printf "%q" .Artifacts.ControlPath }}
+        - name: NVIDIA_MPS_BINARY_PATH
+          value: {{ printf "%q" .Artifacts.BinaryPath }}
         {{- if .FeatureGates }}
         # Feature gates (includes both project-specific and logging features)
         - name: FEATURE_GATES
           value: "{{ range $key, $value := .FeatureGates }}{{ $key }}={{ $value }},{{ end }}"
         {{- end }}
         volumeMounts:
-        - name: driver-root
-          mountPath: /driver-root
-          {{- if not .ChrootDriverRoot }}
+        {{- range $i, $mount := .Artifacts.Mounts }}
+        - name: driver-artifact-{{ $i }}
+          mountPath: {{ printf "%q" $mount.ContainerPath }}
           readOnly: true
-          {{- end }}
-        - name: mps-shm-directory
-          mountPath: {{ $root }}/dev/shm
-        {{- if .ChrootDriverRoot }}
-        # The runtime fallback above runs outside the chroot, so it needs the
-        # same claim shm at the container's /dev/shm.
+        {{- end }}
         - name: mps-shm-directory
           mountPath: /dev/shm
-        {{- end }}
         - name: mps-pipe-directory
-          mountPath: {{ $root }}/tmp/nvidia-mps
+          mountPath: /tmp/nvidia-mps
         - name: mps-log-directory
-          mountPath: {{ $root }}/var/log/nvidia-mps
+          mountPath: /var/log/nvidia-mps
       volumes:
-      - name: driver-root
+      {{- range $i, $mount := .Artifacts.Mounts }}
+      - name: driver-artifact-{{ $i }}
         hostPath:
-          path: {{ .NvidiaDriverRoot }}
+          path: {{ printf "%q" $mount.HostPath }}
+          type: File
+      {{- end }}
       - name: mps-shm-directory
         hostPath:
-          path: {{ .MpsShmDirectory }}
+          path: {{ printf "%q" .MpsShmDirectory }}
       - name: mps-pipe-directory
         hostPath:
-          path: {{ .MpsPipeDirectory }}
+          path: {{ printf "%q" .MpsPipeDirectory }}
       - name: mps-log-directory
         hostPath:
-          path: {{ .MpsLogDirectory }}
+          path: {{ printf "%q" .MpsLogDirectory }}
