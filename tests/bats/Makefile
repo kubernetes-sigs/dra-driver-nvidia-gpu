@@ -249,7 +249,8 @@ tests-gpu-single: runner-image
 		tests/bats/test_gpu_dynmig.bats \
 		tests/bats/test_gpu_sharing.bats \
 		tests/bats/test_gpu_robustness.bats \
-		tests/bats/test_gpu_extres.bats)
+		tests/bats/test_gpu_extres.bats \
+		tests/bats/test_gpu_health_status.bats)
 
 # Stable single-GPU subset for pinned A10 Lambda CI. Derived from
 # tests-gpu-single, but excludes DynMIG.
@@ -260,7 +261,8 @@ tests-gpu-a10: runner-image
 		tests/bats/test_gpu_local_ipc.bats \
 		tests/bats/test_gpu_sharing.bats \
 		tests/bats/test_gpu_robustness.bats \
-		tests/bats/test_gpu_extres.bats)
+		tests/bats/test_gpu_extres.bats \
+		tests/bats/test_gpu_health_status.bats)
 
 # DynMIG-only subset for dedicated MIG-capable CI lanes.
 tests-gpu-dynmig: runner-image
@@ -283,7 +285,8 @@ tests-gpu: runner-image
 		tests/bats/test_gpu_dynmig.bats \
 		tests/bats/test_gpu_mig.bats \
 		tests/bats/test_gpu_updowngrade.bats \
-		tests/bats/test_gpu_stress.bats)
+		tests/bats/test_gpu_stress.bats \
+		tests/bats/test_gpu_health_status.bats)
 
 # Run a subset covering mainly the CD plugin
 tests-cd: runner-image
@@ -336,6 +339,7 @@ tests: runner-image
 		tests/bats/test_gpu_dynmig.bats \
 		tests/bats/test_gpu_mig.bats \
 		tests/bats/test_gpu_updowngrade.bats \
+		tests/bats/test_gpu_health_status.bats \
 		tests/bats/test_cd_imex_chan_inject.bats \
 		tests/bats/test_cd_mnnvl_workload.bats \
 		tests/bats/test_cd_misc.bats \
