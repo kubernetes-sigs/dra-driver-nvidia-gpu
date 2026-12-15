@@ -258,7 +258,7 @@ func newCleanupTestDeviceState(t *testing.T, checkpoint *Checkpoint) *DeviceStat
 
 	return &DeviceState{
 		checkpointManager: cpManager,
-		cplock: flock.NewFlock(
+		deviceCpLock: flock.NewFlock(
 			filepath.Join(checkpointDir, "cp.lock"),
 		),
 	}

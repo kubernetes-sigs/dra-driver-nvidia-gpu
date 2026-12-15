@@ -397,7 +397,7 @@ func (vm *VfioPciManager) enableGPUPersistenceMode(pciAddress string) error {
 	// This is a cautious approach to avoid any NVML race conditions.
 	vm.Lock()
 	defer vm.Unlock()
-	return vm.nvlib.enableGPUPersistenceMode(pciAddress)
+	return vm.nvlib.EnableGPUPersistenceMode(pciAddress)
 }
 
 // Disable GPU Persistence Mode.
@@ -417,7 +417,7 @@ func (vm *VfioPciManager) disableGPUPersistenceMode(pciAddress string) error {
 		return nil
 	}
 
-	err = vm.nvlib.disableGPUPersistenceMode(pciAddress)
+	err = vm.nvlib.DisableGPUPersistenceMode(pciAddress)
 	if err != nil {
 		return fmt.Errorf("error disabling persistence mode for GPU %q: %w", pciAddress, err)
 	}

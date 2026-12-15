@@ -67,7 +67,7 @@ func TestPreparePreservesClaimIdentity(t *testing.T) {
 	for range 2 {
 		_, err := state.Prepare(t.Context(), claim)
 		require.NoError(t, err)
-		cp, err := state.getCheckpoint(t.Context())
+		cp, err := state.getDeviceCheckpoint(t.Context())
 		require.NoError(t, err)
 		prepared := cp.V3.PreparedClaims[string(claim.UID)]
 		require.Equal(t, ClaimCheckpointStatePrepareCompleted, prepared.CheckpointState)
@@ -80,7 +80,7 @@ func TestValidateNoOverlappingPreparedDevices(t *testing.T) {
 	perGPU := &PerGPUAllocatableDevices{
 		allocatablesMap: map[PCIBusID]AllocatableDevices{
 			"0000:00:00.0": {
-				"gpu-0":  &AllocatableDevice{Gpu: &GpuInfo{minor: 0}},
+				"gpu-0":  &AllocatableDevice{Gpu: &GpuInfo{index: 0, minor: 0}},
 				"vfio-0": &AllocatableDevice{Vfio: &VfioDeviceInfo{index: 0}},
 			},
 		},
@@ -173,10 +173,140 @@ func TestValidateNoOverlappingPreparedDevices(t *testing.T) {
 	}
 }
 
+func TestValidateNoOverlappingPreparedDevicesDeviceTypes(t *testing.T) {
+	parent := &GpuInfo{index: 0, minor: 0, pciBusID: "0000:01:00.0"}
+	otherParent := &GpuInfo{index: 1, minor: 1, pciBusID: "0000:02:00.0"}
+	state := &DeviceState{
+		perGPUAllocatable: &PerGPUAllocatableDevices{
+			allocatablesMap: map[PCIBusID]AllocatableDevices{
+				parent.pciBusID: {
+					"gpu-0":         {Gpu: parent},
+					"vfio-0":        {Vfio: &VfioDeviceInfo{PciBusID: parent.pciBusID}},
+					"mig-dynamic-0": {MigDynamic: &MigSpec{Parent: parent}},
+					"mig-dynamic-1": {MigDynamic: &MigSpec{Parent: parent}},
+					"mig-static-0":  {MigStatic: &MigDeviceInfo{parent: parent}},
+					"mig-static-1":  {MigStatic: &MigDeviceInfo{parent: parent}},
+				},
+				otherParent.pciBusID: {
+					"gpu-1":  {Gpu: otherParent},
+					"vfio-1": {Vfio: &VfioDeviceInfo{PciBusID: otherParent.pciBusID}},
+				},
+			},
+		},
+	}
+
+	for name, tc := range map[string]struct {
+		requestedDevice string
+		preparedDevice  string
+		prepareStarted  bool
+		sameClaim       bool
+		requestedAdmin  bool
+		preparedAdmin   bool
+		preparedDriver  string
+		wantConflict    bool
+	}{
+		"GPU conflicts with prepared VFIO": {
+			requestedDevice: "gpu-0", preparedDevice: "vfio-0", wantConflict: true,
+		},
+		"VFIO conflicts with prepared GPU": {
+			requestedDevice: "vfio-0", preparedDevice: "gpu-0", wantConflict: true,
+		},
+		"GPU conflicts with prepared dynamic MIG": {
+			requestedDevice: "gpu-0", preparedDevice: "mig-dynamic-0", wantConflict: true,
+		},
+		"dynamic MIG conflicts with prepared GPU": {
+			requestedDevice: "mig-dynamic-0", preparedDevice: "gpu-0", wantConflict: true,
+		},
+		"GPU conflicts with prepared static MIG": {
+			requestedDevice: "gpu-0", preparedDevice: "mig-static-0", wantConflict: true,
+		},
+		"static MIG conflicts with prepared GPU": {
+			requestedDevice: "mig-static-0", preparedDevice: "gpu-0", wantConflict: true,
+		},
+		"GPU and VFIO on separate GPUs are allowed": {
+			requestedDevice: "gpu-0", preparedDevice: "vfio-1",
+		},
+		"VFIO and GPU on separate GPUs are allowed": {
+			requestedDevice: "vfio-0", preparedDevice: "gpu-1",
+		},
+		"distinct dynamic MIG devices on the same GPU are allowed": {
+			requestedDevice: "mig-dynamic-0", preparedDevice: "mig-dynamic-1",
+		},
+		"distinct static MIG devices on the same GPU are allowed": {
+			requestedDevice: "mig-static-0", preparedDevice: "mig-static-1",
+		},
+		"incomplete prepare is ignored": {
+			requestedDevice: "vfio-0", preparedDevice: "gpu-0", prepareStarted: true,
+		},
+		"current claim is ignored": {
+			requestedDevice: "vfio-0", preparedDevice: "gpu-0", sameClaim: true,
+		},
+		"requested GPU admin access is ignored": {
+			requestedDevice: "gpu-0", preparedDevice: "vfio-0", requestedAdmin: true,
+		},
+		"prepared GPU admin access is ignored": {
+			requestedDevice: "vfio-0", preparedDevice: "gpu-0", preparedAdmin: true,
+		},
+		"allocation for another driver is ignored": {
+			requestedDevice: "vfio-0", preparedDevice: "gpu-0", preparedDriver: "other.driver.com",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			preparedDriver := DriverName
+			if tc.preparedDriver != "" {
+				preparedDriver = tc.preparedDriver
+			}
+			prepared := PreparedClaim{
+				CheckpointState: ClaimCheckpointStatePrepareCompleted,
+				Status: resourceapi.ResourceClaimStatus{
+					Allocation: &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{
+							Results: []resourceapi.DeviceRequestAllocationResult{
+								{Driver: preparedDriver, Device: tc.preparedDevice, AdminAccess: ptr.To(tc.preparedAdmin)},
+							},
+						},
+					},
+				},
+			}
+			if tc.prepareStarted {
+				prepared.CheckpointState = ClaimCheckpointStatePrepareStarted
+			}
+			checkpoint := &Checkpoint{V3: &CheckpointV3{
+				PreparedClaims: PreparedClaimsByUID{"existing-claim": prepared},
+			}}
+			claim := &resourceapi.ResourceClaim{
+				ObjectMeta: metav1.ObjectMeta{UID: "incoming-claim"},
+				Status: resourceapi.ResourceClaimStatus{
+					Allocation: &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{
+							Results: []resourceapi.DeviceRequestAllocationResult{
+								{Driver: DriverName, Device: tc.requestedDevice, AdminAccess: ptr.To(tc.requestedAdmin)},
+							},
+						},
+					},
+				},
+			}
+			if tc.sameClaim {
+				claim.UID = "existing-claim"
+			}
+
+			err := state.validateNoOverlappingPreparedDevices(checkpoint, claim)
+			if tc.wantConflict {
+				require.EqualError(t, err, fmt.Sprintf(
+					"requested device %s has conflicting configuration with device %s in already prepared claim existing-claim",
+					tc.requestedDevice, tc.preparedDevice,
+				))
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestGetAllocatableDevicesForClaim(t *testing.T) {
-	gpu0 := &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000"}}
-	vfio1 := &AllocatableDevice{Vfio: &VfioDeviceInfo{UUID: "VFIO-0001"}}
-	mig2 := &AllocatableDevice{MigDynamic: &MigSpec{Parent: &GpuInfo{UUID: "GPU-0002"}}}
+	gpu0 := &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000", index: 0, minor: 0}}
+	vfio1 := &AllocatableDevice{Vfio: &VfioDeviceInfo{UUID: "VFIO-0001", index: 1}}
+	mig2 := &AllocatableDevice{MigDynamic: &MigSpec{Parent: &GpuInfo{UUID: "GPU-0002", index: 2, minor: 2}}}
 	claimStatus := func(results ...resourceapi.DeviceRequestAllocationResult) resourceapi.ResourceClaimStatus {
 		return resourceapi.ResourceClaimStatus{
 			Allocation: &resourceapi.AllocationResult{
@@ -194,7 +324,7 @@ func TestGetAllocatableDevicesForClaim(t *testing.T) {
 					"vfio-1": vfio1,
 				},
 				"0000:00:02.0": {
-					"mig-2": mig2,
+					"gpu-2-mig-1g5gb-0-0": mig2,
 				},
 			},
 		},
@@ -236,10 +366,10 @@ func TestGetAllocatableDevicesForClaim(t *testing.T) {
 		{
 			name: "returns MIG device",
 			status: claimStatus(
-				resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Device: "mig-2"},
+				resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Device: "gpu-2-mig-1g5gb-0-0"},
 			),
 			want: AllocatableDevices{
-				"mig-2": mig2,
+				"gpu-2-mig-1g5gb-0-0": mig2,
 			},
 		},
 		{
@@ -277,8 +407,8 @@ func TestApplySharingConfigMpsDisallowedWithConsumableShares(t *testing.T) {
 	perGPU := &PerGPUAllocatableDevices{
 		allocatablesMap: map[PCIBusID]AllocatableDevices{
 			"0000:00:00.0": {
-				"gpu-0": &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000", cudaComputeCapability: "8.0"}},
-				"gpu-1": &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0001", cudaComputeCapability: "8.0"}},
+				"gpu-0": &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000", index: 0, minor: 0, cudaComputeCapability: "8.0"}},
+				"gpu-1": &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0001", index: 1, minor: 1, cudaComputeCapability: "8.0"}},
 			},
 		},
 	}
@@ -356,14 +486,14 @@ func TestValidateMpsClaim(t *testing.T) {
 	perGPU := &PerGPUAllocatableDevices{
 		allocatablesMap: map[PCIBusID]AllocatableDevices{
 			"0000:00:00.0": {
-				"gpu-0": &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000"}},
+				"gpu-0": &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000", index: 0, minor: 0}},
 			},
 			"0000:00:01.0": {
-				"gpu-1": &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0001"}},
+				"gpu-1": &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0001", index: 1, minor: 1}},
 			},
 			"0000:00:02.0": {
-				"gpu-2-mig-dynamic-0": &AllocatableDevice{MigDynamic: &MigSpec{Parent: &GpuInfo{UUID: "GPU-0002"}}},
-				"gpu-2-mig-dynamic-1": &AllocatableDevice{MigDynamic: &MigSpec{Parent: &GpuInfo{UUID: "GPU-0002"}}},
+				"gpu-2-mig-dynamic-0": &AllocatableDevice{MigDynamic: &MigSpec{Parent: &GpuInfo{UUID: "GPU-0002", index: 2, minor: 2}}},
+				"gpu-2-mig-dynamic-1": &AllocatableDevice{MigDynamic: &MigSpec{Parent: &GpuInfo{UUID: "GPU-0002", index: 2, minor: 2}}},
 			},
 			"0000:00:03.0": {
 				"gpu-3-mig-static-0": &AllocatableDevice{MigStatic: &MigDeviceInfo{UUID: "MIG-0003-0"}},
@@ -571,8 +701,8 @@ func TestApplySharingConfigMpsWithDynamicMIG(t *testing.T) {
 		require.NoError(t, featuregates.FeatureGates().SetFromMap(previous))
 	})
 
-	gpu := &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000", cudaComputeCapability: "10.0"}}
-	mig := &AllocatableDevice{MigDynamic: &MigSpec{Parent: &GpuInfo{UUID: "GPU-0001"}}}
+	gpu := &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000", index: 0, minor: 0, cudaComputeCapability: "10.0"}}
+	mig := &AllocatableDevice{MigDynamic: &MigSpec{Parent: &GpuInfo{UUID: "GPU-0001", index: 1, minor: 1}}}
 	perGPU := &PerGPUAllocatableDevices{
 		allocatablesMap: map[PCIBusID]AllocatableDevices{
 			"0000:00:00.0": {"gpu-0": gpu},
@@ -646,7 +776,7 @@ func TestSharingReferenceCountingHelpers(t *testing.T) {
 							Devices: PreparedDeviceList{
 								{
 									Gpu: &PreparedGpu{
-										Info: &GpuInfo{UUID: "GPU-1111"},
+										Info: &GpuLiveTuple{UUID: "GPU-1111"},
 										Device: &CheckpointedDevice{
 											DeviceName: "gpu-0",
 										},
@@ -681,7 +811,7 @@ func TestSharingReferenceCountingHelpers(t *testing.T) {
 							Devices: PreparedDeviceList{
 								{
 									Gpu: &PreparedGpu{
-										Info: &GpuInfo{UUID: "GPU-ADMIN"},
+										Info: &GpuLiveTuple{UUID: "GPU-ADMIN"},
 										Device: &CheckpointedDevice{
 											DeviceName: "gpu-admin",
 										},
@@ -689,7 +819,7 @@ func TestSharingReferenceCountingHelpers(t *testing.T) {
 								},
 								{
 									Gpu: &PreparedGpu{
-										Info: &GpuInfo{UUID: "GPU-NON-ADMIN"},
+										Info: &GpuLiveTuple{UUID: "GPU-NON-ADMIN"},
 										Device: &CheckpointedDevice{
 											DeviceName: "gpu-non-admin",
 										},
@@ -781,7 +911,7 @@ func TestDeactivateFabricPartitionRefCounting(t *testing.T) {
 							Devices: PreparedDeviceList{
 								{
 									Gpu: &PreparedGpu{
-										Info: &GpuInfo{UUID: "GPU-0000", gpuModuleID: 1},
+										Info: &GpuLiveTuple{UUID: "GPU-0000"},
 										Device: &CheckpointedDevice{
 											DeviceName: "gpu-0",
 										},
@@ -807,7 +937,7 @@ func TestDeactivateFabricPartitionRefCounting(t *testing.T) {
 							Devices: PreparedDeviceList{
 								{
 									Gpu: &PreparedGpu{
-										Info: &GpuInfo{UUID: "GPU-0000", gpuModuleID: 1},
+										Info: &GpuLiveTuple{UUID: "GPU-0000"},
 										Device: &CheckpointedDevice{
 											DeviceName: "gpu-0",
 										},
@@ -845,7 +975,7 @@ func TestDeactivateFabricPartitionRefCounting(t *testing.T) {
 		perGPUAllocatable: &PerGPUAllocatableDevices{
 			allocatablesMap: map[PCIBusID]AllocatableDevices{
 				"0000:00:00.0": {
-					"gpu-0": &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000", gpuModuleID: 1}},
+					"gpu-0": &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000", index: 0, minor: 0, gpuModuleID: 1}},
 				},
 			},
 		},
@@ -873,9 +1003,9 @@ func TestValidateAdminAccessRequest(t *testing.T) {
 		perGPUAllocatable: &PerGPUAllocatableDevices{
 			allocatablesMap: map[PCIBusID]AllocatableDevices{
 				"0000:00:00.0": {
-					"gpu-0":  &AllocatableDevice{Gpu: &GpuInfo{minor: 0}},
-					"vfio-0": &AllocatableDevice{Vfio: &VfioDeviceInfo{index: 0}},
-					"mig-0":  &AllocatableDevice{MigStatic: &MigDeviceInfo{}},
+					"gpu-0":                &AllocatableDevice{Gpu: &GpuInfo{index: 0, minor: 0}},
+					"vfio-0":               &AllocatableDevice{Vfio: &VfioDeviceInfo{index: 0}},
+					"gpu-2-mig-1g10gb-0-0": &AllocatableDevice{MigStatic: &MigDeviceInfo{UUID: "MIG-2222", ParentMinor: 2, parent: &GpuInfo{index: 2, minor: 2}}},
 				},
 			},
 		},
@@ -901,7 +1031,7 @@ func TestValidateAdminAccessRequest(t *testing.T) {
 	adminGpu := resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: "gpu", Device: "gpu-0", AdminAccess: ptr.To(true)}
 	nonAdminGpu := resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: "gpu", Device: "gpu-0"}
 	adminVfio := resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: "gpu", Device: "vfio-0", AdminAccess: ptr.To(true)}
-	adminMig := resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: "gpu", Device: "mig-0", AdminAccess: ptr.To(true)}
+	adminMig := resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: "gpu", Device: "gpu-2-mig-1g10gb-0-0", AdminAccess: ptr.To(true)}
 
 	tests := []struct {
 		name    string
@@ -1095,16 +1225,16 @@ func TestPreparedClaimDeviceHasAdminAccess(t *testing.T) {
 }
 
 func TestGpuInfosFromPreparedClaim(t *testing.T) {
-	gpuInfo := &GpuInfo{UUID: "GPU-A"}
-	vfioParent := &GpuInfo{UUID: "GPU-B"}
+	gpuInfo := &GpuInfo{UUID: "GPU-A", index: 0, minor: 0}
+	vfioParent := &GpuInfo{UUID: "GPU-B", index: 1, minor: 1}
 
 	state := &DeviceState{
 		perGPUAllocatable: &PerGPUAllocatableDevices{
 			allocatablesMap: map[PCIBusID]AllocatableDevices{
 				"0000:00:00.0": {
-					"gpu-0":  &AllocatableDevice{Gpu: gpuInfo},
-					"vfio-0": &AllocatableDevice{Vfio: &VfioDeviceInfo{parent: vfioParent}},
-					"mig-0":  &AllocatableDevice{MigStatic: &MigDeviceInfo{}},
+					"gpu-0":                &AllocatableDevice{Gpu: gpuInfo},
+					"vfio-0":               &AllocatableDevice{Vfio: &VfioDeviceInfo{parent: vfioParent}},
+					"gpu-2-mig-1g10gb-0-0": &AllocatableDevice{MigStatic: &MigDeviceInfo{UUID: "MIG-2222", ParentMinor: 2, parent: &GpuInfo{index: 2, minor: 2}}},
 				},
 			},
 		},
@@ -1113,9 +1243,9 @@ func TestGpuInfosFromPreparedClaim(t *testing.T) {
 	results := []resourceapi.DeviceRequestAllocationResult{
 		{Driver: DriverName, Device: "gpu-0"},
 		{Driver: DriverName, Device: "vfio-0"},
-		{Driver: DriverName, Device: "mig-0"},         // MIG -> unsupported for fabric partition, skipped
-		{Driver: DriverName, Device: "ghost"},         // not allocatable, skipped
-		{Driver: "other.driver.com", Device: "gpu-0"}, // other driver, skipped
+		{Driver: DriverName, Device: "gpu-2-mig-1g10gb-0-0"}, // MIG -> unsupported for fabric partition, skipped
+		{Driver: DriverName, Device: "ghost"},                // not allocatable, skipped
+		{Driver: "other.driver.com", Device: "gpu-0"},        // other driver, skipped
 	}
 
 	got := state.gpuInfosFromPreparedClaim(results)
@@ -1379,24 +1509,22 @@ func TestRollbackPartiallyPreparedMIGDevicesIgnoresOtherDrivers(t *testing.T) {
 	enableDynamicMIGForTest(t)
 
 	const ownedMIG = "gpu-0-mig-1g10gb-19-0"
-	parent := &GpuInfo{UUID: "GPU-0", minor: 0, pciBusID: "0000:01:00.0"}
+	parent := &GpuInfo{UUID: "GPU-0", index: 0, minor: 1, pciBusID: "0000:01:00.0"}
 
 	// The parent lookup is the first NVML call MIG teardown makes, so its count
 	// tells which results got that far. The parent holds one MIG device, on a
 	// placement no case names.
 	newState := func() (*DeviceState, *mockNVMLLibrary) {
 		gpu := &fakeNVMLGPU{
+			minor:     1,
 			migDevice: &fakeNVMLMigDevice{giID: 3},
 			gi:        &fakeNVMLGpuInstance{info: nvml.GpuInstanceInfo{Id: 3, ProfileId: 9, Placement: nvml.GpuInstancePlacement{Start: 4, Size: 3}}},
 		}
-		nvmllib := &mockNVMLLibrary{
-			deviceGetHandleByUUIDFunc: func(string) (nvml.Device, nvml.Return) { return gpu, nvml.SUCCESS },
-		}
+		nvmllib := &mockNVMLLibrary{devices: map[string]nvml.Device{parent.UUID: gpu}}
 		state := &DeviceState{nvdevlib: &deviceLib{
 			nvmllib:           nvmllib,
 			gpuInfosByUUID:    map[string]*GpuInfo{parent.UUID: parent},
 			gpuUUIDbyPCIBusID: map[PCIBusID]string{parent.pciBusID: parent.UUID},
-			devhandleByUUID:   map[string]nvml.Device{},
 		}}
 		return state, nvmllib
 	}
@@ -1476,7 +1604,7 @@ func TestRollbackPartiallyPreparedMIGDevicesIgnoresOtherDrivers(t *testing.T) {
 func TestDestroyUnknownMIGDevicesIgnoresOtherDrivers(t *testing.T) {
 	enableDynamicMIGForTest(t)
 
-	const live = "gpu-0-mig-1g5gb-19-2"
+	const live = "gpu-2-mig-1g5gb-19-2"
 
 	tests := map[string]struct {
 		driver       string
@@ -1501,12 +1629,13 @@ func TestDestroyUnknownMIGDevicesIgnoresOtherDrivers(t *testing.T) {
 				events:    &events,
 			}
 			gpu := &fakeNVMLGPU{
+				minor:     1,
 				migDevice: &fakeNVMLMigDevice{giID: 3, ciID: 4, uuid: "MIG-0"},
 				gi:        gi,
 				giProfile: nvml.GpuInstanceProfileInfo{Id: 19},
 				events:    &events,
 			}
-			parent := &GpuInfo{UUID: "GPU-0", migEnabled: true, migProfiles: []*MigProfileInfo{{profile: testMigProfile()}}}
+			parent := &GpuInfo{UUID: "GPU-0", index: 0, minor: 1, migEnabled: true, migProfiles: []*MigProfileInfo{{profile: testMigProfile()}}}
 
 			state := newCleanupTestDeviceState(t, &Checkpoint{V3: &CheckpointV3{PreparedClaims: PreparedClaimsByUID{
 				"completed": {
@@ -1519,11 +1648,17 @@ func TestDestroyUnknownMIGDevicesIgnoresOtherDrivers(t *testing.T) {
 					}},
 				},
 			}}})
+			device := fakeNVDevice{uuid: parent.UUID, migEnabled: true}
+			pciBusID, err := device.GetPCIBusID()
+			require.NoError(t, err)
+			indexer := NewGPUIndexer(maxIndices)
+			// The checkpoint uses the reserved index even when NVML visits this GPU first.
+			require.Equal(t, 2, indexer.Reserve(2, pciBusID))
 			state.nvdevlib = &deviceLib{
-				Interface:       fakeNVMLDeviceLib{device: fakeNVDevice{uuid: parent.UUID, migEnabled: true}},
-				nvmllib:         &mockNVMLLibrary{},
-				gpuInfosByUUID:  map[string]*GpuInfo{parent.UUID: parent},
-				devhandleByUUID: map[string]nvml.Device{parent.UUID: gpu},
+				Interface:      fakeNVMLDeviceLib{device: device},
+				nvmllib:        &mockNVMLLibrary{devices: map[string]nvml.Device{parent.UUID: gpu}},
+				gpuInfosByUUID: map[string]*GpuInfo{parent.UUID: parent},
+				gpuIndexer:     indexer,
 			}
 
 			state.DestroyUnknownMIGDevices(t.Context())
@@ -1593,17 +1728,23 @@ func TestDestroyUnknownMIGDevicesGPUInstanceWithoutComputeInstance(t *testing.T)
 			parent := &GpuInfo{UUID: "GPU-0", migEnabled: true, migProfiles: []*MigProfileInfo{{profile: testMigProfile()}}}
 
 			state := newCleanupTestDeviceState(t, tc.checkpoint)
+			device := fakeNVDevice{uuid: parent.UUID, migEnabled: true}
+			pciBusID, err := device.GetPCIBusID()
+			require.NoError(t, err)
+			indexer := NewGPUIndexer(maxIndices)
+			require.Equal(t, 0, indexer.Reserve(0, pciBusID))
 			state.nvdevlib = &deviceLib{
-				Interface:       fakeNVMLDeviceLib{device: fakeNVDevice{uuid: parent.UUID, migEnabled: true}},
-				nvmllib:         &mockNVMLLibrary{},
-				gpuInfosByUUID:  map[string]*GpuInfo{parent.UUID: parent},
-				devhandleByUUID: map[string]nvml.Device{parent.UUID: gpu},
+				Interface:      fakeNVMLDeviceLib{device: device},
+				nvmllib:        &mockNVMLLibrary{devices: map[string]nvml.Device{parent.UUID: gpu}},
+				gpuInfosByUUID: map[string]*GpuInfo{parent.UUID: parent},
+				gpuIndexer:     indexer,
 			}
 
 			state.DestroyUnknownMIGDevices(t.Context())
 
+			require.NotEmpty(t, gi.ciProfileCalls, "cleanup must inspect the GPU instance even when it is kept")
 			if tc.wantDestroy {
-				require.Contains(t, events, "destroy-gi")
+				require.Equal(t, []string{"destroy-gi"}, events)
 			} else {
 				require.Empty(t, events)
 			}
@@ -1637,11 +1778,10 @@ func TestCheckpointedClaimThatCannotBeAccountedFor(t *testing.T) {
 		return &DeviceState{nvdevlib: &deviceLib{
 			nvmllib: nvmllib,
 			gpuInfosByUUID: map[string]*GpuInfo{
-				"GPU-0": {UUID: "GPU-0", minor: 0, pciBusID: "0000:01:00.0"},
-				"GPU-1": {UUID: "GPU-1", minor: 1, pciBusID: "0000:02:00.0"},
+				"GPU-0": {UUID: "GPU-0", index: 0, minor: 0, pciBusID: "0000:01:00.0"},
+				"GPU-1": {UUID: "GPU-1", index: 1, minor: 1, pciBusID: "0000:02:00.0"},
 			},
 			gpuUUIDbyPCIBusID: map[PCIBusID]string{"0000:01:00.0": "GPU-0", "0000:02:00.0": "GPU-1"},
-			devhandleByUUID:   map[string]nvml.Device{},
 		}}, nvmllib
 	}
 
@@ -1718,7 +1858,10 @@ func TestCheckpointedClaimThatCannotBeAccountedFor(t *testing.T) {
 		state := newCleanupTestDeviceState(t, &Checkpoint{V3: &CheckpointV3{
 			PreparedClaims: completed(PreparedClaim{PreparedDevices: preparedWith(owned)}),
 		}})
-		state.nvdevlib = &deviceLib{Interface: fakeNVMLDeviceLib{visited: &visited}}
+		state.nvdevlib = &deviceLib{
+			Interface: fakeNVMLDeviceLib{visited: &visited},
+			nvmllib:   &mockNVMLLibrary{},
+		}
 
 		state.DestroyUnknownMIGDevices(t.Context())
 

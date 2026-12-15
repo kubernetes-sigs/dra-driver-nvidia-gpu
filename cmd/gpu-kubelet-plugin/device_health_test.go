@@ -42,29 +42,6 @@ func (m *mockNVMLDevice) GetFieldValues(values []nvml.FieldValue) nvml.Return {
 	return m.getFieldValuesFunc(values)
 }
 
-type mockNVMLLibrary struct {
-	nvml.Interface
-	deviceGetHandleByPciBusIdFunc  func(string) (nvml.Device, nvml.Return)
-	deviceGetHandleByPciBusIdCalls int
-	deviceGetHandleByUUIDFunc      func(string) (nvml.Device, nvml.Return)
-	deviceGetHandleByUUIDCalls     int
-	deviceGetHandleByUUIDArgs      []string
-}
-
-func (m *mockNVMLLibrary) DeviceGetHandleByPciBusId(busID string) (nvml.Device, nvml.Return) {
-	m.deviceGetHandleByPciBusIdCalls++
-	return m.deviceGetHandleByPciBusIdFunc(busID)
-}
-
-func (m *mockNVMLLibrary) DeviceGetHandleByUUID(uuid string) (nvml.Device, nvml.Return) {
-	m.deviceGetHandleByUUIDCalls++
-	m.deviceGetHandleByUUIDArgs = append(m.deviceGetHandleByUUIDArgs, uuid)
-	return m.deviceGetHandleByUUIDFunc(uuid)
-}
-
-func (m *mockNVMLLibrary) SystemGetDriverVersion() (string, nvml.Return)  { return "", nvml.SUCCESS }
-func (m *mockNVMLLibrary) SystemGetCudaDriverVersion() (int, nvml.Return) { return 0, nvml.SUCCESS }
-
 // mockHealthMonitor implements deviceHealthMonitor for testing healthEventToTaint.
 type mockHealthMonitor struct {
 	nonFatalXids map[uint64]bool
@@ -837,9 +814,7 @@ func TestSendHealthEventForAllDevices(t *testing.T) {
 }
 
 func TestResolveDeviceByEventAddressUnknownPCIBus(t *testing.T) {
-	// Parent GPU is in the UUID index but its PCI bus is absent from the
-	// allocatable inventory: an inconsistent inventory must surface an error.
-	parent := &GpuInfo{UUID: "GPU-parent-1", pciBusID: "0000:01:00.0"}
+	parent := &GpuInfo{index: 0, UUID: "GPU-parent-1", pciBusID: "0000:01:00.0"}
 	monitor := &nvmlDeviceHealthMonitor{
 		perGPUAllocatable: &PerGPUAllocatableDevices{
 			allocatablesMap: map[PCIBusID]AllocatableDevices{},

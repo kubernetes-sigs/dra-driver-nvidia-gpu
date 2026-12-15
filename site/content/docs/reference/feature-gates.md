@@ -35,7 +35,7 @@ The Kubernetes column identifies additional Kubernetes version or Kubernetes fea
 | `TimeSlicingSettings` | Alpha | `false` | No requirements. | Enables customization of CUDA time-slicing settings in `GpuConfig`. |
 | `MPSSupport` | Alpha | `false` | No requirements. | Enables Multi-Process Service (MPS) sharing strategy in `GpuConfig` and `MigDeviceConfig`. |
 | `IMEXDaemonsWithDNSNames` | Beta | `true` | No requirements. | IMEX daemons use DNS names instead of raw IP addresses for peer communication. Required by `ComputeDomainCliques`. |
-| `PassthroughSupport` | Alpha | `false` | No requirements. | Enables VFIO passthrough device allocation using `VfioDeviceConfig`. |
+| `PassthroughSupport` | Alpha | `false` | v1.34 through v1.35 requires `DRAPartitionableDevices=true` on the kube-apiserver and kube-scheduler.  v1.36 and later enables `DRAPartitionableDevices` by default. See [Kubernetes feature gates](https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/#DRAPartitionableDevices). | Enables VFIO passthrough device allocation using `VfioDeviceConfig`. See [KubeVirt VFIO GPU Passthrough](../guides/gpu-allocation/kubevirt-vfio-gpu-passthrough.md) |
 | `DynamicMIG` | Alpha | `false` | v1.34 through v1.35 requires `DRAPartitionableDevices=true` on the kube-apiserver and kube-scheduler.  v1.36 and later enables `DRAPartitionableDevices` by default. See [Kubernetes feature gates](https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/#DRAPartitionableDevices). | Enables dynamic MIG device allocation and reconfiguration. See [MIG](../guides/gpu-allocation/mig.md). |
 | `NVMLDeviceHealthCheck` | Alpha | `false` | No requirements. | Enables GPU health checking using NVML. |
 | `ComputeDomainCliques` | Beta | `true` | No requirements. | Uses `ComputeDomainClique` CRD objects to track IMEX daemon membership. Requires `IMEXDaemonsWithDNSNames`. |
@@ -56,7 +56,6 @@ The following feature gate combinations are mutually exclusive and cannot be ena
 
 | Combination | Reason |
 | --- | --- |
-| `DynamicMIG` + `PassthroughSupport` | Mutually exclusive |
 | `PassthroughSupport` + `NVMLDeviceHealthCheck` | Mutually exclusive |
 
 The feature gates below have the following dependencies:

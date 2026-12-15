@@ -310,7 +310,7 @@ func TestCreateClaimSpecFileRejectsMismatchedGPUDeviceMinor(t *testing.T) {
 	preparedDevices := PreparedDevices{{
 		Devices: PreparedDeviceList{{
 			Gpu: &PreparedGpu{
-				Info: &GpuInfo{UUID: "GPU-0", minor: 0},
+				Info: &GpuLiveTuple{UUID: "GPU-0", Minor: ptr.To(0)},
 				Device: &CheckpointedDevice{
 					DeviceName: "gpu-0",
 				},
@@ -341,7 +341,7 @@ func TestCreateClaimSpecFileMergesClaimContainerEdits(t *testing.T) {
 	preparedDevices := PreparedDevices{{
 		Devices: PreparedDeviceList{{
 			Gpu: &PreparedGpu{
-				Info: &GpuInfo{UUID: "GPU-0", minor: 0},
+				Info: &GpuLiveTuple{UUID: "GPU-0", Minor: ptr.To(0)},
 				Device: &CheckpointedDevice{
 					DeviceName: "gpu-0",
 				},
@@ -363,6 +363,36 @@ func TestCreateClaimSpecFileMergesClaimContainerEdits(t *testing.T) {
 	require.Equal(t, localIPCContainerPath, edits.Mounts[0].ContainerPath)
 	// Claim edits are appended to, not substituted for, the common NVIDIA edits.
 	require.Len(t, edits.DeviceNodes, 3)
+}
+
+func TestCreateClaimSpecFileRejectsMissingGpuDeviceMinor(t *testing.T) {
+	fake := &fakeNVCDI{
+		getCommonEdits: func() (*cdiapi.ContainerEdits, error) {
+			return containerEdits("/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools"), nil
+		},
+		getDeviceSpecs: func(...string) ([]cdispec.Device, error) {
+			return deviceSpecs("/dev/nvidia1"), nil
+		},
+	}
+	handler := &CDIHandler{
+		nvcdiClaim: fake,
+		specCache:  utilcache.NewExpiring(),
+		cdiRoot:    t.TempDir(),
+	}
+	preparedDevices := PreparedDevices{{
+		Devices: PreparedDeviceList{{
+			Gpu: &PreparedGpu{
+				Info: &GpuLiveTuple{UUID: "GPU-0", Minor: nil},
+				Device: &CheckpointedDevice{
+					DeviceName: "gpu-0",
+				},
+			},
+		}},
+	}}
+
+	err := handler.CreateClaimSpecFile("claim", preparedDevices, nil)
+	require.ErrorContains(t, err, "minor cannot be unset for prepared device \"gpu-0\"")
+	require.Equal(t, 0, fake.deviceSpecCalls)
 }
 
 func TestGetDeviceSpecsByUUIDAndMinorRefreshesStaleCache(t *testing.T) {

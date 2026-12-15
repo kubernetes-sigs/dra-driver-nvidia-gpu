@@ -175,7 +175,7 @@ func TestReconcileCheckpointStateLocalIPC(t *testing.T) {
 		config:          &Config{flags: &Flags{nodeName: "test-node"}},
 		localIPCManager: manager,
 	}
-	require.NoError(t, state.reconcileCheckpointState(restored))
+	require.NoError(t, state.reconcileDeviceCheckpointState(restored))
 	contents, err := os.ReadFile(marker)
 	require.NoError(t, err)
 	assert.Equal(t, "preserved", string(contents))

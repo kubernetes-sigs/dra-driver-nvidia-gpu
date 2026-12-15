@@ -76,9 +76,9 @@ func checkpointTestState() *CheckpointV3 {
 	device.Metadata.Attributes["all"] = resourceapi.DeviceAttribute{IntValue: new(int64(1)), BoolValue: new(true), StringValue: new("test"), VersionValue: new("1.0.0"), IntValues: []int64{1}, BoolValues: []bool{true}, StringValues: []string{"test"}, VersionValues: []string{"1.0.0"}}
 	state := &CheckpointV3{NodeBootID: "boot", PreparedClaims: PreparedClaimsByUID{
 		"completed": {CheckpointState: ClaimCheckpointStatePrepareCompleted, Name: "claim", Namespace: "ns", Status: status,
-			PreparedDevices: PreparedDevices{{Devices: PreparedDeviceList{{Gpu: &PreparedGpu{Info: &GpuInfo{UUID: "gpu"}, Device: device}},
-				{Mig: &PreparedMigDevice{Concrete: &MigLiveTuple{ParentMinor: 0, GIID: 1, CIID: 2, MigUUID: "mig", ParentUUID: "gpu", ParentPCIBusID: "0000:01:00.0"}, Device: device}},
-				{Vfio: &PreparedVfioDevice{Info: &VfioDeviceInfo{UUID: "gpu-vfio", PciBusID: "0000:02:00.0"}, Device: device}}}, ConfigState: DeviceConfigState{MpsControlDaemonID: "mps", MpsApplied: new(true), TimeSliceApplied: new(false)}}}},
+			PreparedDevices: PreparedDevices{{Devices: PreparedDeviceList{{Gpu: &PreparedGpu{Info: &GpuLiveTuple{UUID: "gpu"}, Device: device}},
+				{Mig: &PreparedMigDevice{Concrete: &MigLiveTuple{ParentMinor: 1, GIID: 1, CIID: 2, MigUUID: "mig", ParentUUID: "gpu", ParentPCIBusID: "0000:01:00.0"}, Device: device}},
+				{Vfio: &PreparedVfioDevice{Info: &VfioLiveTuple{UUID: "gpu-vfio", PciBusID: "0000:02:00.0"}, Device: device}}}, ConfigState: DeviceConfigState{MpsControlDaemonID: "mps", MpsApplied: new(true), TimeSliceApplied: new(false)}}}},
 		"started": {CheckpointState: ClaimCheckpointStatePrepareStarted, Name: "pending", Namespace: "ns", Status: status},
 	}}
 
@@ -306,7 +306,7 @@ func TestCheckpointV3DeviceValidation(t *testing.T) {
 		"missing MIG tuple":   {Mig: &PreparedMigDevice{Device: valid.Gpu.Device}},
 		"missing MIG device":  {Mig: &PreparedMigDevice{Concrete: &MigLiveTuple{}}},
 		"missing VFIO info":   {Vfio: &PreparedVfioDevice{Device: valid.Gpu.Device}},
-		"missing VFIO device": {Vfio: &PreparedVfioDevice{Info: &VfioDeviceInfo{}}},
+		"missing VFIO device": {Vfio: &PreparedVfioDevice{Info: &VfioLiveTuple{}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.False(t, validCheckpointDevice(invalid))
