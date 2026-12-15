@@ -138,22 +138,34 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 	}
 	state.checkpointCleanupManager = NewCheckpointCleanupManager(state, config.clientsets.Resource)
 
-	checkpoints, err := state.checkpointManager.ListCheckpoints()
-	if err != nil {
-		return nil, fmt.Errorf("unable to list checkpoints: %w", err)
-	}
-
 	currentBootID, err := bootid.GetCurrentBootID()
 	if err != nil {
 		return nil, fmt.Errorf("read node boot id: %w", err)
 	}
 
+	if err := state.initCheckpoint(ctx, currentBootID); err != nil {
+		return nil, err
+	}
+
+	return state, nil
+}
+
+// initCheckpoint loads an existing checkpoint for currentBootID or creates an
+// empty one. When the stored boot ID differs from currentBootID, it removes any
+// stale ComputeDomain node label before rewriting the checkpoint so a failed
+// patch is retried on restart, unless IMEX is host-managed.
+func (s *DeviceState) initCheckpoint(ctx context.Context, currentBootID string) error {
+	checkpoints, err := s.checkpointManager.ListCheckpoints()
+	if err != nil {
+		return fmt.Errorf("unable to list checkpoints: %w", err)
+	}
+
 	for _, c := range checkpoints {
 		if c == DriverPluginCheckpointFileBasename {
 			klog.Infof("Found previous checkpoint: %s", c)
-			cp, err := state.getCheckpointForBoot(currentBootID)
+			cp, err := s.getCheckpointForBoot(currentBootID)
 			if err != nil {
-				return nil, fmt.Errorf("unable to get checkpoint: %w", err)
+				return fmt.Errorf("unable to get checkpoint: %w", err)
 			}
 			storedBootID := cp.GetNodeBootID()
 			if storedBootID == "" { //nolint:gocritic,staticcheck
@@ -161,30 +173,42 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 				// note: this is a temporary workaround to ensure that the checkpoint file is always updated with the current boot ID
 				// note: this will temporary break the assertion that its prepared devices are prepared by the same boot ID
 				klog.V(4).Info("The existing checkpoint file does not contain a boot ID, injecting current boot ID")
-				err := state.updateCheckpoint(func(checkpoint *Checkpoint) {
+				err := s.updateCheckpoint(func(checkpoint *Checkpoint) {
 					checkpoint.V3.NodeBootID = currentBootID
 				})
 				if err != nil {
-					return nil, fmt.Errorf("unable to update checkpoint: %w", err)
+					return fmt.Errorf("unable to update checkpoint: %w", err)
 				}
-				syncPreparedDevicesGaugeFromCheckpoint(config.flags.nodeName, cp)
-				return state, nil
+				syncPreparedDevicesGaugeFromCheckpoint(s.config.flags.nodeName, cp)
+				return nil
 			} else if storedBootID == currentBootID {
-				syncPreparedDevicesGaugeFromCheckpoint(config.flags.nodeName, cp)
-				return state, nil
+				syncPreparedDevicesGaugeFromCheckpoint(s.config.flags.nodeName, cp)
+				return nil
 			} else {
 				klog.Infof("Invalidating checkpoint: checkpoint nodeBootID %q != current %q", storedBootID, currentBootID)
+				// Host-managed mode never adds the ComputeDomain node label; static
+				// mode may still inherit one from an earlier perComputeDomain run.
+				if !s.config.imexConfig.EffectiveHostManaged() {
+					patchCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+					err := s.computeDomainManager.deleteNodeLabel(patchCtx, computeDomainLabelKey)
+					cancel()
+					if err != nil {
+						return fmt.Errorf("unable to remove stale ComputeDomain node label: %w", err)
+					}
+					klog.Infof("Cleared any stale %s node label after boot ID change", computeDomainLabelKey)
+				}
+				break
 			}
 		}
 	}
 
 	klog.Infof("Create empty checkpoint")
 	newCheckpoint := &Checkpoint{V3: &CheckpointV3{NodeBootID: currentBootID}}
-	if err := state.createCheckpoint(newCheckpoint); err != nil {
-		return nil, fmt.Errorf("unable to create checkpoint: %w", err)
+	if err := s.createCheckpoint(newCheckpoint); err != nil {
+		return fmt.Errorf("unable to create checkpoint: %w", err)
 	}
 
-	return state, nil
+	return nil
 }
 
 func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceClaim) ([]kubeletplugin.Device, error) {
