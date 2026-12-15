@@ -68,7 +68,7 @@ func newVgpuCleanupState(t *testing.T) (*DeviceState, *Checkpoint, *vgpuCleanupM
 			vgpuCleanupPF: {"gpu-0": {Gpu: &GpuInfo{pciBusID: vgpuCleanupPF}}},
 		}},
 	}
-	return state, &Checkpoint{V2: &CheckpointV2{PreparedClaims: make(PreparedClaimsByUID)}}, store
+	return state, &Checkpoint{V3: &CheckpointV3{PreparedClaims: make(PreparedClaimsByUID)}}, store
 }
 
 func addVgpuCleanupMdev(t *testing.T, root, parent, id string) *VgpuConcrete {
@@ -108,20 +108,20 @@ func TestCleanupUnreferencedVgpuDevices(t *testing.T) {
 	partial := addVgpuCleanupMdev(t, root, vgpuCleanupPF, "partial")
 	addVgpuCleanupMdev(t, root, vgpuCleanupPF, "orphan")
 	addVgpuCleanupMdev(t, root, "0000:02:00.0", "unmanaged")
-	cp.V2.PreparedClaims["completed"] = vgpuCleanupClaim(ClaimCheckpointStatePrepareCompleted, kept)
-	cp.V2.PreparedClaims["partial"] = vgpuCleanupClaim(ClaimCheckpointStatePrepareStarted, partial)
+	cp.V3.PreparedClaims["completed"] = vgpuCleanupClaim(ClaimCheckpointStatePrepareCompleted, kept)
+	cp.V3.PreparedClaims["partial"] = vgpuCleanupClaim(ClaimCheckpointStatePrepareStarted, partial)
 
 	keptVF := addVgpuCleanupVF(t, root, vgpuCleanupPF, "0000:01:00.1", "1177")
 	addVgpuCleanupVF(t, root, vgpuCleanupPF, "0000:01:00.2", "1177")
 	addVgpuCleanupVF(t, root, vgpuCleanupPF, "0000:01:00.3", "0")
-	cp.V2.PreparedClaims["completed-vf"] = vgpuCleanupClaim(ClaimCheckpointStatePrepareCompleted, keptVF)
+	cp.V3.PreparedClaims["completed-vf"] = vgpuCleanupClaim(ClaimCheckpointStatePrepareCompleted, keptVF)
 
 	// A mediated device can also live on a VF. Protect both its UUID and VF.
 	mdevVF := addVgpuCleanupVF(t, root, vgpuCleanupPF, "0000:01:00.4", "1177")
 	keptMdevVF := addVgpuCleanupMdev(t, root, mdevVF.VFPCIBusID, "completed-on-vf")
 	keptMdevVF.ParentPCIBusID = vgpuCleanupPF
 	keptMdevVF.VFPCIBusID = mdevVF.VFPCIBusID
-	cp.V2.PreparedClaims["completed-mdev-vf"] = vgpuCleanupClaim(ClaimCheckpointStatePrepareCompleted, keptMdevVF)
+	cp.V3.PreparedClaims["completed-mdev-vf"] = vgpuCleanupClaim(ClaimCheckpointStatePrepareCompleted, keptMdevVF)
 	orphanVF := addVgpuCleanupVF(t, root, vgpuCleanupPF, "0000:01:00.5", "0")
 	addVgpuCleanupMdev(t, root, orphanVF.VFPCIBusID, "orphan-on-vf")
 
@@ -154,9 +154,9 @@ func TestCleanupUnreferencedVgpuDevicesErrors(t *testing.T) {
 			case "deletion":
 				store.deleteErr = fmt.Errorf("device busy")
 			case "missing identity":
-				cp.V2.PreparedClaims["completed"] = vgpuCleanupClaim(ClaimCheckpointStatePrepareCompleted, nil)
+				cp.V3.PreparedClaims["completed"] = vgpuCleanupClaim(ClaimCheckpointStatePrepareCompleted, nil)
 			case "invalid identity":
-				cp.V2.PreparedClaims["completed"] = vgpuCleanupClaim(ClaimCheckpointStatePrepareCompleted, &VgpuConcrete{Framework: vgpuFrameworkMdev})
+				cp.V3.PreparedClaims["completed"] = vgpuCleanupClaim(ClaimCheckpointStatePrepareCompleted, &VgpuConcrete{Framework: vgpuFrameworkMdev})
 			}
 			require.Error(t, state.cleanupUnreferencedVgpuDevices(cp))
 			require.Empty(t, store.deleted)
@@ -200,14 +200,14 @@ func TestVgpuCleanupRecoveryPaths(t *testing.T) {
 			state, cp, store := newVgpuCleanupState(t)
 			kept := addVgpuCleanupMdev(t, store.root, vgpuCleanupPF, "completed")
 			addVgpuCleanupMdev(t, store.root, vgpuCleanupPF, "orphan")
-			cp.V2.PreparedClaims["completed"] = vgpuCleanupClaim(ClaimCheckpointStatePrepareCompleted, kept)
+			cp.V3.PreparedClaims["completed"] = vgpuCleanupClaim(ClaimCheckpointStatePrepareCompleted, kept)
 			cpDir := t.TempDir()
 			manager, err := checkpointmanager.NewCheckpointManager(cpDir)
 			require.NoError(t, err)
 			state.checkpointManager = manager
-			state.cplock = flock.NewFlock(filepath.Join(cpDir, "cp.lock"))
+			state.deviceCpLock = flock.NewFlock(filepath.Join(cpDir, "cp.lock"))
 			if name != "checkpoint read failure" {
-				require.NoError(t, state.createCheckpoint(context.Background(), cp))
+				require.NoError(t, state.createDeviceCheckpoint(context.Background(), cp))
 			}
 			switch name {
 			case "startup":
@@ -215,10 +215,11 @@ func TestVgpuCleanupRecoveryPaths(t *testing.T) {
 			case "prepare retry":
 				// Fail after the sweep but before device creation. The next
 				// retry must reclaim devices left by an interrupted attempt.
+				adminAccess := true
 				claim := &resourceapi.ResourceClaim{
 					ObjectMeta: metav1.ObjectMeta{UID: "retry"},
 					Status: resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{
-						Devices: resourceapi.DeviceAllocationResult{Results: []resourceapi.DeviceRequestAllocationResult{{Driver: DriverName, Device: "missing"}}},
+						Devices: resourceapi.DeviceAllocationResult{Results: []resourceapi.DeviceRequestAllocationResult{{Driver: DriverName, Device: "missing", AdminAccess: &adminAccess}}},
 					}},
 				}
 				_, err := state.Prepare(context.Background(), claim)

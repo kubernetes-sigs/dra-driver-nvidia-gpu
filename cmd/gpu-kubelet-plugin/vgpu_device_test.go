@@ -460,7 +460,7 @@ func TestCreateVgpuDeviceVdevParamsRejected(t *testing.T) {
 
 func newVgpuLifecycleTestState(t *testing.T, sysfsRoot string) *DeviceState {
 	t.Helper()
-	state := newCleanupTestDeviceState(t, &Checkpoint{V2: &CheckpointV2{NodeBootID: "boot-vgpu-test"}})
+	state := newCleanupTestDeviceState(t, &Checkpoint{V3: &CheckpointV3{NodeBootID: "boot-vgpu-test"}})
 	state.nvdevlib = vgpuTestDeviceLib(t, sysfsRoot)
 	state.config = &Config{flags: &Flags{kubeletPluginsDirectoryPath: t.TempDir()}}
 	return state
@@ -538,7 +538,7 @@ func TestPrepareVgpuDeviceClaimWithoutConfig(t *testing.T) {
 	}
 
 	_, ctx := ktesting.NewTestContext(t)
-	prepared, err := state.prepareDevices(ctx, claim, &Checkpoint{V2: &CheckpointV2{}})
+	prepared, err := state.prepareDevices(ctx, claim, &Checkpoint{V3: &CheckpointV3{}})
 	require.NoError(t, err)
 
 	devs := prepared.GetDevices()
@@ -581,41 +581,56 @@ func TestVgpuMetadataAttributes(t *testing.T) {
 }
 
 func TestPreparedVgpuCheckpointRoundtrip(t *testing.T) {
-	status, devices := nonEmptyClaimPayload()
-
-	devices = append(devices, &PreparedDeviceGroup{
-		Devices: PreparedDeviceList{{
-			Vgpu: &PreparedVgpuDevice{
-				Concrete: &VgpuConcrete{
-					Framework:      vgpuFrameworkMdev,
-					ProfileID:      vgpuTestTypeID,
-					Profile:        "NVIDIA L40S-12Q",
-					ParentPCIBusID: vgpuTestPCIBusID,
-					MdevUUID:       "uuid-roundtrip",
+	status := resourceapi.ResourceClaimStatus{
+		ReservedFor: []resourceapi.ResourceClaimConsumerReference{
+			{Resource: "pods", Name: "pod-1", UID: "pod-uid-1"},
+		},
+	}
+	devices := PreparedDevices{
+		{
+			Devices: PreparedDeviceList{{
+				Gpu: &PreparedGpu{
+					Info: &GpuLiveTuple{UUID: "GPU-0"},
+					Device: &CheckpointedDevice{
+						Requests: []string{"req0"}, PoolName: "pool0", DeviceName: "gpu-0", CDIDeviceIDs: []string{"cdi0"},
+					},
 				},
-				Device: &CheckpointedDevice{DeviceName: "vgpu-gpu-0-12q-0"},
-			},
-		}},
-	})
+			}},
+		},
+		{
+			Devices: PreparedDeviceList{{
+				Vgpu: &PreparedVgpuDevice{
+					Concrete: &VgpuConcrete{
+						Framework:      vgpuFrameworkMdev,
+						ProfileID:      vgpuTestTypeID,
+						Profile:        "NVIDIA L40S-12Q",
+						ParentPCIBusID: vgpuTestPCIBusID,
+						MdevUUID:       "uuid-roundtrip",
+					},
+					Device: &CheckpointedDevice{DeviceName: "vgpu-gpu-0-12q-0"},
+				},
+			}},
+		},
+	}
 
 	state := newVgpuLifecycleTestState(t, "")
 	_, ctx := ktesting.NewTestContext(t)
 
-	require.NoError(t, state.updateCheckpoint(ctx, func(cp *Checkpoint) {
-		if cp.V2.PreparedClaims == nil {
-			cp.V2.PreparedClaims = PreparedClaimsByUID{}
+	require.NoError(t, state.updateDeviceCheckpoint(ctx, func(cp *Checkpoint) {
+		if cp.V3.PreparedClaims == nil {
+			cp.V3.PreparedClaims = PreparedClaimsByUID{}
 		}
-		cp.V2.PreparedClaims["uid-vgpu"] = PreparedClaim{
+		cp.V3.PreparedClaims["uid-vgpu"] = PreparedClaim{
 			CheckpointState: ClaimCheckpointStatePrepareCompleted,
 			Status:          status,
 			PreparedDevices: devices,
 		}
 	}))
 
-	loaded, err := state.getCheckpoint(ctx)
+	loaded, err := state.getDeviceCheckpoint(ctx)
 	require.NoError(t, err)
 
-	pc := loaded.V2.PreparedClaims["uid-vgpu"]
+	pc := loaded.V3.PreparedClaims["uid-vgpu"]
 	require.Len(t, pc.PreparedDevices, 2)
 	vgpu := pc.PreparedDevices[1].Devices[0].Vgpu
 	require.NotNil(t, vgpu)
