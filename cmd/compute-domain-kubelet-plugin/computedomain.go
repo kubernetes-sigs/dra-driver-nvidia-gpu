@@ -597,10 +597,16 @@ func (m *ComputeDomainManager) SetGPUCliqueLabel(ctx context.Context) error {
 // RemoveGPUCliqueLabel removes the nvidia.com/gpu.clique node label, e.g. on
 // plugin shutdown.
 func (m *ComputeDomainManager) RemoveGPUCliqueLabel(ctx context.Context) error {
+	return m.deleteNodeLabel(ctx, gpuCliqueLabelKey)
+}
+
+// deleteNodeLabel removes key from the node regardless of its value, succeeding
+// when the label is absent.
+func (m *ComputeDomainManager) deleteNodeLabel(ctx context.Context, key string) error {
 	patch := map[string]any{
 		"metadata": map[string]any{
 			"labels": map[string]any{
-				gpuCliqueLabelKey: nil,
+				key: nil,
 			},
 		},
 	}
@@ -611,7 +617,7 @@ func (m *ComputeDomainManager) RemoveGPUCliqueLabel(ctx context.Context) error {
 	}
 
 	if _, err := m.config.clientsets.Core.CoreV1().Nodes().Patch(ctx, m.config.flags.nodeName, types.MergePatchType, patchBytes, metav1.PatchOptions{}); err != nil {
-		return fmt.Errorf("error removing Node label %s: %w", gpuCliqueLabelKey, err)
+		return fmt.Errorf("error removing Node label %s: %w", key, err)
 	}
 
 	return nil

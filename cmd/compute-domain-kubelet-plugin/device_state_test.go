@@ -1270,6 +1270,109 @@ func TestUnprepareDevicesHostManagedSkipsRemoveNodeLabel(t *testing.T) {
 	require.NoError(t, state.unprepareDevices(context.Background(), "claim-uid", &status, checkpointWithClaims(nil)))
 }
 
+func TestInitCheckpointComputeDomainNodeLabel(t *testing.T) {
+	const currentBootID = "curr-boot"
+	tests := map[string]struct {
+		noCheckpoint bool
+		storedBootID string
+		lifecycle    imex.DaemonLifecycle
+		omitNode     bool
+		wantErr      string
+		wantLabel    string
+		wantBootID   string
+		wantActions  int
+	}{
+		"boot ID mismatch clears stale label": {
+			storedBootID: "prev-boot",
+			wantBootID:   currentBootID,
+			wantActions:  1,
+		},
+		"boot ID mismatch clears legacy label in static mode": {
+			storedBootID: "prev-boot",
+			lifecycle:    imex.DaemonLifecycleStatic,
+			wantBootID:   currentBootID,
+			wantActions:  1,
+		},
+		"boot ID mismatch skips host-managed mode": {
+			storedBootID: "prev-boot",
+			lifecycle:    imex.DaemonLifecycleHostManaged,
+			wantLabel:    "cd-a",
+			wantBootID:   currentBootID,
+		},
+		"boot ID mismatch preserves checkpoint on patch error": {
+			storedBootID: "prev-boot",
+			omitNode:     true,
+			wantErr:      "unable to remove stale ComputeDomain node label",
+			wantBootID:   "prev-boot",
+			wantActions:  1,
+		},
+		"same boot ID preserves label": {
+			storedBootID: currentBootID,
+			wantLabel:    "cd-a",
+			wantBootID:   currentBootID,
+		},
+		"missing checkpoint preserves label": {
+			noCheckpoint: true,
+			wantLabel:    "cd-a",
+			wantBootID:   currentBootID,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			var objs []runtime.Object
+			if !tc.omitNode {
+				objs = append(objs, &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+					Name:   "node-1",
+					Labels: map[string]string{computeDomainLabelKey: "cd-a", "keep": "yes"},
+				}})
+			}
+			core := kubefake.NewSimpleClientset(objs...)
+			lifecycle := tc.lifecycle
+			if lifecycle == "" {
+				lifecycle = imex.DaemonLifecyclePerComputeDomain
+			}
+			cfg := &Config{
+				flags:      &Flags{nodeName: "node-1"},
+				clientsets: pkgflags.ClientSets{Core: core},
+				imexConfig: imex.Config{DaemonLifecycle: lifecycle},
+			}
+			mgr, err := checkpointmanager.NewCheckpointManager(t.TempDir())
+			require.NoError(t, err)
+			state := &DeviceState{
+				config:               cfg,
+				checkpointManager:    mgr,
+				computeDomainManager: &ComputeDomainManager{config: cfg},
+			}
+			if !tc.noCheckpoint {
+				require.NoError(t, state.createCheckpoint(&Checkpoint{V3: &CheckpointV3{NodeBootID: tc.storedBootID}}))
+			}
+
+			err = state.initCheckpoint(context.Background(), currentBootID)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Len(t, core.Actions(), tc.wantActions)
+
+			if !tc.omitNode {
+				node, err := core.CoreV1().Nodes().Get(context.Background(), "node-1", metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantLabel, node.Labels[computeDomainLabelKey])
+				if tc.wantLabel == "" {
+					assert.NotContains(t, node.Labels, computeDomainLabelKey)
+				}
+				assert.Equal(t, "yes", node.Labels["keep"])
+			}
+
+			cp, err := state.getCheckpoint()
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantBootID, cp.GetNodeBootID())
+		})
+	}
+}
+
 func testDeviceState() *DeviceState {
 	return &DeviceState{
 		allocatable: AllocatableDevices{
