@@ -280,8 +280,7 @@ func validateGPUDeviceMinor(uuid string, minor int, devices []cdispec.Device) er
 // now and then during this program's lifetime).
 func (cdi *CDIHandler) CreateClaimSpecFile(claimUID string, preparedDevices PreparedDevices, claimContainerEdits *cdiapi.ContainerEdits, adminDevices []kubeletplugin.Device) error {
 	commonEdits := &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{}}
-	specHasCommonEdits := requiresNVIDIADeviceNodes(preparedDevices)
-	if specHasCommonEdits {
+	if requiresNVIDIADeviceNodes(preparedDevices) || len(adminDevices) > 0 {
 		// Generate those parts of the container spec that are not device-specific
 		// (to inject e.g. driver library mounts and meta devices). Note that
 		// `nvcdiDevice.GetCommonEdits()` may usually initialize nvsandboxutilslib
@@ -396,19 +395,6 @@ func (cdi *CDIHandler) CreateClaimSpecFile(claimUID string, preparedDevices Prep
 		dspec, err := cdi.getAdminDeviceSpec()
 		if err != nil {
 			return fmt.Errorf("unable to get device spec for %s: %w", device.DeviceName, err)
-		}
-		// The admin device needs the common edits. If specHasCommonEdits=true,
-		// common edits would have been already added above, so add them only if
-		// the spec does not have them. Do not validate them because the
-		// control device nodes can be missing when no GPU is bound to the
-		// nvidia driver.
-		if !specHasCommonEdits {
-			common, err := cdi.nvcdiClaim.GetCommonEdits()
-			if err != nil {
-				return fmt.Errorf("failed to get common CDI spec edits: %w", err)
-			}
-			edits := (&cdiapi.ContainerEdits{}).Append(common).Append(&cdiapi.ContainerEdits{ContainerEdits: &dspec.ContainerEdits})
-			dspec.ContainerEdits = *edits.ContainerEdits
 		}
 		dspec.Name = fmt.Sprintf("%s-%s", claimUID, device.DeviceName)
 		deviceSpecs = append(deviceSpecs, dspec)

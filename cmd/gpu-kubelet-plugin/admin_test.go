@@ -109,14 +109,11 @@ func adminDeviceNode(minor int64, path string) *cdispec.DeviceNode {
 
 func TestCreateClaimSpecFileAdminDevice(t *testing.T) {
 	adminDevices := []kubeletplugin.Device{{DeviceName: AdminDeviceName}}
-	// Driver libraries without control device nodes, as when no GPU is bound to
-	// the nvidia driver.
-	libraries := &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{
-		Env: []string{"NVIDIA_TEST_LIBRARIES=1"},
-	}}
 
-	t.Run("admin device gets a device node for each GPU and the common edits", func(t *testing.T) {
-		fake := &fakeNVCDI{getCommonEdits: func() (*cdiapi.ContainerEdits, error) { return libraries, nil }}
+	t.Run("admin device gets a device node for each GPU and the spec gets the common edits", func(t *testing.T) {
+		common := containerEdits("/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools")
+		common.Env = []string{"NVIDIA_TEST_LIBRARIES=1"}
+		fake := &fakeNVCDI{getCommonEdits: func() (*cdiapi.ContainerEdits, error) { return common, nil }}
 		cdiRoot := t.TempDir()
 		handler := &CDIHandler{
 			nvcdiClaim: fake,
@@ -137,9 +134,20 @@ func TestCreateClaimSpecFileAdminDevice(t *testing.T) {
 			adminDeviceNode(1, "/dev/nvidia1"),
 			adminDeviceNode(2, "/dev/nvidia2"),
 		}, spec.Devices[0].ContainerEdits.DeviceNodes)
-		require.Contains(t, spec.Devices[0].ContainerEdits.Env, "NVIDIA_TEST_LIBRARIES=1")
-		require.Empty(t, spec.ContainerEdits.DeviceNodes)
+		require.Empty(t, spec.Devices[0].ContainerEdits.Env)
+		require.Contains(t, spec.ContainerEdits.Env, "NVIDIA_TEST_LIBRARIES=1")
+		require.Len(t, spec.ContainerEdits.DeviceNodes, 3)
 		require.Zero(t, fake.deviceSpecCalls)
+	})
+
+	t.Run("admin device fails when a control device node is missing", func(t *testing.T) {
+		fake := &fakeNVCDI{getCommonEdits: func() (*cdiapi.ContainerEdits, error) {
+			return containerEdits("/dev/nvidiactl", "/dev/nvidia-uvm"), nil
+		}}
+		handler := &CDIHandler{nvcdiClaim: fake, nvpci: fakeNvpci(1), specCache: utilcache.NewExpiring(), cdiRoot: t.TempDir()}
+
+		err := handler.CreateClaimSpecFile("claim", nil, nil, adminDevices)
+		require.ErrorContains(t, err, "missing required device nodes /dev/nvidia-uvm-tools")
 	})
 
 	t.Run("full GPU in the same claim adds the common edits once", func(t *testing.T) {
