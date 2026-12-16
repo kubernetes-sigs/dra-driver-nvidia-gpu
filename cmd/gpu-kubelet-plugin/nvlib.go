@@ -403,24 +403,6 @@ func (l deviceLib) GetPerGpuAllocatableDevices(knownPerGPUAllocatable *PerGPUAll
 			}
 		}
 
-		// Alongside the allocatable full GPU, announce abstract,
-		// not yet instantiated vGPU partitions for the
-		// policy-selected vGPU types the host can create on it. MIG-enabled
-		// GPUs are intentionally skipped: MIG-backed vGPU partitions are
-		// a later phase.
-		if featuregates.Enabled(featuregates.VGPUSupport) && !gpuInfo.migEnabled {
-			klog.V(4).Infof("Enumerating vGPU partitions for GPU %q", gpuInfo.CanonicalName())
-			vgpuAllocatables, err := l.enumerateVgpuPartitions(gpuInfo, d)
-			if err != nil {
-				return fmt.Errorf("error enumerating vGPU partitions for GPU %q: %w", gpuInfo.CanonicalName(), err)
-			}
-			klog.V(4).Infof("vgpuAllocatables: %v", vgpuAllocatables)
-			for name, dev := range vgpuAllocatables {
-				klog.Infof("Adding vGPU partition device %s to allocatable devices (parent: %s)", name, gpuInfo.CanonicalName())
-				thisGPUAllocatable[name] = dev
-			}
-		}
-
 		if !gpuInfo.migEnabled {
 			klog.Infof("Adding device %s to allocatable devices", gpuInfo.CanonicalName())
 			// No static MIG devices prepared for this physical GPU. Announce

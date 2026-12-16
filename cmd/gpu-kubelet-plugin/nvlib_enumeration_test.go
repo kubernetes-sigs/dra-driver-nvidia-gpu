@@ -148,18 +148,21 @@ func TestEnumerateHostVgpuDevices(t *testing.T) {
 		ret                                        nvml.Return
 		wantGPU, wantVgpu, wantError               bool
 	}{
-		"host advertises only vGPU":                             {gate: true, policy: true, mode: nvml.GPU_VIRTUALIZATION_MODE_HOST_VGPU, wantVgpu: true},
-		"host without policy does not fall back":                {gate: true, mode: nvml.GPU_VIRTUALIZATION_MODE_HOST_VGPU},
-		"host with empty policy does not fall back":             {gate: true, policy: true, emptyPolicy: true, mode: nvml.GPU_VIRTUALIZATION_MODE_HOST_VGPU},
-		"host without supported types does not fall back":       {gate: true, policy: true, noSupportedTypes: true, mode: nvml.GPU_VIRTUALIZATION_MODE_HOST_VGPU},
-		"host with unmatched policy does not fall back":         {gate: true, policy: true, profileName: "NVIDIA L40S-12Q", mode: nvml.GPU_VIRTUALIZATION_MODE_HOST_VGPU},
-		"host takes precedence over DynamicMIG and passthrough": {gate: true, policy: true, dynamicMIG: true, passthrough: true, mode: nvml.GPU_VIRTUALIZATION_MODE_HOST_VGPU, wantVgpu: true},
-		"MIG-backed host does not fall back":                    {gate: true, policy: true, mig: true, dynamicMIG: true, mode: nvml.GPU_VIRTUALIZATION_MODE_HOST_VGPU},
-		"disabled gate preserves full GPU":                      {mode: nvml.GPU_VIRTUALIZATION_MODE_HOST_VGPU, wantGPU: true},
-		"nonhost preserves full GPU":                            {gate: true, mode: nvml.GPU_VIRTUALIZATION_MODE_NONE, wantGPU: true},
-		"guest preserves full GPU":                              {gate: true, mode: nvml.GPU_VIRTUALIZATION_MODE_VGPU, wantGPU: true},
-		"unsupported query preserves full GPU":                  {gate: true, ret: nvml.ERROR_NOT_SUPPORTED, wantGPU: true},
-		"query failure is reported":                             {gate: true, ret: nvml.ERROR_UNKNOWN, wantError: true},
+		"host advertises only vGPU":                                   {gate: true, policy: true, mode: nvml.GPU_VIRTUALIZATION_MODE_HOST_VGPU, wantVgpu: true},
+		"host without policy does not fall back":                      {gate: true, mode: nvml.GPU_VIRTUALIZATION_MODE_HOST_VGPU},
+		"host with empty policy does not fall back":                   {gate: true, policy: true, emptyPolicy: true, mode: nvml.GPU_VIRTUALIZATION_MODE_HOST_VGPU},
+		"host without supported types does not fall back":             {gate: true, policy: true, noSupportedTypes: true, mode: nvml.GPU_VIRTUALIZATION_MODE_HOST_VGPU},
+		"host with unmatched policy does not fall back":               {gate: true, policy: true, profileName: "NVIDIA L40S-12Q", mode: nvml.GPU_VIRTUALIZATION_MODE_HOST_VGPU},
+		"host takes precedence over DynamicMIG and passthrough":       {gate: true, policy: true, dynamicMIG: true, passthrough: true, mode: nvml.GPU_VIRTUALIZATION_MODE_HOST_VGPU, wantVgpu: true},
+		"MIG-backed host does not fall back":                          {gate: true, policy: true, mig: true, dynamicMIG: true, mode: nvml.GPU_VIRTUALIZATION_MODE_HOST_VGPU},
+		"disabled gate preserves full GPU":                            {mode: nvml.GPU_VIRTUALIZATION_MODE_HOST_VGPU, wantGPU: true},
+		"nonhost preserves full GPU":                                  {gate: true, mode: nvml.GPU_VIRTUALIZATION_MODE_NONE, wantGPU: true},
+		"nonhost with selected profiles preserves only full GPU":      {gate: true, policy: true, mode: nvml.GPU_VIRTUALIZATION_MODE_NONE, wantGPU: true},
+		"guest with selected profiles preserves only full GPU":        {gate: true, policy: true, mode: nvml.GPU_VIRTUALIZATION_MODE_VGPU, wantGPU: true},
+		"unsupported mode query does not enumerate selected profiles": {gate: true, policy: true, ret: nvml.ERROR_NOT_SUPPORTED, wantGPU: true},
+		"guest preserves full GPU":                                    {gate: true, mode: nvml.GPU_VIRTUALIZATION_MODE_VGPU, wantGPU: true},
+		"unsupported query preserves full GPU":                        {gate: true, ret: nvml.ERROR_NOT_SUPPORTED, wantGPU: true},
+		"query failure is reported":                                   {gate: true, ret: nvml.ERROR_UNKNOWN, wantError: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			gpu := enumerationGPU{
@@ -219,16 +222,26 @@ func TestEnumerateHostVgpuDevices(t *testing.T) {
 
 func TestHostVgpuResourceSlices(t *testing.T) {
 	for _, split := range []bool{false, true} {
-		for _, mixed := range []bool{false, true} {
-			t.Run(fmt.Sprintf("split=%t/mixed=%t", split, mixed), func(t *testing.T) {
+		for name, tc := range map[string]struct{ mixed, passthrough bool }{
+			"host-vGPU GPUs":                           {},
+			"mixed GPU modes":                          {mixed: true},
+			"host-vGPU GPUs with passthrough enabled":  {passthrough: true},
+			"mixed GPU modes with passthrough enabled": {mixed: true, passthrough: true},
+		} {
+			t.Run(fmt.Sprintf("split=%t/%s", split, name), func(t *testing.T) {
 				const hostBus = "0000:01:00.0"
+				const otherBus = "0000:02:00.0"
 				otherMode := nvml.GPU_VIRTUALIZATION_MODE_HOST_VGPU
-				if mixed {
+				if tc.mixed {
 					otherMode = nvml.GPU_VIRTUALIZATION_MODE_NONE
 				}
-				lib := newEnumerationLib(t, nil,
+				var pciOrder []string
+				if tc.passthrough {
+					pciOrder = []string{hostBus, otherBus}
+				}
+				lib := newEnumerationLib(t, pciOrder,
 					enumerationGPU{fakeNVDevice: fakeNVDevice{uuid: "GPU-A"}, busID: hostBus, virtualizationMode: nvml.GPU_VIRTUALIZATION_MODE_HOST_VGPU, vgpuTypes: []nvml.VgpuTypeId{enumerationVgpuType{}}},
-					enumerationGPU{fakeNVDevice: fakeNVDevice{uuid: "GPU-B"}, busID: "0000:02:00.0", minor: 1, virtualizationMode: otherMode, vgpuTypes: []nvml.VgpuTypeId{enumerationVgpuType{}}},
+					enumerationGPU{fakeNVDevice: fakeNVDevice{uuid: "GPU-B"}, busID: otherBus, minor: 1, virtualizationMode: otherMode, vgpuTypes: []nvml.VgpuTypeId{enumerationVgpuType{}}},
 				)
 				setVfioTestFeatureGate(t, featuregates.VGPUSupport, true)
 				lib.vgpuPolicy = &vgpuprofiles.Policy{Rules: vgpuprofiles.Rules{Profiles: []vgpuprofiles.Profile{{Name: "GRID A100-4C"}}}}
@@ -242,7 +255,11 @@ func TestHostVgpuResourceSlices(t *testing.T) {
 					gpu.cudaDriverVersion = versions.cudaDriverVersion
 					gpu.cudaComputeCapability = versions.cudaComputeCapability
 				}
-				d := &driver{useSplitResourceSlices: split, state: &DeviceState{perGPUAllocatable: inventory}}
+				state := newSliceCheckpointTestState(t)
+				state.perGPUAllocatable = inventory
+				_, err = state.reconcileSliceCheckpoint(t.Context(), nil, "boot-test")
+				require.NoError(t, err)
+				d := &driver{useSplitResourceSlices: split, state: state}
 				pool := d.GenerateDriverResources(context.Background(), "node-a").Pools["node-a"]
 				wantSlices := 2
 				if split {
@@ -258,30 +275,53 @@ func TestHostVgpuResourceSlices(t *testing.T) {
 					}
 					devices = append(devices, slice.Devices...)
 				}
-				require.Len(t, counters, 2)
-				wantDevices := 20
-				if mixed {
-					wantDevices++
+				wantCounters := 2
+				if tc.mixed && !tc.passthrough {
+					wantCounters = 1
 				}
-				require.Len(t, devices, wantDevices)
-				fullGPUs := 0
+				require.Len(t, counters, wantCounters)
+				counts := map[string]int{}
 				for _, device := range devices {
-					if *device.Attributes["type"].StringValue == GpuDeviceType {
-						fullGPUs++
-						require.True(t, mixed)
+					deviceType := *device.Attributes["type"].StringValue
+					counts[deviceType]++
+					switch deviceType {
+					case GpuDeviceType:
+						require.True(t, tc.mixed)
 						require.Equal(t, "gpu-1", device.Name)
-						require.Empty(t, device.ConsumesCounters)
-						continue
-					} else {
-						require.Equal(t, VgpuDeviceType, *device.Attributes["type"].StringValue)
+						if !tc.passthrough {
+							require.Empty(t, device.ConsumesCounters)
+						}
+					case VfioDeviceType:
+						require.True(t, tc.mixed && tc.passthrough)
+						require.Equal(t, "gpu-vfio-1", device.Name)
+					default:
+						require.Equal(t, VgpuDeviceType, deviceType)
+						require.Len(t, device.ConsumesCounters, 1)
+						if tc.mixed {
+							require.Equal(t, "GPU-A", *device.Attributes["uuid"].StringValue)
+						}
 					}
-					require.Len(t, device.ConsumesCounters, 1)
-					require.Contains(t, counters, device.ConsumesCounters[0].CounterSet)
+					// Validate both the counter-set reference and every consumed counter,
+					// including VFIO's gpu-share counter when both gates are enabled.
+					for _, consumption := range device.ConsumesCounters {
+						require.Contains(t, counters, consumption.CounterSet)
+						for counter := range consumption.Counters {
+							require.Contains(t, counters[consumption.CounterSet].Counters, counter)
+						}
+					}
 				}
-				if mixed {
-					require.Equal(t, 1, fullGPUs)
+				if tc.mixed {
+					require.Equal(t, 10, counts[VgpuDeviceType])
+					require.Equal(t, 1, counts[GpuDeviceType])
+					if tc.passthrough {
+						require.Equal(t, 1, counts[VfioDeviceType])
+					} else {
+						require.Zero(t, counts[VfioDeviceType])
+					}
 				} else {
-					require.Zero(t, fullGPUs)
+					require.Equal(t, 20, counts[VgpuDeviceType])
+					require.Zero(t, counts[GpuDeviceType])
+					require.Zero(t, counts[VfioDeviceType])
 				}
 			})
 		}
