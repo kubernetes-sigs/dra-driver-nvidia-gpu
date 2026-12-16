@@ -38,6 +38,7 @@ That is the first release in which every Kubernetes feature gate the driver gate
 
 At startup, the GPU and ComputeDomain kubelet plugins read the Kubernetes version of the API server and disable each gate that is enabled by default and requires a newer Kubernetes version, logging a warning for each one.
 They leave gates that you set explicitly unchanged, even when your Kubernetes version is older than the gate requires.
+Setting `AllAlpha` or `AllBeta` counts as setting every Alpha or Beta gate explicitly.
 They do not check whether the Kubernetes feature gates listed in the table are enabled.
 
 | Feature gate | Stage | Default | Kubernetes | Description |

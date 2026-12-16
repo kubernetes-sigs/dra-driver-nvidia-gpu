@@ -59,7 +59,8 @@ func (f *FeatureGateConfig) Flags() []cli.Flag {
 
 // DisableFeatureGatesUnsupportedByServer disables the default-enabled feature
 // gates that require a newer Kubernetes release than the API server runs.
-// Gates the user set explicitly are left as they are.
+// Gates the user set explicitly, by name or through AllAlpha or AllBeta, are
+// left as they are.
 func DisableFeatureGatesUnsupportedByServer(client discovery.ServerVersionInterface) error {
 	info, err := client.ServerVersion()
 	if err != nil {

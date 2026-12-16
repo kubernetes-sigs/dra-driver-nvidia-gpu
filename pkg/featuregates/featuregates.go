@@ -45,6 +45,13 @@ import (
 // stay purely on driver SemVer without sharing a single version stream with component-base.
 var featureGateEmulationVersion = version.MajorMinor(1, 37)
 
+// The generic gates that k8s.io/component-base/featuregate registers for
+// every feature gate set, but does not export.
+const (
+	allAlphaGate featuregate.Feature = "AllAlpha"
+	allBetaGate  featuregate.Feature = "AllBeta"
+)
+
 const (
 	// TimeSlicingSettings allows timeslicing settings to be customized.
 	TimeSlicingSettings featuregate.Feature = "TimeSlicingSettings"
@@ -440,7 +447,8 @@ func MinKubernetesVersion(feature featuregate.Feature) *version.Version {
 // DisableUnsupportedFeatureGates disables every project-specific feature gate
 // that is enabled by default and whose minimum Kubernetes version is newer
 // than serverVersion, and returns the disabled gates sorted by name. Gates the
-// user set explicitly are left as they are.
+// user set explicitly, by name or through AllAlpha or AllBeta, are left as
+// they are.
 func DisableUnsupportedFeatureGates(serverVersion *version.Version) ([]featuregate.Feature, error) {
 	return disableUnsupportedFeatureGates(FeatureGates(), defaultFeatureGates, serverVersion)
 }
@@ -448,7 +456,7 @@ func DisableUnsupportedFeatureGates(serverVersion *version.Version) ([]featurega
 func disableUnsupportedFeatureGates(fg featuregate.MutableVersionedFeatureGate, specs map[featuregate.Feature]featureSpec, serverVersion *version.Version) ([]featuregate.Feature, error) {
 	var unsupported []featuregate.Feature
 	for feature, spec := range specs {
-		if fg.ExplicitlySet(feature) || !fg.Enabled(feature) {
+		if userSet(fg, feature) || !fg.Enabled(feature) {
 			continue
 		}
 		if !serverVersion.AtLeast(spec.minKubernetesVersion) {
@@ -468,6 +476,22 @@ func disableUnsupportedFeatureGates(fg featuregate.MutableVersionedFeatureGate, 
 		return nil, fmt.Errorf("disable feature gates unsupported by Kubernetes %s: %w", serverVersion, err)
 	}
 	return unsupported, nil
+}
+
+// userSet reports whether the user set feature by name, or set AllAlpha or
+// AllBeta while feature is at that stage. ExplicitlySet only covers the
+// former.
+func userSet(fg featuregate.MutableVersionedFeatureGate, feature featuregate.Feature) bool {
+	if fg.ExplicitlySet(feature) {
+		return true
+	}
+	switch fg.GetAll()[feature].PreRelease {
+	case featuregate.Alpha:
+		return fg.ExplicitlySet(allAlphaGate)
+	case featuregate.Beta:
+		return fg.ExplicitlySet(allBetaGate)
+	}
+	return false
 }
 
 // Enabled returns true if the specified feature gate is enabled in the global FeatureGates singleton.

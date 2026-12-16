@@ -615,8 +615,9 @@ func TestMinKubernetesVersionCoversDependencies(t *testing.T) {
 
 func TestDisableUnsupportedFeatureGates(t *testing.T) {
 	const (
-		defaultOnFeature  featuregate.Feature = "TestDefaultOnFeature"
-		defaultOffFeature featuregate.Feature = "TestDefaultOffFeature"
+		defaultOnFeature      featuregate.Feature = "TestDefaultOnFeature"
+		defaultOffFeature     featuregate.Feature = "TestDefaultOffFeature"
+		defaultOffBetaFeature featuregate.Feature = "TestDefaultOffBetaFeature"
 	)
 	specs := map[featuregate.Feature]featureSpec{
 		defaultOnFeature: {
@@ -629,6 +630,12 @@ func TestDisableUnsupportedFeatureGates(t *testing.T) {
 			minKubernetesVersion: utilversion.MajorMinor(1, 34),
 			versionedSpecs: featuregate.VersionedSpecs{
 				{Default: false, PreRelease: featuregate.Alpha, Version: utilversion.MajorMinor(0, 1)},
+			},
+		},
+		defaultOffBetaFeature: {
+			minKubernetesVersion: utilversion.MajorMinor(1, 34),
+			versionedSpecs: featuregate.VersionedSpecs{
+				{Default: false, PreRelease: featuregate.Beta, Version: utilversion.MajorMinor(0, 1)},
 			},
 		},
 	}
@@ -667,6 +674,17 @@ func TestDisableUnsupportedFeatureGates(t *testing.T) {
 			set:           map[featuregate.Feature]bool{defaultOffFeature: true},
 			wantDisabled:  []featuregate.Feature{defaultOnFeature},
 			wantEnabled:   map[featuregate.Feature]bool{defaultOnFeature: false, defaultOffFeature: true},
+		},
+		"Beta gates enabled through AllBeta are left alone": {
+			serverVersion: "v1.33.4",
+			set:           map[featuregate.Feature]bool{allBetaGate: true},
+			wantEnabled:   map[featuregate.Feature]bool{defaultOnFeature: true, defaultOffBetaFeature: true, defaultOffFeature: false},
+		},
+		"Alpha gates enabled through AllAlpha are left alone": {
+			serverVersion: "v1.33.4",
+			set:           map[featuregate.Feature]bool{allAlphaGate: true},
+			wantDisabled:  []featuregate.Feature{defaultOnFeature},
+			wantEnabled:   map[featuregate.Feature]bool{defaultOnFeature: false, defaultOffFeature: true, defaultOffBetaFeature: false},
 		},
 	}
 
