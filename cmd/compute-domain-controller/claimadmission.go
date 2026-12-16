@@ -36,6 +36,7 @@ import (
 	coreclientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
+	"k8s.io/dynamic-resource-allocation/resourceclaim"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
@@ -541,7 +542,7 @@ func channelConfig(claim *resourceapi.ResourceClaim, request string) *nvapi.Comp
 	var config *nvapi.ComputeDomainChannelConfig
 	for _, source := range []resourceapi.AllocationConfigSource{resourceapi.AllocationConfigSourceClass, resourceapi.AllocationConfigSourceClaim} {
 		for _, c := range claim.Status.Allocation.Devices.Config {
-			if c.Source != source || (len(c.Requests) > 0 && !slices.Contains(c.Requests, request)) {
+			if c.Source != source || (len(c.Requests) > 0 && !configAppliesToRequest(c.Requests, request)) {
 				continue
 			}
 			if decoded := decodeChannelConfig(c.Opaque); decoded != nil {
@@ -550,6 +551,15 @@ func channelConfig(claim *resourceapi.ResourceClaim, request string) *nvapi.Comp
 		}
 	}
 	return config
+}
+
+// configAppliesToRequest reports whether a config that names requests applies
+// to an allocation result of request. The result of a prioritized list
+// subrequest names "<main request>/<subrequest>", and a config that names only
+// the main request applies to all of its subrequests (see
+// resourceclaim.ConfigForResult).
+func configAppliesToRequest(requests []string, request string) bool {
+	return slices.Contains(requests, request) || slices.Contains(requests, resourceclaim.BaseRequestRef(request))
 }
 
 // channelDomainID returns the domain ID of the channel config applying to a
