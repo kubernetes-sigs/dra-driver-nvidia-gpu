@@ -1900,11 +1900,90 @@ func TestUnprepareDevicesTimeSliceReset(t *testing.T) {
 	devices := PreparedDevices{
 		&PreparedDeviceGroup{Devices: PreparedDeviceList{newPreparedGpu("gpu-0", "GPU-0000")}},
 	}
+	claim := &PreparedClaim{PreparedDevices: devices}
+
+	// newClaim returns a completed claim on gpu-0. Admin-access claims carry no
+	// config, so their timeSliceApplied stays nil like a legacy checkpoint.
+	newClaim := func(adminAccess bool, timeSliceApplied *bool) PreparedClaim {
+		return PreparedClaim{
+			CheckpointState: ClaimCheckpointStatePrepareCompleted,
+			Status: resourceapi.ResourceClaimStatus{
+				Allocation: &resourceapi.AllocationResult{
+					Devices: resourceapi.DeviceAllocationResult{
+						Results: []resourceapi.DeviceRequestAllocationResult{
+							{Driver: DriverName, Device: "gpu-0", AdminAccess: ptr.To(adminAccess)},
+						},
+					},
+				},
+			},
+			PreparedDevices: PreparedDevices{
+				&PreparedDeviceGroup{
+					Devices:     PreparedDeviceList{newPreparedGpu("gpu-0", "GPU-0000")},
+					ConfigState: DeviceConfigState{TimeSliceApplied: timeSliceApplied},
+				},
+			},
+		}
+	}
 
 	t.Run("resets the GPU to the default time slice", func(t *testing.T) {
 		smi := newFakeSMI(t, 0)
 
-		_, err := newState(smi).unprepareDevices(context.Background(), "claim-uid", devices, &Checkpoint{})
+		_, err := newState(smi).unprepareDevices(context.Background(), "claim-uid", claim, &Checkpoint{})
+		require.NoError(t, err)
+
+		invocations := smi.invocations(t)
+		require.Len(t, invocations, 2)
+		require.Contains(t, invocations[1], "compute-policy -i GPU-0000 --set-timeslice 0")
+	})
+
+	t.Run("an admin-access claim does not reset a GPU a workload claim still holds", func(t *testing.T) {
+		smi := newFakeSMI(t, 0)
+		admin := newClaim(true, nil)
+		checkpoint := &Checkpoint{V3: &CheckpointV3{PreparedClaims: PreparedClaimsByUID{
+			"claim-admin":    admin,
+			"claim-workload": newClaim(false, ptr.To(true)),
+		}}}
+
+		_, err := newState(smi).unprepareDevices(context.Background(), "claim-admin", &admin, checkpoint)
+		require.NoError(t, err)
+
+		require.Empty(t, smi.invocations(t))
+	})
+
+	t.Run("an admin-access claim alone does not reset the GPU", func(t *testing.T) {
+		smi := newFakeSMI(t, 0)
+		admin := newClaim(true, nil)
+		checkpoint := &Checkpoint{V3: &CheckpointV3{PreparedClaims: PreparedClaimsByUID{"claim-admin": admin}}}
+
+		_, err := newState(smi).unprepareDevices(context.Background(), "claim-admin", &admin, checkpoint)
+		require.NoError(t, err)
+
+		require.Empty(t, smi.invocations(t))
+	})
+
+	t.Run("a GPU another claim still holds is not reset without consumable shares", func(t *testing.T) {
+		smi := newFakeSMI(t, 0)
+		legacy := newClaim(false, nil)
+		checkpoint := &Checkpoint{V3: &CheckpointV3{PreparedClaims: PreparedClaimsByUID{
+			"claim-legacy":   legacy,
+			"claim-workload": newClaim(false, ptr.To(true)),
+		}}}
+
+		_, err := newState(smi).unprepareDevices(context.Background(), "claim-legacy", &legacy, checkpoint)
+		require.NoError(t, err)
+
+		require.Empty(t, smi.invocations(t))
+	})
+
+	t.Run("a workload claim resets the GPU while an admin-access claim holds it", func(t *testing.T) {
+		smi := newFakeSMI(t, 0)
+		workload := newClaim(false, ptr.To(true))
+		checkpoint := &Checkpoint{V3: &CheckpointV3{PreparedClaims: PreparedClaimsByUID{
+			"claim-admin":    newClaim(true, nil),
+			"claim-workload": workload,
+		}}}
+
+		_, err := newState(smi).unprepareDevices(context.Background(), "claim-workload", &workload, checkpoint)
 		require.NoError(t, err)
 
 		invocations := smi.invocations(t)
@@ -1917,7 +1996,7 @@ func TestUnprepareDevicesTimeSliceReset(t *testing.T) {
 		// target device.
 		smi := newFakeSMI(t, 3)
 
-		_, err := newState(smi).unprepareDevices(context.Background(), "claim-uid", devices, &Checkpoint{})
+		_, err := newState(smi).unprepareDevices(context.Background(), "claim-uid", claim, &Checkpoint{})
 		require.NoError(t, err)
 	})
 
@@ -1933,7 +2012,7 @@ func TestUnprepareDevicesTimeSliceReset(t *testing.T) {
 			}},
 		}
 
-		_, err := newState(smi).unprepareDevices(context.Background(), "claim-uid", group, &Checkpoint{})
+		_, err := newState(smi).unprepareDevices(context.Background(), "claim-uid", &PreparedClaim{PreparedDevices: group}, &Checkpoint{})
 		require.NoError(t, err)
 
 		invocations := strings.Join(smi.invocations(t), "\n")
@@ -1953,14 +2032,14 @@ func TestUnprepareDevicesTimeSliceReset(t *testing.T) {
 			}},
 		}
 
-		_, err := newState(smi).unprepareDevices(context.Background(), "claim-uid", group, &Checkpoint{})
+		_, err := newState(smi).unprepareDevices(context.Background(), "claim-uid", &PreparedClaim{PreparedDevices: group}, &Checkpoint{})
 		require.Error(t, err)
 	})
 
 	t.Run("other nvidia-smi failures still fail unprepare", func(t *testing.T) {
 		smi := newFakeSMI(t, 4)
 
-		_, err := newState(smi).unprepareDevices(context.Background(), "claim-uid", devices, &Checkpoint{})
+		_, err := newState(smi).unprepareDevices(context.Background(), "claim-uid", claim, &Checkpoint{})
 		require.Error(t, err)
 	})
 }
