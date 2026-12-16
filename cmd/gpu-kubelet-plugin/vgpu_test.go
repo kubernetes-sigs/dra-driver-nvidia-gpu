@@ -197,7 +197,7 @@ func TestDetectVgpuFramework(t *testing.T) {
 
 	t.Run("vendor VFIO attribute on a VF is definitive for vf", func(t *testing.T) {
 		root := t.TempDir()
-		devicesDir := filepath.Join(root, "sys", "bus", "pci", "devices")
+		devicesDir := filepath.Join(root, "bus", "pci", "devices")
 		pfDir := filepath.Join(devicesDir, bdf)
 		require.NoError(t, os.MkdirAll(pfDir, 0o755))
 		vfDir := filepath.Join(devicesDir, "0000:41:01.0", "nvidia")
@@ -210,7 +210,7 @@ func TestDetectVgpuFramework(t *testing.T) {
 
 	t.Run("mdev_supported_types on a VF means mdev (SR-IOV mdev host)", func(t *testing.T) {
 		root := t.TempDir()
-		devicesDir := filepath.Join(root, "sys", "bus", "pci", "devices")
+		devicesDir := filepath.Join(root, "bus", "pci", "devices")
 		pfDir := filepath.Join(devicesDir, bdf)
 		require.NoError(t, os.MkdirAll(pfDir, 0o755))
 		vfDir := filepath.Join(devicesDir, "0000:41:01.4")
@@ -222,7 +222,7 @@ func TestDetectVgpuFramework(t *testing.T) {
 
 	t.Run("mdev_supported_types on PF means mdev (legacy host)", func(t *testing.T) {
 		root := t.TempDir()
-		require.NoError(t, os.MkdirAll(filepath.Join(root, "sys", "bus", "pci", "devices", bdf, "mdev_supported_types", "nvidia-1234"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "bus", "pci", "devices", bdf, "mdev_supported_types", "nvidia-1234"), 0o755))
 		assert.Equal(t, vgpuFrameworkMdev, detectVgpuFramework(nonSriovMode, root, bdf))
 	})
 
@@ -244,7 +244,7 @@ func TestDetectSriovSupported(t *testing.T) {
 
 	t.Run("sriov_totalvfs present", func(t *testing.T) {
 		root := t.TempDir()
-		dir := filepath.Join(root, "sys", "bus", "pci", "devices", bdf)
+		dir := filepath.Join(root, "bus", "pci", "devices", bdf)
 		require.NoError(t, os.MkdirAll(dir, 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "sriov_totalvfs"), []byte("32"), 0o600))
 		assert.True(t, detectSriovSupported(root, bdf))
@@ -252,7 +252,7 @@ func TestDetectSriovSupported(t *testing.T) {
 
 	t.Run("sriov_totalvfs absent", func(t *testing.T) {
 		root := t.TempDir()
-		require.NoError(t, os.MkdirAll(filepath.Join(root, "sys", "bus", "pci", "devices", bdf), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "bus", "pci", "devices", bdf), 0o755))
 		assert.False(t, detectSriovSupported(root, bdf))
 	})
 }

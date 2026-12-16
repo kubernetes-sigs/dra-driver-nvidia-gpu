@@ -196,10 +196,19 @@ func (i *VgpuPartitionInfo) PartGetDevice() resourceapi.Device {
 // Ubuntu 24.04+ vGPU manager hosts. Naming follows NVIDIA's docs.
 const vgpuCurrentTypeFile = "current_vgpu_type"
 
+// vgpuSysfsRoot follows NVIDIA_DRA_SYSFS_ROOT: the root of sysfs itself,
+// matching the PCI and NUMA attribute helpers.
+func vgpuSysfsRoot(root string) string {
+	if root == "" {
+		return "/sys"
+	}
+	return root
+}
+
 // sysfsPciDeviceDir returns the sysfs directory of the PCI device with the
 // given BDF, rooted at sysfsRoot (the host's sysfs).
 func sysfsPciDeviceDir(sysfsRoot string, bdf string) string {
-	return filepath.Join(sysfsRoot, "sys", "bus", "pci", "devices", bdf)
+	return filepath.Join(vgpuSysfsRoot(sysfsRoot), "bus", "pci", "devices", bdf)
 }
 
 // detectSriovSupported reports whether the physical function exposes
@@ -276,5 +285,5 @@ func vgpuVFsOfPF(pfDir string) []string {
 // attributes for a VF under the vendor-specific VFIO framework:
 // <VF>/nvidia/{current_vgpu_type, creatable_vgpu_types, gpu_instance_id}.
 func vgpuVFNVidiaDir(sysfsRoot string, vfBusID string) string {
-	return filepath.Join(sysfsRoot, "sys", "bus", "pci", "devices", vfBusID, "nvidia")
+	return filepath.Join(sysfsPciDeviceDir(sysfsRoot, vfBusID), "nvidia")
 }

@@ -28,8 +28,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/NVIDIA/go-nvlib/pkg/nvmdev"
-	"github.com/NVIDIA/go-nvlib/pkg/nvpci"
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/klog/v2"
 )
@@ -88,10 +86,8 @@ func vgpuMdevTypeName(profile string) string {
 	return fields[len(fields)-1]
 }
 
-// vgpuMdevDevicesRoot is the kernel's canonical mdev instance directory
-// (same path nvmdev hardcodes in go-nvlib v0.12). Read directly from the
-// host sysfs view inside the privileged plugin container.
-const vgpuMdevDevicesRoot = "/sys/bus/mdev/devices"
+// vgpuMdevDevicesRoot is relative to the configured sysfs root.
+const vgpuMdevDevicesRoot = "bus/mdev/devices"
 
 // nvidiaVgpuVfioModule is the kernel module of the NVIDIA vGPU mediated
 // device (vfio-mdev) driver. It is loaded by the NVIDIA vGPU Manager; an
@@ -131,7 +127,7 @@ func (l deviceLib) isVgpuVfioModuleLoaded() (bool, error) {
 // sysfsMdevDeviceDir returns the sysfs directory of a potential mediated
 // device instance.
 func sysfsMdevDeviceDir(sysfsRoot string, devUUID string) string {
-	return filepath.Join(sysfsRoot, "sys", "bus", "mdev", "devices", devUUID)
+	return filepath.Join(vgpuSysfsRoot(sysfsRoot), vgpuMdevDevicesRoot, devUUID)
 }
 
 // Sysfs attribute names used by the NVIDIA vGPU Manager. Under the
@@ -163,10 +159,7 @@ func (l deviceLib) createVgpuDevice(partition *VgpuPartitionInfo, params map[str
 		ParentPCIBusID: partition.Parent.pciBusID,
 	}
 
-	sysfsRoot := l.sysfsRoot
-	if sysfsRoot == "" {
-		sysfsRoot = "/"
-	}
+	sysfsRoot := vgpuSysfsRoot(l.sysfsRoot)
 
 	var err error
 	switch partition.Framework {
@@ -188,10 +181,7 @@ func (l deviceLib) createVgpuDevice(partition *VgpuPartitionInfo, params map[str
 // createVgpuDevice. Idempotent: a device that no longer exists is already
 // gone, which is the correct outcome for retried Unprepare calls.
 func (l deviceLib) deleteVgpuDevice(concrete *VgpuConcrete) error {
-	sysfsRoot := l.sysfsRoot
-	if sysfsRoot == "" {
-		sysfsRoot = "/"
-	}
+	sysfsRoot := vgpuSysfsRoot(l.sysfsRoot)
 
 	switch concrete.Framework {
 	case vgpuFrameworkMdev:
@@ -213,8 +203,7 @@ type vgpuMdevParent struct {
 	AvailableInstances int
 }
 
-// vgpuMdevStore abstracts the mediated-device host operations so the
-// nvmdev-backed implementation can be replaced in unit tests.
+// vgpuMdevStore abstracts the mediated-device host operations.
 type vgpuMdevStore interface {
 	// ParentsWithAvailability lists the PF and all its VFs that may host
 	// the given mdev type, with their current availability counts.
@@ -224,76 +213,96 @@ type vgpuMdevStore interface {
 	DeleteMdev(devUUID string) error
 }
 
-// nvmdevMdevStore is the production vgpuMdevStore implementation, delegating
-// the sysfs mechanics to NVIDIA's go-nvlib/pkg/nvmdev package (the same
-// library backing the NVIDIA vgpu-device-manager).
-type nvmdevMdevStore struct {
-	nvmdev nvmdev.Interface
+// sysfsMdevStore uses the same sysfs tree as discovery and CDI. The nvmdev
+// library has fixed /sys roots, so it cannot honor NVIDIA_DRA_SYSFS_ROOT.
+type sysfsMdevStore struct {
+	sysfsRoot string
 }
 
-func newNvmdevMdevStore(nvpci nvpci.Interface) *nvmdevMdevStore {
-	return &nvmdevMdevStore{nvmdev: nvmdev.New(nvmdev.WithNvpciLib(nvpci))}
+func newSysfsMdevStore(root string) *sysfsMdevStore {
+	return &sysfsMdevStore{sysfsRoot: vgpuSysfsRoot(root)}
 }
 
-func (s *nvmdevMdevStore) ParentsWithAvailability(pciBusID string, mdevType string) ([]vgpuMdevParent, error) {
-	parents, err := s.nvmdev.GetAllParentDevices()
-	if err != nil {
-		return nil, fmt.Errorf("error listing mdev parent devices: %w", err)
+// typePath finds the kernel's type directory by its advertised profile name.
+// A parent without this type is not an error: another VF may support it.
+func (s *sysfsMdevStore) typePath(parentAddress, mdevType string) (string, error) {
+	root := filepath.Join(sysfsPciDeviceDir(s.sysfsRoot, parentAddress), "mdev_supported_types")
+	entries, err := os.ReadDir(root)
+	if os.IsNotExist(err) {
+		return "", nil
 	}
-
-	var out []vgpuMdevParent
-	for _, p := range parents {
-		pf := p.GetPhysicalFunction()
-		if pf == nil || pf.Address != pciBusID {
+	if err != nil {
+		return "", fmt.Errorf("listing mdev types on %s: %w", parentAddress, err)
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), "nvidia-") {
 			continue
 		}
-		avail, err := p.GetAvailableMDEVInstances(mdevType)
+		typeDir := filepath.Join(root, entry.Name())
+		name, err := readTrimmed(filepath.Join(typeDir, "name"))
 		if err != nil {
-			return nil, fmt.Errorf("error getting available instances of %q on %q: %w", mdevType, p.Address, err)
+			return "", fmt.Errorf("reading mdev type name on %s: %w", parentAddress, err)
 		}
-		out = append(out, vgpuMdevParent{Address: p.Address, AvailableInstances: avail})
+		if vgpuMdevTypeName(name) == mdevType {
+			return typeDir, nil
+		}
 	}
-	return out, nil
+	return "", nil
 }
 
-func (s *nvmdevMdevStore) CreateMdev(parentAddress string, mdevType string, devUUID string) error {
-	parent, err := s.parentByAddress(parentAddress)
+func (s *sysfsMdevStore) ParentsWithAvailability(pciBusID, mdevType string) ([]vgpuMdevParent, error) {
+	lib := deviceLib{sysfsRoot: s.sysfsRoot}
+	vfs, err := lib.listVFs(sysfsPciDeviceDir(s.sysfsRoot, pciBusID))
+	if err != nil {
+		return nil, err
+	}
+	var parents []vgpuMdevParent
+	for _, address := range append([]string{pciBusID}, vfs...) {
+		typeDir, err := s.typePath(address, mdevType)
+		if err != nil {
+			return nil, err
+		}
+		if typeDir == "" {
+			continue
+		}
+		value, err := readTrimmed(filepath.Join(typeDir, "available_instances"))
+		if err != nil {
+			return nil, fmt.Errorf("reading mdev availability on %s: %w", address, err)
+		}
+		available, err := strconv.Atoi(value)
+		if err != nil {
+			return nil, fmt.Errorf("invalid mdev availability on %s: %w", address, err)
+		}
+		parents = append(parents, vgpuMdevParent{Address: address, AvailableInstances: available})
+	}
+	return parents, nil
+}
+
+func (s *sysfsMdevStore) CreateMdev(parentAddress, mdevType, devUUID string) error {
+	typeDir, err := s.typePath(parentAddress, mdevType)
 	if err != nil {
 		return err
 	}
-	return parent.CreateMDEVDevice(mdevType, devUUID)
-}
-
-func (s *nvmdevMdevStore) DeleteMdev(devUUID string) error {
-	// nvmdev reads /sys/bus/mdev/devices; when no mdev subsystem exists on
-	// the host at all, deletion is trivially complete (idempotent).
-	if _, err := os.Stat(vgpuMdevDevicesRoot); os.IsNotExist(err) {
-		return nil
+	if typeDir == "" {
+		return fmt.Errorf("mdev type %q not supported by parent %s", mdevType, parentAddress)
 	}
-	devices, err := s.nvmdev.GetAllDevices()
-	if err != nil {
-		return fmt.Errorf("error listing mdev devices: %w", err)
+	if err := vgpuWriteFile(filepath.Join(typeDir, "create"), []byte(devUUID), 0200); err != nil {
+		return fmt.Errorf("creating mdev on %s: %w", parentAddress, err)
 	}
-	for _, d := range devices {
-		if d.UUID == devUUID {
-			return d.Delete()
-		}
-	}
-	klog.V(4).Infof("vGPU instance %s already gone; nothing to delete", devUUID)
 	return nil
 }
 
-func (s *nvmdevMdevStore) parentByAddress(address string) (*nvmdev.ParentDevice, error) {
-	parents, err := s.nvmdev.GetAllParentDevices()
-	if err != nil {
-		return nil, fmt.Errorf("error listing mdev parent devices: %w", err)
+func (s *sysfsMdevStore) DeleteMdev(devUUID string) error {
+	deviceDir := sysfsMdevDeviceDir(s.sysfsRoot, devUUID)
+	if _, err := os.Stat(deviceDir); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("checking mdev %s: %w", devUUID, err)
 	}
-	for _, p := range parents {
-		if p.Address == address {
-			return p, nil
-		}
+	if err := vgpuWriteFile(filepath.Join(deviceDir, "remove"), []byte("1"), 0200); err != nil {
+		return fmt.Errorf("deleting mdev %s: %w", devUUID, err)
 	}
-	return nil, fmt.Errorf("mdev parent device %q not found", address)
+	return nil
 }
 
 // createMdevVgpu creates a mediated device of the given vGPU type on the
@@ -372,7 +381,7 @@ func (l deviceLib) createMdevVgpu(sysfsRoot string, concrete *VgpuConcrete, para
 }
 
 // deleteMdevVgpu removes a mediated device instance. Deletion is idempotent
-// (see nvmdevMdevStore.DeleteMdev), which is the correct outcome for retried
+// (see sysfsMdevStore.DeleteMdev), which is the correct outcome for retried
 // Unprepare calls.
 func (l deviceLib) deleteMdevVgpu(concrete *VgpuConcrete) error {
 	if concrete.MdevUUID == "" {
@@ -648,10 +657,7 @@ func (l deviceLib) listVgpuDevices(managedGPUs map[string]bool) ([]*VgpuConcrete
 	if len(managedGPUs) == 0 {
 		return nil, nil
 	}
-	sysfsRoot := l.sysfsRoot
-	if sysfsRoot == "" {
-		sysfsRoot = "/"
-	}
+	sysfsRoot := vgpuSysfsRoot(l.sysfsRoot)
 	mdevRoot := filepath.Join(sysfsRoot, vgpuMdevDevicesRoot)
 	entries, err := os.ReadDir(mdevRoot)
 	if err != nil && !os.IsNotExist(err) {

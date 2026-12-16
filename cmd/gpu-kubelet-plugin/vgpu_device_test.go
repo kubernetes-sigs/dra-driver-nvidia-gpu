@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -62,14 +61,14 @@ func setupFakeMdevHost(t *testing.T, availableInstances string) string {
 	t.Helper()
 	root := t.TempDir()
 
-	typeDir := filepath.Join(root, "sys", "bus", "pci", "devices", vgpuTestPCIBusID,
+	typeDir := filepath.Join(root, "bus", "pci", "devices", vgpuTestPCIBusID,
 		"mdev_supported_types", vgpuMdevSysfsTypeName(vgpuTestTypeID))
 	require.NoError(t, os.MkdirAll(typeDir, 0755))
 	require.NoError(t, os.WriteFile(filepath.Join(typeDir, "name"), []byte("NVIDIA L40S-12Q"), 0644))
 	require.NoError(t, os.WriteFile(filepath.Join(typeDir, "available_instances"), []byte(availableInstances), 0644))
 	require.NoError(t, os.WriteFile(filepath.Join(typeDir, "create"), nil, 0644))
 
-	require.NoError(t, os.MkdirAll(filepath.Join(root, "sys", "bus", "mdev", "devices"), 0755))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "bus", "mdev", "devices"), 0755))
 
 	origWrite := vgpuWriteFile
 	t.Cleanup(func() { vgpuWriteFile = origWrite })
@@ -78,10 +77,7 @@ func setupFakeMdevHost(t *testing.T, availableInstances string) string {
 	return root
 }
 
-// vgpuTestDeviceLib builds a deviceLib for vGPU unit tests: fake mdev store
-// on the given sysfs root and a host root with the nvidia_vgpu_vfio module
-// "loaded" (directory present), like a vGPU Manager host.
-// vgpuTestDeviceLib builds a deviceLib for vGPU unit tests: fake mdev store
+// vgpuTestDeviceLib builds a deviceLib for vGPU unit tests: production sysfs mdev store
 // on the given sysfs root and a host root with the nvidia_vgpu_vfio module
 // "loaded" (directory present), like a vGPU Manager host.
 func vgpuTestDeviceLib(t *testing.T, sysfsRoot string) *deviceLib {
@@ -91,84 +87,65 @@ func vgpuTestDeviceLib(t *testing.T, sysfsRoot string) *deviceLib {
 	return &deviceLib{
 		sysfsRoot: sysfsRoot,
 		hostRoot:  hostRoot,
-		vgpuMdev:  newFakeSysfsMdevStore(sysfsRoot),
+		vgpuMdev:  newSysfsMdevStore(sysfsRoot),
 	}
 }
 
-// fakeSysfsMdevStore implements vgpuMdevStore against a tempfs sysfs tree,
-// providing the same fixture coverage as the real nvmdev-backed store gets
-// on real hardware.
-type fakeSysfsMdevStore struct {
-	sysfsRoot string
+func TestSysfsMdevStoreUsesAlternateRoot(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "sys")
+	const id = "alternate-root-mdev"
+	typeDir := filepath.Join(root, "bus", "pci", "devices", vgpuTestPCIBusID, "mdev_supported_types", "nvidia-1177")
+	require.NoError(t, os.MkdirAll(typeDir, 0755))
+	for name, contents := range map[string]string{"name": "NVIDIA L40S-12Q", "available_instances": "4", "create": ""} {
+		require.NoError(t, os.WriteFile(filepath.Join(typeDir, name), []byte(contents), 0600))
+	}
+	// A real sysfs tree exposes mdev instances as symlinks into the PCI tree.
+	deviceDir := filepath.Join(root, "bus", "pci", "devices", vgpuTestPCIBusID, id)
+	require.NoError(t, os.MkdirAll(deviceDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(deviceDir, "remove"), nil, 0600))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "bus", "mdev", "devices"), 0755))
+	require.NoError(t, os.Symlink(deviceDir, filepath.Join(root, "bus", "mdev", "devices", id)))
+
+	store := newSysfsMdevStore(root)
+	parents, err := store.ParentsWithAvailability(vgpuTestPCIBusID, "L40S-12Q")
+	require.NoError(t, err)
+	require.Equal(t, []vgpuMdevParent{{Address: vgpuTestPCIBusID, AvailableInstances: 4}}, parents)
+	require.NoError(t, store.CreateMdev(vgpuTestPCIBusID, "L40S-12Q", id))
+	contents, err := os.ReadFile(filepath.Join(typeDir, "create"))
+	require.NoError(t, err)
+	require.Equal(t, id, string(contents))
+
+	lib := deviceLib{sysfsRoot: root, vgpuMdev: store}
+	devices, err := lib.listVgpuDevices(map[string]bool{vgpuTestPCIBusID: true})
+	require.NoError(t, err)
+	require.Len(t, devices, 1)
+	require.Equal(t, id, devices[0].MdevUUID)
+	require.NoError(t, store.DeleteMdev(id))
+	contents, err = os.ReadFile(filepath.Join(deviceDir, "remove"))
+	require.NoError(t, err)
+	require.Equal(t, "1", string(contents))
+
+	// A missing subsystem in the alternate tree is idempotent; never fall
+	// back to the host's real /sys just because that tree is absent.
+	empty := newSysfsMdevStore(filepath.Join(t.TempDir(), "sys"))
+	require.NoError(t, empty.DeleteMdev(id))
+	parents, err = empty.ParentsWithAvailability(vgpuTestPCIBusID, "L40S-12Q")
+	require.NoError(t, err)
+	require.Empty(t, parents)
 }
 
-func newFakeSysfsMdevStore(sysfsRoot string) *fakeSysfsMdevStore {
-	return &fakeSysfsMdevStore{sysfsRoot: sysfsRoot}
-}
-
-// parentsWithAvailability mirrors the NVIDIA vGPU sysfs contract (and
-// nvmdev's behavior): a parent (PF or VF) advertises types via
-// mdev_supported_types/nvidia-<profileID>/, whose `name` file holds the full
-// type name; availability is read from available_instances. Parents not
-// advertising the type are reported with AvailableInstances = -1.
-func (s *fakeSysfsMdevStore) ParentsWithAvailability(pciBusID string, mdevType string) ([]vgpuMdevParent, error) {
-	pfDir := sysfsPciDeviceDir(s.sysfsRoot, pciBusID)
-
-	var out []vgpuMdevParent
-	check := func(address string, dir string) {
-		nameFiles, err := filepath.Glob(filepath.Join(dir, "mdev_supported_types", "nvidia-*", "name"))
-		if err != nil || len(nameFiles) == 0 {
-			return
-		}
-		avail := -1
-		for _, nameFile := range nameFiles {
-			data, err := os.ReadFile(nameFile)
-			if err != nil || vgpuMdevTypeName(string(data)) != mdevType {
-				continue
+func TestVgpuSysfsPaths(t *testing.T) {
+	for _, root := range []string{"", "/sys", "/driver-root/sys"} {
+		t.Run(root, func(t *testing.T) {
+			wantRoot := root
+			if wantRoot == "" {
+				wantRoot = "/sys"
 			}
-			data, err = os.ReadFile(filepath.Join(filepath.Dir(nameFile), "available_instances"))
-			if err != nil {
-				continue
-			}
-			if v, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil {
-				avail = v
-			}
-		}
-		out = append(out, vgpuMdevParent{Address: address, AvailableInstances: avail})
+			require.Equal(t, filepath.Join(wantRoot, "bus", "pci", "devices", vgpuTestPCIBusID), sysfsPciDeviceDir(root, vgpuTestPCIBusID))
+			require.Equal(t, filepath.Join(wantRoot, "bus", "mdev", "devices", "uuid"), sysfsMdevDeviceDir(root, "uuid"))
+			require.Equal(t, filepath.Join(wantRoot, "bus", "pci", "devices", vgpuTestPCIBusID, "nvidia"), vgpuVFNVidiaDir(root, vgpuTestPCIBusID))
+		})
 	}
-
-	check(pciBusID, pfDir)
-	for _, vf := range vgpuVFsOfPF(pfDir) {
-		check(vf, sysfsPciDeviceDir(s.sysfsRoot, vf))
-	}
-	return out, nil
-}
-
-func (s *fakeSysfsMdevStore) CreateMdev(parentAddress string, mdevType string, devUUID string) error {
-	nameFiles, err := filepath.Glob(filepath.Join(sysfsPciDeviceDir(s.sysfsRoot, parentAddress), "mdev_supported_types", "nvidia-*", "name"))
-	if err != nil {
-		return err
-	}
-	for _, nameFile := range nameFiles {
-		data, err := os.ReadFile(nameFile)
-		if err != nil || vgpuMdevTypeName(string(data)) != mdevType {
-			continue
-		}
-		// The fake kernel write seam materializes the instance dir on write.
-		return vgpuWriteFile(filepath.Join(filepath.Dir(nameFile), "create"), []byte(devUUID), 0200)
-	}
-	return fmt.Errorf("unable to create mdev %s: mdev not supported by parent device %s", mdevType, parentAddress)
-}
-
-func (s *fakeSysfsMdevStore) DeleteMdev(devUUID string) error {
-	removePath := filepath.Join(sysfsMdevDeviceDir(s.sysfsRoot, devUUID), "remove")
-	if _, err := os.Lstat(removePath); err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	return vgpuWriteFile(removePath, []byte("1"), 0200)
 }
 
 func TestCreateVgpuDeviceMdev(t *testing.T) {
@@ -189,7 +166,7 @@ func TestCreateVgpuDeviceMdev(t *testing.T) {
 	}
 
 	// The mdev instance exists on the host, including its removable handle.
-	devDir := filepath.Join(root, "sys", "bus", "mdev", "devices", concrete.MdevUUID)
+	devDir := filepath.Join(root, "bus", "mdev", "devices", concrete.MdevUUID)
 	require.DirExists(t, devDir)
 }
 
@@ -199,10 +176,10 @@ func TestCreateVgpuDeviceMdev(t *testing.T) {
 // (NVIDIA vGPU user guide: "Creating an NVIDIA vGPU that Supports SR-IOV".)
 func TestCreateVgpuDeviceMdevOnFreeVF(t *testing.T) {
 	root := t.TempDir()
-	mdevRoot := filepath.Join(root, "sys", "bus", "mdev", "devices")
+	mdevRoot := filepath.Join(root, "bus", "mdev", "devices")
 	require.NoError(t, os.MkdirAll(mdevRoot, 0755))
 
-	devicesDir := filepath.Join(root, "sys", "bus", "pci", "devices")
+	devicesDir := filepath.Join(root, "bus", "pci", "devices")
 	pfDir := filepath.Join(devicesDir, vgpuTestPCIBusID)
 	require.NoError(t, os.MkdirAll(pfDir, 0755))
 	require.NoError(t, os.WriteFile(filepath.Join(pfDir, "sriov_numvfs"), []byte("2"), 0644))
@@ -246,7 +223,7 @@ func TestCreateVgpuDeviceMdevOnFreeVF(t *testing.T) {
 // instance's "remove" file destroys it. If not nil, createdParams records
 // vgpu_params writes per device UUID.
 func fakeMdevKernelWrites(root string, createdParams map[string][]string) func(string, []byte, os.FileMode) error {
-	mdevRoot := filepath.Join(root, "sys", "bus", "mdev", "devices")
+	mdevRoot := filepath.Join(root, "bus", "mdev", "devices")
 	return func(path string, data []byte, perm os.FileMode) error {
 		switch {
 		case strings.HasSuffix(path, "/create"):
@@ -337,7 +314,7 @@ func TestDeleteVgpuDeviceMdev(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NoError(t, lib.deleteVgpuDevice(concrete))
-	require.NoDirExists(t, filepath.Join(root, "sys", "bus", "mdev", "devices", concrete.MdevUUID))
+	require.NoDirExists(t, filepath.Join(root, "bus", "mdev", "devices", concrete.MdevUUID))
 
 	// Idempotent: deleting again must succeed (retried Unprepare).
 	require.NoError(t, lib.deleteVgpuDevice(concrete))
@@ -355,7 +332,7 @@ func setupFakeVdevHost(t *testing.T) (root string, freeVF string, busyVF string)
 	freeVF = "0000:41:01.0"
 	busyVF = "0000:41:01.1"
 
-	devicesDir := filepath.Join(root, "sys", "bus", "pci", "devices")
+	devicesDir := filepath.Join(root, "bus", "pci", "devices")
 	pfDir := filepath.Join(devicesDir, vgpuTestPCIBusID)
 	require.NoError(t, os.MkdirAll(pfDir, 0755))
 	require.NoError(t, os.WriteFile(filepath.Join(pfDir, "sriov_numvfs"), []byte("2"), 0644))
@@ -394,11 +371,11 @@ func TestCreateVgpuDeviceVdev(t *testing.T) {
 	// The busy VF must have been skipped, the free one programmed.
 	assert.Equal(t, freeVF, concrete.VFPCIBusID)
 
-	readBack, err := os.ReadFile(filepath.Join(root, "sys", "bus", "pci", "devices", freeVF, "nvidia", vgpuCurrentTypeFile))
+	readBack, err := os.ReadFile(filepath.Join(root, "bus", "pci", "devices", freeVF, "nvidia", vgpuCurrentTypeFile))
 	require.NoError(t, err)
 	assert.Equal(t, "1177", strings.TrimSpace(string(readBack)))
 
-	busyReadBack, err := os.ReadFile(filepath.Join(root, "sys", "bus", "pci", "devices", busyVF, "nvidia", vgpuCurrentTypeFile))
+	busyReadBack, err := os.ReadFile(filepath.Join(root, "bus", "pci", "devices", busyVF, "nvidia", vgpuCurrentTypeFile))
 	require.NoError(t, err)
 	assert.Equal(t, "1178", strings.TrimSpace(string(busyReadBack)))
 }
@@ -416,7 +393,7 @@ func TestCreateVgpuDeviceVdevUncreatableType(t *testing.T) {
 	_, err := lib.createVgpuDevice(partition, nil)
 	require.ErrorContains(t, err, "no free VF")
 
-	current, err := os.ReadFile(filepath.Join(root, "sys", "bus", "pci", "devices", freeVF, "nvidia", vgpuCurrentTypeFile))
+	current, err := os.ReadFile(filepath.Join(root, "bus", "pci", "devices", freeVF, "nvidia", vgpuCurrentTypeFile))
 	require.NoError(t, err)
 	assert.Equal(t, "0", strings.TrimSpace(string(current)), "uncreatable type must not have been programmed")
 }
@@ -430,7 +407,7 @@ func TestDeleteVgpuDeviceVdev(t *testing.T) {
 
 	require.NoError(t, lib.deleteVgpuDevice(concrete))
 
-	readBack, err := os.ReadFile(filepath.Join(root, "sys", "bus", "pci", "devices", concrete.VFPCIBusID, "nvidia", vgpuCurrentTypeFile))
+	readBack, err := os.ReadFile(filepath.Join(root, "bus", "pci", "devices", concrete.VFPCIBusID, "nvidia", vgpuCurrentTypeFile))
 	require.NoError(t, err)
 	assert.Equal(t, "0", strings.TrimSpace(string(readBack)))
 
@@ -443,7 +420,7 @@ func TestCreateVgpuDeviceVdevNoVFs(t *testing.T) {
 	lib := vgpuTestDeviceLib(t, root)
 
 	require.NoError(t, os.WriteFile(
-		filepath.Join(root, "sys", "bus", "pci", "devices", vgpuTestPCIBusID, "sriov_numvfs"),
+		filepath.Join(root, "bus", "pci", "devices", vgpuTestPCIBusID, "sriov_numvfs"),
 		[]byte("0"), 0644))
 
 	_, err := lib.createVgpuDevice(newVdevTestPartition(), nil)
@@ -472,7 +449,7 @@ func TestPrepareUnprepareVgpuDevice(t *testing.T) {
 
 	concrete, err := state.prepareVgpuDevice(newMdevTestPartition())
 	require.NoError(t, err)
-	require.DirExists(t, filepath.Join(root, "sys", "bus", "mdev", "devices", concrete.MdevUUID))
+	require.DirExists(t, filepath.Join(root, "bus", "mdev", "devices", concrete.MdevUUID))
 
 	devices := PreparedDeviceList{{
 		Vgpu: &PreparedVgpuDevice{
@@ -482,7 +459,7 @@ func TestPrepareUnprepareVgpuDevice(t *testing.T) {
 	}}
 	require.NoError(t, state.unprepareVgpuDevices(devices))
 
-	require.NoDirExists(t, filepath.Join(root, "sys", "bus", "mdev", "devices", concrete.MdevUUID))
+	require.NoDirExists(t, filepath.Join(root, "bus", "mdev", "devices", concrete.MdevUUID))
 }
 
 // Unprepare is retried by the kubelet, so deleting an already-deleted
@@ -550,7 +527,7 @@ func TestPrepareVgpuDeviceClaimWithoutConfig(t *testing.T) {
 	preparedGroupVgpu := prepared[0].Devices[0].Vgpu
 	require.NotNil(t, preparedGroupVgpu)
 	require.NotEmpty(t, preparedGroupVgpu.Concrete.MdevUUID)
-	require.DirExists(t, filepath.Join(root, "sys", "bus", "mdev", "devices", preparedGroupVgpu.Concrete.MdevUUID))
+	require.DirExists(t, filepath.Join(root, "bus", "mdev", "devices", preparedGroupVgpu.Concrete.MdevUUID))
 }
 
 func TestVgpuConcreteID(t *testing.T) {

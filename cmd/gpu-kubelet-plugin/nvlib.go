@@ -68,7 +68,7 @@ type deviceLib struct {
 	vgpuPolicy *vgpuprofiles.Policy
 
 	// vgpuMdev is the mediated-device backend used by the vGPU lifecycle
-	// (go-nvlib/pkg/nvmdev in production; faked in unit tests).
+	// against the configured sysfs root.
 	vgpuMdev vgpuMdevStore
 }
 
@@ -101,7 +101,7 @@ func newDeviceLib(driver *root.Driver, hostRoot string, policy *vgpuprofiles.Pol
 	if sysfsRoot != "" {
 		klog.Infof("Using alternate sysfs root: %s", sysfsRoot)
 	}
-	nvpci := nvpci.New()
+	nvpci := nvpci.New(nvpci.WithPCIDevicesRoot(sysfsPciDeviceDir(sysfsRoot, "")))
 	nvpassthrough := nvpassthrough.New(
 		nvpassthrough.WithNvpciLib(nvpci),
 		nvpassthrough.WithHostRoot(hostRoot),
@@ -123,7 +123,7 @@ func newDeviceLib(driver *root.Driver, hostRoot string, policy *vgpuprofiles.Pol
 		gpuUUIDbyPCIBusID: make(map[PCIBusID]string),
 		devhandleByUUID:   make(map[string]nvml.Device),
 		vgpuPolicy:        policy,
-		vgpuMdev:          newNvmdevMdevStore(nvpci),
+		vgpuMdev:          newSysfsMdevStore(sysfsRoot),
 	}
 
 	return &d, nil
@@ -518,10 +518,7 @@ func (l deviceLib) enumerateVgpuPartitions(gpuInfo *GpuInfo, d nvdev.Device) (Al
 		return nil, fmt.Errorf("error getting supported vGPU types for GPU %q: %w", gpuInfo.CanonicalName(), ret)
 	}
 	klog.V(4).Infof("Supported vGPU types: %v", types)
-	sysfsRoot := l.sysfsRoot
-	if sysfsRoot == "" {
-		sysfsRoot = "/"
-	}
+	sysfsRoot := vgpuSysfsRoot(l.sysfsRoot)
 	framework := detectVgpuFramework(d.GetHostVgpuMode, sysfsRoot, gpuInfo.pciBusID)
 	sriovSupported := detectSriovSupported(sysfsRoot, gpuInfo.pciBusID)
 

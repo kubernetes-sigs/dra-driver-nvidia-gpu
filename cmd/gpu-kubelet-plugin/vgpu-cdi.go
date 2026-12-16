@@ -81,10 +81,7 @@ func vgpuCommonEdits() *cdiapi.ContainerEdits {
 // mdevIommuGroup resolves the VFIO IOMMU group of a mediated device via its
 // sysfs iommu_group symlink.
 func (h *vgpuCDIHandler) mdevIommuGroup(devUUID string) (string, error) {
-	sysfsRoot := h.deviceLib.sysfsRoot
-	if sysfsRoot == "" {
-		sysfsRoot = "/"
-	}
+	sysfsRoot := vgpuSysfsRoot(h.deviceLib.sysfsRoot)
 	link := filepath.Join(sysfsMdevDeviceDir(sysfsRoot, devUUID), "iommu_group")
 	target, err := filepath.EvalSymlinks(link)
 	if err != nil {
