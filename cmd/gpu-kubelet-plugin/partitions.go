@@ -92,9 +92,9 @@ func (d *GpuInfo) vgpuSharedCounters() map[string]resourceapi.Counter {
 // define one counter per device capacity dimension, and add one counter
 // (capacity 1) per memory slice.
 func (d *GpuInfo) PartSharedCounterSets() []resourceapi.CounterSet {
-	// vGPU partitions share the per-GPU CounterSet name space with MIG
-	// partitions; the two partitioning schemes are mutually exclusive per
-	// GPU (and mutually exclusive feature-gate-wise today).
+	// Both feature gates may be enabled. Discovery gives host-vGPU GPUs
+	// their vGPU inventory before considering DynamicMIG; other GPUs may
+	// use MIG. MIG-backed vGPU partitions are not currently supported.
 	if len(d.vgpuProfiles) > 0 {
 		counters := d.vgpuSharedCounters()
 		if counters == nil {
