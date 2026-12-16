@@ -80,7 +80,8 @@ kubectl get deviceclass
 Example output:
 
 ```
-NAME                                      AGE
+NAME                                       AGE
+compute-domain-channel.nvidia.com          1m
 compute-domain-daemon.nvidia.com           1m
 compute-domain-default-channel.nvidia.com  1m
 gpu.nvidia.com                             1m
@@ -92,7 +93,7 @@ vfio.gpu.nvidia.com                        1m
 
 If you installed with only ComputeDomain support, `gpu.nvidia.com`, `mig.nvidia.com`, `vfio.gpu.nvidia.com` will not be installed.
 
-If you installed with only GPU allocation support, `compute-domain-daemon.nvidia.com`, `compute-domain-default-channel.nvidia.com` will not be installed.
+If you installed with only GPU allocation support, `compute-domain-channel.nvidia.com`, `compute-domain-daemon.nvidia.com`, and `compute-domain-default-channel.nvidia.com` will not be installed.
 
 3. Confirm GPU nodes have advertised their ResourceSlices:
 
