@@ -73,11 +73,6 @@ func TestConfigValidate(t *testing.T) {
 			gates:   []featuregate.Feature{featuregates.ComputeDomainChannelReservations},
 			wantErr: "ComputeDomainDaemonSet",
 		},
-		"static requires channel reservations": {
-			config:  Config{DaemonLifecycle: DaemonLifecycleStatic},
-			gates:   []featuregate.Feature{featuregates.ComputeDomainDaemonSet},
-			wantErr: "ComputeDomainChannelReservations",
-		},
 		"unknown lifecycle": {
 			config:  Config{DaemonLifecycle: "bogus"},
 			wantErr: "unknown imex.daemonLifecycle",

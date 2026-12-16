@@ -35,17 +35,16 @@ Refer to the [feature gate constraints](../reference/feature-gates/#constraints)
 
 ## Prerequisites
 
-- The [`DRADeviceTaints`](https://kubernetes.io/docs/concepts/scheduling-eviction/dynamic-resource-allocation/#device-taints-and-tolerations)
-  Kubernetes feature gate must be enabled on the `kube-apiserver`,
-  `kube-controller-manager`, and `kube-scheduler`.
-  In Kubernetes v1.34 and 1.35, `DRADeviceTaints` is disabled by default and must be explicitly enabled.
-  In Kubernetes v1.36, the feature gate is enabled by default.
+- Kubernetes v1.36 or later.
+  The [`DRADeviceTaints`](https://kubernetes.io/docs/concepts/scheduling-eviction/dynamic-resource-allocation/#device-taints-and-tolerations)
+  Kubernetes feature gate, which is enabled by default in v1.36 and later,
+  must stay enabled on the `kube-apiserver`, `kube-controller-manager`, and
+  `kube-scheduler`.
 - For device health in the pod status, the
   [`ResourceHealthStatus`](https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/)
-  Kubernetes feature gate must be enabled on the kubelet. In Kubernetes v1.35
-  and earlier, it is disabled by default and must be explicitly enabled. In
-  Kubernetes v1.36, it is enabled by default. Without it, the driver still
-  taints unhealthy devices, but the pod status does not report device health.
+  Kubernetes feature gate must stay enabled on the kubelet. It is enabled by
+  default in v1.36 and later. Without it, the driver still taints unhealthy
+  devices, but the pod status does not report device health.
 - NVIDIA DRA driver v0.4.0 or later installed via Helm.
 
 ## How it works

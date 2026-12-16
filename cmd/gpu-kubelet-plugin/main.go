@@ -247,17 +247,23 @@ func newApp() *cli.App {
 			return err
 		},
 		Action: func(c *cli.Context) error {
+			clientSets, err := flags.kubeClientConfig.NewClientSets()
+			if err != nil {
+				return fmt.Errorf("create client: %w", err)
+			}
+
+			// Gates disabled here can leave a dependent gate or CLI flag
+			// unsatisfied, so this must run before the validation below.
+			if err := pkgflags.DisableFeatureGatesUnsupportedByServer(clientSets.Core.Discovery()); err != nil {
+				return fmt.Errorf("feature gate Kubernetes version check failed: %w", err)
+			}
+
 			if err := featuregates.ValidateFeatureGates(); err != nil {
 				return fmt.Errorf("feature gate validation failed: %w", err)
 			}
 
 			if err := validateCLIFlags(flags); err != nil {
 				return fmt.Errorf("invalid CLI flags: %w", err)
-			}
-
-			clientSets, err := flags.kubeClientConfig.NewClientSets()
-			if err != nil {
-				return fmt.Errorf("create client: %w", err)
 			}
 
 			config := &Config{
