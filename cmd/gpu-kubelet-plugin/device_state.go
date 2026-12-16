@@ -1442,11 +1442,10 @@ func (s *DeviceState) unprepareDeviceGroups(ctx context.Context, claimUID string
 			returnedVfioDevices = append(returnedVfioDevices, vfioDevices...)
 		}
 
-		// Destroy the concrete vGPU devices created at prepare time.
-		if featuregates.Enabled(featuregates.VGPUSupport) {
-			if err := s.unprepareVgpuDevices(group.Devices.VgpuDevices()); err != nil {
-				return false, fmt.Errorf("error unpreparing vGPU devices: %w", err)
-			}
+		// Clean up checkpointed vGPUs even if new allocations have been
+		// disabled since this claim was prepared.
+		if err := s.unprepareVgpuDevices(group.Devices.VgpuDevices()); err != nil {
+			return false, fmt.Errorf("error unpreparing vGPU devices: %w", err)
 		}
 
 		// TODOMIG: do this after MPS/TimeSlicing primitive teardown?

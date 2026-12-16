@@ -69,9 +69,9 @@ type GpuInfo struct {
 	// `partition4`/`partition8` device attributes.
 	partitionsBySize map[int]int
 
-	// vgp profiles advertised for this physical GPU with the VGPUSupport
+	// vGPU profiles advertised for this physical GPU with the VGPUSupport
 	// feature gate: the intersection of host-supported vGPU types and the
-	// profiles the admin policy selects for this GPU model.
+	// profiles selected by the node-wide policy.
 	vgpuProfiles []*VgpuProfileSpec
 }
 

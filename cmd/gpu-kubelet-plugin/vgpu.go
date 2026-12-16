@@ -52,7 +52,7 @@ const (
 
 // VgpuProfileSpec describes one vGPU profile (type) advertised on a physical
 // GPU: the intersection of the vGPU types the host reports as supported and
-// the profiles the administrator's catalog selects for this GPU model.
+// the profiles selected by the administrator's node-wide policy.
 type VgpuProfileSpec struct {
 	// Full vGPU type name as reported by NVML, e.g. "NVIDIA L40S-12Q".
 	Name string

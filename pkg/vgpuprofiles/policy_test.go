@@ -34,7 +34,7 @@ func TestParse(t *testing.T) {
 	}{
 		"minimal valid policy": {
 			doc: `
-apiVersion: resource.nvidia.com/v1beta1
+apiVersion: config.resource.nvidia.com/v1alpha1
 kind: VgpuProfilePolicy
 rules:
   profiles:
@@ -45,7 +45,7 @@ rules:
 		},
 		"several profiles": {
 			doc: `
-apiVersion: resource.nvidia.com/v1beta1
+apiVersion: config.resource.nvidia.com/v1alpha1
 kind: VgpuProfilePolicy
 rules:
   profiles:
@@ -57,14 +57,14 @@ rules:
 		},
 		"no rules is valid and advertises nothing": {
 			doc: `
-apiVersion: resource.nvidia.com/v1beta1
+apiVersion: config.resource.nvidia.com/v1alpha1
 kind: VgpuProfilePolicy
 `,
 			wantRules: 0,
 		},
 		"empty profile list is valid and advertises nothing": {
 			doc: `
-apiVersion: resource.nvidia.com/v1beta1
+apiVersion: config.resource.nvidia.com/v1alpha1
 kind: VgpuProfilePolicy
 rules:
   profiles: []
@@ -76,7 +76,7 @@ rules:
 		// silently reinterpreted as "applies to every GPU".
 		"gpuModel is rejected": {
 			doc: `
-apiVersion: resource.nvidia.com/v1beta1
+apiVersion: config.resource.nvidia.com/v1alpha1
 kind: VgpuProfilePolicy
 rules:
   gpuModel: "NVIDIA L40S"
@@ -89,7 +89,7 @@ rules:
 		// not silently decode into the object form.
 		"list-shaped rules is rejected": {
 			doc: `
-apiVersion: resource.nvidia.com/v1beta1
+apiVersion: config.resource.nvidia.com/v1alpha1
 kind: VgpuProfilePolicy
 rules:
 - profiles:
@@ -104,9 +104,26 @@ kind: VgpuProfilePolicy
 `,
 			wantErr: "unsupported apiVersion",
 		},
-		"wrong kind": {
+		"opaque claim configuration version is rejected": {
 			doc: `
 apiVersion: resource.nvidia.com/v1beta1
+kind: VgpuProfilePolicy
+rules:
+  profiles:
+  - name: "NVIDIA L40S-12Q"
+`,
+			wantErr: "unsupported apiVersion",
+		},
+		"unrecognized configuration version is rejected": {
+			doc: `
+apiVersion: config.resource.nvidia.com/v1beta1
+kind: VgpuProfilePolicy
+`,
+			wantErr: "unsupported apiVersion",
+		},
+		"wrong kind": {
+			doc: `
+apiVersion: config.resource.nvidia.com/v1alpha1
 kind: NotACatalog
 `,
 			wantErr: "unsupported kind",
@@ -123,7 +140,7 @@ rules:
 		// field name that does not exist yet must not be silently ignored.
 		"unknown field is rejected": {
 			doc: `
-apiVersion: resource.nvidia.com/v1beta1
+apiVersion: config.resource.nvidia.com/v1alpha1
 kind: VgpuProfilePolicy
 rules:
   profiles:
@@ -134,7 +151,7 @@ rules:
 		},
 		"profile without name": {
 			doc: `
-apiVersion: resource.nvidia.com/v1beta1
+apiVersion: config.resource.nvidia.com/v1alpha1
 kind: VgpuProfilePolicy
 rules:
   profiles:
@@ -144,7 +161,7 @@ rules:
 		},
 		"duplicate profile": {
 			doc: `
-apiVersion: resource.nvidia.com/v1beta1
+apiVersion: config.resource.nvidia.com/v1alpha1
 kind: VgpuProfilePolicy
 rules:
   profiles:
@@ -175,7 +192,7 @@ rules:
 func TestParseFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "policy.yaml")
 	require.NoError(t, os.WriteFile(path, []byte(`
-apiVersion: resource.nvidia.com/v1beta1
+apiVersion: config.resource.nvidia.com/v1alpha1
 kind: VgpuProfilePolicy
 rules:
   profiles:
@@ -192,7 +209,7 @@ rules:
 
 func TestSelectedProfiles(t *testing.T) {
 	c, err := Parse([]byte(`
-apiVersion: resource.nvidia.com/v1beta1
+apiVersion: config.resource.nvidia.com/v1alpha1
 kind: VgpuProfilePolicy
 rules:
   profiles:

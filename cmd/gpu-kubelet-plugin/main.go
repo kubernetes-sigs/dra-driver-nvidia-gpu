@@ -232,7 +232,7 @@ func newApp() *cli.App {
 		},
 		&cli.StringFlag{
 			Name:        "vgpu-policy-file",
-			Usage:       "Absolute path to a VgpuProfilePolicy document selecting which vGPU profiles to advertise as vGPU partition devices, per GPU model. Defaults to the path the policy ConfigMap is mounted at; no policy advertises no vGPU partitions.",
+			Usage:       "Absolute path to a VgpuProfilePolicy document selecting which vGPU profiles to advertise as vGPU partition devices across GPUs on the node, limited to profiles each GPU supports. Defaults to the path the policy ConfigMap is mounted at; no policy advertises no vGPU partitions.",
 			Value:       defaultVgpuPolicyFile,
 			Destination: &flags.vgpuPolicyFile,
 			EnvVars:     []string{"VGPU_POLICY_FILE"},

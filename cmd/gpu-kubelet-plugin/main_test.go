@@ -112,7 +112,7 @@ func TestResolveVgpuPolicy(t *testing.T) {
 	}
 
 	validPolicy := `
-apiVersion: resource.nvidia.com/v1beta1
+apiVersion: config.resource.nvidia.com/v1alpha1
 kind: VgpuProfilePolicy
 rules:
   profiles:
@@ -131,7 +131,7 @@ rules:
 		require.ErrorContains(t, resolveVgpuPolicy(flags), "VGPUSupport")
 	})
 
-	t.Run("policy file is parsed and scoped by GPU model", func(t *testing.T) {
+	t.Run("policy file selects profiles across GPUs on the node", func(t *testing.T) {
 		setVgpuSupport(t, true)
 		flags := &Flags{vgpuPolicyFile: writePolicy(t, validPolicy)}
 		require.NoError(t, resolveVgpuPolicy(flags))

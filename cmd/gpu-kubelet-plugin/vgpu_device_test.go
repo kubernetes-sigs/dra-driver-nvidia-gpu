@@ -27,7 +27,10 @@ import (
 	"github.com/stretchr/testify/require"
 	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/klog/v2/ktesting"
+
+	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 )
 
 const (
@@ -72,7 +75,7 @@ func setupFakeMdevHost(t *testing.T, availableInstances string) string {
 
 	origWrite := vgpuWriteFile
 	t.Cleanup(func() { vgpuWriteFile = origWrite })
-	vgpuWriteFile = fakeMdevKernelWrites(root, map[string][]string{})
+	vgpuWriteFile = fakeMdevKernelWrites(root)
 
 	return root
 }
@@ -152,9 +155,7 @@ func TestCreateVgpuDeviceMdev(t *testing.T) {
 	root := setupFakeMdevHost(t, "4")
 	lib := vgpuTestDeviceLib(t, root)
 
-	concrete, err := lib.createVgpuDevice(newMdevTestPartition(), map[string]string{
-		"frame_rate_limiter": "0",
-	})
+	concrete, err := lib.createVgpuDevice(newMdevTestPartition())
 	require.NoError(t, err)
 
 	if assert.NotNil(t, concrete) {
@@ -201,10 +202,10 @@ func TestCreateVgpuDeviceMdevOnFreeVF(t *testing.T) {
 
 	origWrite := vgpuWriteFile
 	t.Cleanup(func() { vgpuWriteFile = origWrite })
-	vgpuWriteFile = fakeMdevKernelWrites(root, nil)
+	vgpuWriteFile = fakeMdevKernelWrites(root)
 
 	lib := vgpuTestDeviceLib(t, root)
-	concrete, err := lib.createVgpuDevice(newMdevTestPartition(), nil)
+	concrete, err := lib.createVgpuDevice(newMdevTestPartition())
 	require.NoError(t, err)
 
 	// Created on the free VF, recording both identities.
@@ -220,32 +221,22 @@ func TestCreateVgpuDeviceMdevOnFreeVF(t *testing.T) {
 
 // fakeMdevKernelWrites installs the kernel-emulating write seam: writing a
 // UUID to a "create" file instantiates the mdev device dir; writing "1" to an
-// instance's "remove" file destroys it. If not nil, createdParams records
-// vgpu_params writes per device UUID.
-func fakeMdevKernelWrites(root string, createdParams map[string][]string) func(string, []byte, os.FileMode) error {
+// instance's "remove" file destroys it.
+func fakeMdevKernelWrites(root string) func(string, []byte, os.FileMode) error {
 	mdevRoot := filepath.Join(root, "bus", "mdev", "devices")
 	return func(path string, data []byte, perm os.FileMode) error {
 		switch {
 		case strings.HasSuffix(path, "/create"):
 			devDir := filepath.Join(mdevRoot, string(data))
-			if err := os.MkdirAll(filepath.Join(devDir, "nvidia"), 0755); err != nil {
+			if err := os.MkdirAll(devDir, 0755); err != nil {
 				return err
 			}
 			if err := os.WriteFile(filepath.Join(devDir, "remove"), nil, 0644); err != nil {
 				return err
 			}
-			if err := os.WriteFile(filepath.Join(devDir, "nvidia", "vgpu_params"), nil, 0644); err != nil {
-				return err
-			}
 			return nil
 		case strings.HasSuffix(path, "/remove"):
 			return os.RemoveAll(filepath.Dir(path))
-		case strings.HasSuffix(path, "/vgpu_params"):
-			if createdParams != nil {
-				devUUID := filepath.Base(filepath.Dir(filepath.Dir(path)))
-				createdParams[devUUID] = append(createdParams[devUUID], string(data))
-			}
-			return nil
 		}
 		return os.WriteFile(path, data, perm)
 	}
@@ -262,7 +253,7 @@ func TestCreateVgpuDeviceMdevModuleMissing(t *testing.T) {
 	hostRoot := lib.hostRoot
 	require.NoError(t, os.RemoveAll(filepath.Join(hostRoot, "sys", "module", nvidiaVgpuVfioModule)))
 
-	_, err := lib.createVgpuDevice(newMdevTestPartition(), nil)
+	_, err := lib.createVgpuDevice(newMdevTestPartition())
 	require.ErrorContains(t, err, nvidiaVgpuVfioModule+"\" is not loaded")
 }
 
@@ -289,7 +280,7 @@ func TestCreateVgpuDeviceMdevNoInstances(t *testing.T) {
 	root := setupFakeMdevHost(t, "0")
 	lib := vgpuTestDeviceLib(t, root)
 
-	_, err := lib.createVgpuDevice(newMdevTestPartition(), nil)
+	_, err := lib.createVgpuDevice(newMdevTestPartition())
 	require.ErrorContains(t, err, "not found or busy on GPU")
 }
 
@@ -302,7 +293,7 @@ func TestCreateVgpuDeviceMdevUnknownType(t *testing.T) {
 	partition := newMdevTestPartition()
 	partition.Profile.Name = "NVIDIA L40S-24Q"
 
-	_, err := lib.createVgpuDevice(partition, nil)
+	_, err := lib.createVgpuDevice(partition)
 	require.ErrorContains(t, err, "not found or busy on GPU")
 }
 
@@ -310,7 +301,7 @@ func TestDeleteVgpuDeviceMdev(t *testing.T) {
 	root := setupFakeMdevHost(t, "4")
 	lib := vgpuTestDeviceLib(t, root)
 
-	concrete, err := lib.createVgpuDevice(newMdevTestPartition(), nil)
+	concrete, err := lib.createVgpuDevice(newMdevTestPartition())
 	require.NoError(t, err)
 
 	require.NoError(t, lib.deleteVgpuDevice(concrete))
@@ -365,7 +356,7 @@ func TestCreateVgpuDeviceVdev(t *testing.T) {
 	root, freeVF, busyVF := setupFakeVdevHost(t)
 	lib := vgpuTestDeviceLib(t, root)
 
-	concrete, err := lib.createVgpuDevice(newVdevTestPartition(), nil)
+	concrete, err := lib.createVgpuDevice(newVdevTestPartition())
 	require.NoError(t, err)
 
 	// The busy VF must have been skipped, the free one programmed.
@@ -390,7 +381,7 @@ func TestCreateVgpuDeviceVdevUncreatableType(t *testing.T) {
 	partition := newVdevTestPartition()
 	partition.Profile.ProfileID = 9999
 
-	_, err := lib.createVgpuDevice(partition, nil)
+	_, err := lib.createVgpuDevice(partition)
 	require.ErrorContains(t, err, "no free VF")
 
 	current, err := os.ReadFile(filepath.Join(root, "bus", "pci", "devices", freeVF, "nvidia", vgpuCurrentTypeFile))
@@ -402,7 +393,7 @@ func TestDeleteVgpuDeviceVdev(t *testing.T) {
 	root, _, _ := setupFakeVdevHost(t)
 	lib := vgpuTestDeviceLib(t, root)
 
-	concrete, err := lib.createVgpuDevice(newVdevTestPartition(), nil)
+	concrete, err := lib.createVgpuDevice(newVdevTestPartition())
 	require.NoError(t, err)
 
 	require.NoError(t, lib.deleteVgpuDevice(concrete))
@@ -423,16 +414,8 @@ func TestCreateVgpuDeviceVdevNoVFs(t *testing.T) {
 		filepath.Join(root, "bus", "pci", "devices", vgpuTestPCIBusID, "sriov_numvfs"),
 		[]byte("0"), 0644))
 
-	_, err := lib.createVgpuDevice(newVdevTestPartition(), nil)
+	_, err := lib.createVgpuDevice(newVdevTestPartition())
 	require.ErrorContains(t, err, "no SR-IOV VFs enabled")
-}
-
-func TestCreateVgpuDeviceVdevParamsRejected(t *testing.T) {
-	root, _, _ := setupFakeVdevHost(t)
-	lib := vgpuTestDeviceLib(t, root)
-
-	_, err := lib.createVgpuDevice(newVdevTestPartition(), map[string]string{"x": "y"})
-	require.ErrorContains(t, err, "not supported for the vdev framework")
 }
 
 func newVgpuLifecycleTestState(t *testing.T, sysfsRoot string) *DeviceState {
@@ -441,6 +424,77 @@ func newVgpuLifecycleTestState(t *testing.T, sysfsRoot string) *DeviceState {
 	state.nvdevlib = vgpuTestDeviceLib(t, sysfsRoot)
 	state.config = &Config{flags: &Flags{kubeletPluginsDirectoryPath: t.TempDir()}}
 	return state
+}
+
+func TestUnprepareVgpuAfterGateDisabled(t *testing.T) {
+	for _, framework := range []string{vgpuFrameworkMdev, vgpuFrameworkVf} {
+		for _, failDelete := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/failDelete=%t", framework, failDelete), func(t *testing.T) {
+				setVgpuSupport(t, true)
+				setVfioTestFeatureGate(t, featuregates.PassthroughSupport, false)
+				setVfioTestFeatureGate(t, featuregates.MPSSupport, false)
+				setVfioTestFeatureGate(t, featuregates.TimeSlicingSettings, false)
+				partition := newMdevTestPartition()
+				var root, busyVF string
+				if framework == vgpuFrameworkMdev {
+					root = setupFakeMdevHost(t, "4")
+				} else {
+					root, _, busyVF = setupFakeVdevHost(t)
+					partition = newVdevTestPartition()
+				}
+				state := newVgpuLifecycleTestState(t, root)
+				state.cdi = &CDIHandler{cdiRoot: t.TempDir()}
+				state.localIPCManager = NewLocalIPCManager(t.TempDir(), nil)
+				concrete, err := state.prepareVgpuDevice(partition)
+				require.NoError(t, err)
+				ctx := t.Context()
+				const uid = "claim-vgpu"
+				ref := kubeletplugin.NamespacedObject{UID: uid}
+				require.NoError(t, state.updateDeviceCheckpoint(ctx, func(cp *Checkpoint) {
+					cp.V3.PreparedClaims[uid] = PreparedClaim{
+						CheckpointState: ClaimCheckpointStatePrepareCompleted,
+						PreparedDevices: PreparedDevices{{Devices: PreparedDeviceList{{Vgpu: &PreparedVgpuDevice{
+							Concrete: concrete, Device: &CheckpointedDevice{DeviceName: partition.CanonicalName()},
+						}}}}},
+					}
+				}))
+				setVgpuSupport(t, false)
+				if failDelete {
+					write := vgpuWriteFile
+					t.Cleanup(func() { vgpuWriteFile = write })
+					vgpuWriteFile = func(path string, data []byte, perm os.FileMode) error {
+						if strings.HasSuffix(path, "/remove") || (strings.HasSuffix(path, "/"+vgpuCurrentTypeFile) && string(data) == "0") {
+							return fmt.Errorf("injected deletion failure")
+						}
+						return write(path, data, perm)
+					}
+					_, err = state.Unprepare(ctx, ref)
+					require.ErrorContains(t, err, "injected deletion failure")
+					cp, err := state.getDeviceCheckpoint(ctx)
+					require.NoError(t, err)
+					require.Contains(t, cp.V3.PreparedClaims, uid, "failed teardown must remain retryable")
+					vgpuWriteFile = write
+				}
+				_, err = state.Unprepare(ctx, ref)
+				require.NoError(t, err)
+				cp, err := state.getDeviceCheckpoint(ctx)
+				require.NoError(t, err)
+				require.NotContains(t, cp.V3.PreparedClaims, uid)
+				if framework == vgpuFrameworkMdev {
+					require.NoDirExists(t, sysfsMdevDeviceDir(root, concrete.MdevUUID))
+				} else {
+					value, err := readTrimmed(filepath.Join(vgpuVFNVidiaDir(root, concrete.VFPCIBusID), vgpuCurrentTypeFile))
+					require.NoError(t, err)
+					require.Equal(t, "0", value)
+					value, err = readTrimmed(filepath.Join(vgpuVFNVidiaDir(root, busyVF), vgpuCurrentTypeFile))
+					require.NoError(t, err)
+					require.Equal(t, "1178", value, "cleanup must leave unrelated VFs untouched")
+				}
+				_, err = state.Unprepare(ctx, ref)
+				require.NoError(t, err, "repeated Unprepare must be idempotent")
+			})
+		}
+	}
 }
 
 func TestPrepareUnprepareVgpuDevice(t *testing.T) {

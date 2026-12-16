@@ -157,8 +157,8 @@
 {{- end }}
 
 {{- if and .Values.vgpu .Values.vgpu.policy }}
-{{- if ne (dig "apiVersion" "" .Values.vgpu.policy) "resource.nvidia.com/v1beta1" }}
-{{- fail "\nvgpu.policy.apiVersion must be 'resource.nvidia.com/v1beta1'." }}
+{{- if ne (dig "apiVersion" "" .Values.vgpu.policy) "config.resource.nvidia.com/v1alpha1" }}
+{{- fail "\nvgpu.policy.apiVersion must be 'config.resource.nvidia.com/v1alpha1'." }}
 {{- end }}
 {{- if ne (dig "kind" "" .Values.vgpu.policy) "VgpuProfilePolicy" }}
 {{- fail "\nvgpu.policy.kind must be 'VgpuProfilePolicy'." }}

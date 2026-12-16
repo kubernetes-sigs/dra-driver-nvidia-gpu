@@ -19,11 +19,9 @@ limitations under the License.
 // partition devices.
 //
 // The policy is node-local configuration (a file, typically projected from a
-// ConfigMap), not a Kubernetes API object. It nevertheless carries an
-// apiVersion/kind envelope and is strict-decoded so that the on-disk format is
-// a versioned contract: new knobs can be added as optional fields, and the
-// policy can be promoted to a CRD later without renaming anything an
-// administrator already wrote.
+// ConfigMap), not a Kubernetes API object. Its dedicated configuration group
+// and alpha version evolve independently of the opaque claim configuration
+// API. The apiVersion/kind envelope is validated during strict decoding.
 package vgpuprofiles
 
 import (
@@ -35,11 +33,9 @@ import (
 )
 
 const (
-	// APIVersion is the only apiVersion accepted in a policy document. It
-	// intentionally matches the driver's API group so that a future
-	// promotion of this configuration to a CRD is not a breaking change for
-	// documents already written by administrators.
-	APIVersion = "resource.nvidia.com/v1beta1"
+	// APIVersion identifies the alpha node-local policy format, independently
+	// of the resource.nvidia.com opaque claim configuration API.
+	APIVersion = "config.resource.nvidia.com/v1alpha1"
 
 	// Kind is the only kind accepted in a policy document.
 	Kind = "VgpuProfilePolicy"
@@ -51,7 +47,7 @@ type Policy struct {
 	Kind       string `json:"kind"`
 
 	// Rules selects the profiles to advertise. The selection applies to
-	// every GPU on the node; profiles the host cannot create are skipped
+	// every GPU on the node; profiles the host does not support are skipped
 	// at discovery time. An empty value advertises no vGPU partitions.
 	Rules Rules `json:"rules,omitempty"`
 }

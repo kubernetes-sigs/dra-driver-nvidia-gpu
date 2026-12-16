@@ -151,7 +151,7 @@ const (
 // under the vdev (SR-IOV) framework. Returns the concrete identity for
 // checkpointing. Callers must serialize create/delete against Unprepare
 // (the driver's global prepare/unprepare lock guarantees this).
-func (l deviceLib) createVgpuDevice(partition *VgpuPartitionInfo, params map[string]string) (*VgpuConcrete, error) {
+func (l deviceLib) createVgpuDevice(partition *VgpuPartitionInfo) (*VgpuConcrete, error) {
 	concrete := &VgpuConcrete{
 		Framework:      partition.Framework,
 		ProfileID:      partition.Profile.ProfileID,
@@ -164,9 +164,9 @@ func (l deviceLib) createVgpuDevice(partition *VgpuPartitionInfo, params map[str
 	var err error
 	switch partition.Framework {
 	case vgpuFrameworkMdev:
-		err = l.createMdevVgpu(sysfsRoot, concrete, params)
+		err = l.createMdevVgpu(sysfsRoot, concrete)
 	case vgpuFrameworkVf:
-		err = l.setVFVgpuType(sysfsRoot, concrete, params)
+		err = l.setVFVgpuType(sysfsRoot, concrete)
 	default:
 		err = fmt.Errorf("unknown vGPU framework %q", partition.Framework)
 	}
@@ -308,9 +308,8 @@ func (s *sysfsMdevStore) DeleteMdev(devUUID string) error {
 // createMdevVgpu creates a mediated device of the given vGPU type on the
 // parent physical GPU. On legacy (non-SR-IOV) GPUs the vGPU Manager exposes
 // mdev_supported_types on the PF; on SR-IOV GPUs using the mdev framework it
-// exposes them per VF, with at most one vGPU per VF. Params are applied to
-// the instance's vgpu_params file when the vGPU Manager exposes one.
-func (l deviceLib) createMdevVgpu(sysfsRoot string, concrete *VgpuConcrete, params map[string]string) error {
+// exposes them per VF, with at most one vGPU per VF.
+func (l deviceLib) createMdevVgpu(sysfsRoot string, concrete *VgpuConcrete) error {
 	if l.vgpuMdev == nil {
 		return fmt.Errorf("mdev store not initialized")
 	}
@@ -368,15 +367,6 @@ func (l deviceLib) createMdevVgpu(sysfsRoot string, concrete *VgpuConcrete, para
 	}
 	concrete.MdevUUID = devUUID
 
-	if err := applyVgpuParams(deviceDir, params); err != nil {
-		// Roll back the just-created instance: a partition created with
-		// partial parameters must not escape Prepare.
-		if derr := l.deleteMdevVgpu(concrete); derr != nil {
-			klog.Warningf("failed to roll back vGPU instance %s after param application failure: %v", devUUID, derr)
-		}
-		return err
-	}
-
 	return nil
 }
 
@@ -393,32 +383,9 @@ func (l deviceLib) deleteMdevVgpu(concrete *VgpuConcrete) error {
 	return l.vgpuMdev.DeleteMdev(concrete.MdevUUID)
 }
 
-// applyVgpuParams writes parameters into the instance's vgpu_params sysfs
-// file (one "key=value" per write), if the vGPU Manager exposes one.
-func applyVgpuParams(deviceDir string, params map[string]string) error {
-	if len(params) == 0 {
-		return nil
-	}
-	paramsPath := filepath.Join(deviceDir, "nvidia", "vgpu_params")
-	if _, err := os.Lstat(paramsPath); err != nil {
-		return fmt.Errorf("vgpu_params file not available for vGPU instance %q: %w", deviceDir, err)
-	}
-	for key, value := range params {
-		klog.V(4).Infof("Setting vGPU param %q=%q on %s", key, value, deviceDir)
-		if err := os.WriteFile(paramsPath, []byte(fmt.Sprintf("%s=%s", key, value)), 0200); err != nil {
-			return fmt.Errorf("error setting vGPU param %q on %s: %w", key, deviceDir, err)
-		}
-	}
-	return nil
-}
-
 // setVFVgpuType programs the given vGPU type onto a free VF of the parent
 // GPU's PF (vendor-specific VFIO, or "vf", framework.
-func (l deviceLib) setVFVgpuType(sysfsRoot string, concrete *VgpuConcrete, params map[string]string) error {
-	if len(params) > 0 {
-		return fmt.Errorf("vgpu params are not supported for the vdev framework (profile %q)", concrete.Profile)
-	}
-
+func (l deviceLib) setVFVgpuType(sysfsRoot string, concrete *VgpuConcrete) error {
 	pfDir := sysfsPciDeviceDir(sysfsRoot, concrete.ParentPCIBusID)
 
 	numvfs, err := l.sriovNumVFs(pfDir)
@@ -556,7 +523,7 @@ func readTrimmed(path string) (string, error) {
 // If Prepare fails before committing the concrete identity, the next cleanup
 // sweep reclaims it because no completed claim references it.
 func (s *DeviceState) prepareVgpuDevice(partition *VgpuPartitionInfo) (*VgpuConcrete, error) {
-	return s.nvdevlib.createVgpuDevice(partition, nil)
+	return s.nvdevlib.createVgpuDevice(partition)
 }
 
 // unprepareVgpuDevices destroys the concrete vGPU devices created for a

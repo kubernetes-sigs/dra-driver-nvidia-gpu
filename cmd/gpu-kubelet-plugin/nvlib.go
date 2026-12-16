@@ -63,8 +63,8 @@ type deviceLib struct {
 	gpuUUIDbyPCIBusID map[PCIBusID]string
 	devhandleByUUID   map[string]nvml.Device
 
-	// vgpuPolicy selects which vGPU profiles this driver advertises, per
-	// GPU model. An empty policy advertises no vGPU partitions at all.
+	// vgpuPolicy selects profiles across GPUs on the node, limited to
+	// profiles each GPU supports. An empty policy advertises no partitions.
 	vgpuPolicy *vgpuprofiles.Policy
 
 	// vgpuMdev is the mediated-device backend used by the vGPU lifecycle
@@ -480,7 +480,7 @@ func (l deviceLib) discoverMigDevicesByGPU(gpuInfo *GpuInfo) ([]*AllocatableDevi
 
 // enumerateVgpuPartitions inspects the vGPU types the NVIDIA vGPU Manager on
 // this host supports for the given physical GPU, intersects them with the
-// profiles the administrator's policy selects for this GPU model, and returns
+// node-wide profiles selected by the administrator's policy, and returns
 // one abstract partition device per (profile, slot). It records the accepted
 // profile specs on gpuInfo so the ResourceSlice builder can derive the per-GPU
 // CounterSet for the vGPU partitioning scheme.
