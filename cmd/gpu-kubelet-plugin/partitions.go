@@ -131,25 +131,6 @@ func (d *GpuInfo) PartSharedCounterSets() []resourceapi.CounterSet {
 // allocated, all available counters drop to zero. 2) when the smallest
 // partition gets allocated, the full device cannot be allocated anymore.
 func (d *GpuInfo) PartConsumesCounters() []resourceapi.DeviceCounterConsumption {
-	if len(d.vgpuProfiles) > 0 {
-		// Whole-PF exclusivity against vGPU partitions: consume the entire
-		// vGPU counter set.
-		counters := d.vgpuSharedCounters()
-		if counters == nil {
-			// Matches PartSharedCounterSets: no framebuffer budget, no
-			// CounterSet, nothing to consume.
-			return nil
-		}
-		// Only the vGPU publish path declares a compatibility group: VGPUSupport
-		// documents the cluster-side DRADeviceCompatibilityGroups gate as a
-		// prerequisite, so groups are published unconditionally there.
-		return []resourceapi.DeviceCounterConsumption{{
-			CounterSet:          d.VgpuSharedCounterSetName(),
-			Counters:            counters,
-			CompatibilityGroups: []string{gpuFullCompatibilityGroup},
-		}}
-	}
-
 	// Returns nil when no MIG profile data has been collected for this GPU
 	// (matches PartSharedCounterSets — there is no CounterSet to consume from).
 	// For passthrough support, the GPU needs to consume from its own counter set.

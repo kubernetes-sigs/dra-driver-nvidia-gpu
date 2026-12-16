@@ -38,13 +38,25 @@ func (s *DeviceState) generateSliceForGPU(checkpointedSlices map[string]resource
 	var gpuInfo *GpuInfo
 	var vfioDeviceInfo *VfioDeviceInfo
 
-	if featuregates.Enabled(featuregates.PassthroughSupport) {
+	allocatables := s.perGPUAllocatable.GetAllDevices(pciBusID)
+	// A stored passthrough slice must not reintroduce full-GPU devices
+	// after discovery has restricted a host-vGPU GPU to vGPU partitions.
+	useCheckpoint := true
+	if featuregates.Enabled(featuregates.VGPUSupport) {
+		useCheckpoint = len(allocatables) > 0
+		for _, device := range allocatables {
+			if device.Vgpu != nil {
+				useCheckpoint = false
+				break
+			}
+		}
+	}
+	if featuregates.Enabled(featuregates.PassthroughSupport) && useCheckpoint {
 		cs, ok := checkpointedSlices[pciBusID]
 		if ok {
 			return cs
 		}
 	}
-	allocatables := s.perGPUAllocatable.GetAllDevices(pciBusID)
 	// Stable sort order by devicename -- makes the order of devices
 	// presented in a resource slice reproducible. Good for debuggability /
 	// readability, and leads to a minimal slice diff during kubelet plugin
@@ -65,6 +77,8 @@ func (s *DeviceState) generateSliceForGPU(checkpointedSlices map[string]resource
 				gpuInfo = device.Gpu
 			case device.MigDynamic != nil:
 				gpuInfo = device.MigDynamic.Parent
+			case device.Vgpu != nil:
+				gpuInfo = device.Vgpu.Parent
 			case device.Vfio != nil:
 				vfioDeviceInfo = device.Vfio
 				gpuInfo = vfioDeviceInfo.parent

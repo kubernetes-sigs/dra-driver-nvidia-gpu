@@ -515,9 +515,7 @@ func TestPrepareVgpuDeviceClaimWithoutConfig(t *testing.T) {
 	root := setupFakeMdevHost(t, "4")
 	state := newVgpuLifecycleTestState(t, root)
 
-	vfioCDIHandler, err := NewVfioCDIHandler(&deviceLib{hostRoot: t.TempDir()})
-	require.NoError(t, err)
-	state.cdi = &CDIHandler{vfiocdi: vfioCDIHandler}
+	state.cdi = &CDIHandler{}
 
 	partition := newMdevTestPartition()
 	state.perGPUAllocatable = &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{

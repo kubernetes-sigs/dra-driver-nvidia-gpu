@@ -61,11 +61,12 @@ func newVgpuCleanupState(t *testing.T) (*DeviceState, *Checkpoint, *vgpuCleanupM
 	t.Helper()
 	root := t.TempDir()
 	store := &vgpuCleanupMdevStore{root: root}
+	parent := &GpuInfo{pciBusID: vgpuCleanupPF}
 	state := &DeviceState{
 		config:   &Config{flags: &Flags{}},
 		nvdevlib: &deviceLib{sysfsRoot: root, vgpuMdev: store},
 		perGPUAllocatable: &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{
-			vgpuCleanupPF: {"gpu-0": {Gpu: &GpuInfo{pciBusID: vgpuCleanupPF}}},
+			vgpuCleanupPF: {"vgpu-gpu-0-12q-0": {Vgpu: &VgpuPartitionInfo{Parent: parent}}},
 		}},
 	}
 	return state, &Checkpoint{V3: &CheckpointV3{PreparedClaims: make(PreparedClaimsByUID)}}, store
@@ -167,7 +168,7 @@ func TestCleanupUnreferencedVgpuDevicesErrors(t *testing.T) {
 }
 
 func TestCleanupUnreferencedVgpuDevicesScope(t *testing.T) {
-	for _, name := range []string{"static MIG", "MIG enabled", "no managed GPUs", "no vGPU subsystem"} {
+	for _, name := range []string{"static MIG", "MIG enabled", "no selected profiles", "no managed GPUs", "no vGPU subsystem"} {
 		t.Run(name, func(t *testing.T) {
 			state, cp, store := newVgpuCleanupState(t)
 			var expectedDeleted []string
@@ -178,7 +179,11 @@ func TestCleanupUnreferencedVgpuDevicesScope(t *testing.T) {
 				expectedDeleted = []string{"orphan"}
 			case "MIG enabled":
 				addVgpuCleanupMdev(t, store.root, vgpuCleanupPF, "orphan")
-				state.perGPUAllocatable.allocatablesMap[vgpuCleanupPF]["gpu-0"].Gpu.migEnabled = true
+				state.perGPUAllocatable.allocatablesMap[vgpuCleanupPF]["vgpu-gpu-0-12q-0"].Vgpu.Parent.migEnabled = true
+				expectedDeleted = []string{"orphan"}
+			case "no selected profiles":
+				addVgpuCleanupMdev(t, store.root, vgpuCleanupPF, "orphan")
+				state.perGPUAllocatable.allocatablesMap[vgpuCleanupPF] = AllocatableDevices{}
 				expectedDeleted = []string{"orphan"}
 			case "no managed GPUs":
 				state.perGPUAllocatable.allocatablesMap = nil

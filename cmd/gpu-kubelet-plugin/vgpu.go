@@ -42,12 +42,6 @@ const (
 	// of the same vGPU profile family are co-allocatable on one physical GPU,
 	// slots of different families are not.
 	vgpuCompatibilityGroupPrefix = "vgpu-"
-
-	// Full-GPU and whole-PF VFIO devices carry these disjoint-from-everything
-	// groups. Capacity exclusion is provided on top by consuming the entire
-	// CounterSet.
-	gpuFullCompatibilityGroup = "gpu-full"
-	vfioCompatibilityGroup    = "vfio"
 )
 
 // vgpuFramework identifies how concrete vGPU devices are managed on the host.

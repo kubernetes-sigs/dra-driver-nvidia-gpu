@@ -136,44 +136,6 @@ func TestVgpuPartitionConsumesCounters(t *testing.T) {
 	require.Equal(t, []string{"vgpu-12q"}, cc[0].CompatibilityGroups)
 }
 
-func TestVgpuGroupIntersectionMatrix(t *testing.T) {
-	// The scheduler rule (KEP-5963): devices consuming from the same CounterSet
-	// may be co-allocated iff their group lists intersect.
-	intersect := func(a, b []string) bool {
-		for _, x := range a {
-			for _, y := range b {
-				if x == y {
-					return true
-				}
-			}
-		}
-		return false
-	}
-
-	gpu := newVgpuTestGpu()
-	spec12q := newVgpuTestProfile("NVIDIA L40S-12Q", 1177, 12<<30, 4)
-	spec24q := newVgpuTestProfile("NVIDIA L40S-24Q", 1178, 24<<30, 2)
-	gpu.vgpuProfiles = []*VgpuProfileSpec{spec12q, spec24q}
-
-	slotOf := func(spec *VgpuProfileSpec, slot int) []string {
-		p := &VgpuPartitionInfo{Parent: gpu, Profile: spec, Slot: slot}
-		return p.PartConsumesCounters()[0].CompatibilityGroups
-	}
-	fullGPU := gpu.PartConsumesCounters()[0].CompatibilityGroups
-	migPartition := []string{"mig"}
-
-	vfio := []string{vfioCompatibilityGroup}
-
-	assert.True(t, intersect(slotOf(spec12q, 0), slotOf(spec12q, 1)), "same family packs")
-	assert.False(t, intersect(slotOf(spec12q, 0), slotOf(spec24q, 0)), "cross-family blocked")
-	assert.False(t, intersect(slotOf(spec12q, 0), migPartition), "mig vs vgpu blocked")
-	assert.False(t, intersect(slotOf(spec12q, 0), fullGPU), "full GPU vs vgpu blocked")
-	assert.False(t, intersect(migPartition, fullGPU), "mig vs full GPU blocked")
-	assert.False(t, intersect(vfio, slotOf(spec12q, 0)), "vfio vs vgpu blocked")
-	assert.False(t, intersect(vfio, fullGPU), "vfio vs full GPU blocked")
-	assert.False(t, intersect(vfio, migPartition), "vfio vs mig blocked")
-}
-
 func TestVgpuGpuCounterSets(t *testing.T) {
 	gpu := newVgpuTestGpu(
 		newVgpuTestProfile("NVIDIA L40S-12Q", 1177, 12<<30, 4),
@@ -190,13 +152,21 @@ func TestVgpuGpuCounterSets(t *testing.T) {
 	// enumerated slot devices themselves.
 	require.Len(t, shared, 1)
 
-	// The full GPU consumes the entire set, so co-allocating it with any
-	// partition is capacity-impossible even with the groups gate off.
-	consumes := gpu.PartConsumesCounters()
-	require.Len(t, consumes, 1)
-	require.Len(t, consumes[0].Counters, len(shared))
-	for name, c := range shared {
-		require.Equal(t, c.Value.Value(), counterValue(t, consumes[0].Counters, name), name)
+	// Host-vGPU inventories have no full-GPU entry. Every abstract slot
+	// must reference its parent's counter set and consume its profile's
+	// framebuffer budget.
+	for _, profile := range gpu.vgpuProfiles {
+		var total int64
+		for slot := 0; slot < profile.MaxInstances; slot++ {
+			partition := &VgpuPartitionInfo{Parent: gpu, Profile: profile, Slot: slot}
+			consumes := partition.PartConsumesCounters()
+			require.Len(t, consumes, 1)
+			require.Equal(t, sets[0].Name, consumes[0].CounterSet)
+			value := counterValue(t, consumes[0].Counters, vgpuFramebufferCounterName)
+			require.Equal(t, int64(profile.FramebufferBytes), value)
+			total += value
+		}
+		require.Equal(t, int64(48<<30), total)
 	}
 }
 
@@ -216,11 +186,6 @@ func TestVgpuGpuCounterSetsEdgeCases(t *testing.T) {
 		// Required value").
 		require.Nil(t, gpu.PartSharedCounterSets())
 		require.Nil(t, gpu.PartConsumesCounters())
-	})
-
-	t.Run("full GPU in vGPU scheme always carries gpu-full group", func(t *testing.T) {
-		gpu := newVgpuTestGpu(newVgpuTestProfile("NVIDIA L40S-12Q", 1177, 12<<30, 4))
-		require.Equal(t, []string{gpuFullCompatibilityGroup}, gpu.PartConsumesCounters()[0].CompatibilityGroups)
 	})
 }
 

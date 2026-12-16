@@ -103,7 +103,7 @@ func TestShouldUseSplitResourceSlices(t *testing.T) {
 
 // newTestDriverWithGPUs builds a driver whose state announces the given GPUs,
 // keyed by PCI bus ID. GPUs carry no MIG capacity data, so PartSharedCounterSets
-// returns nil (the Ampere-MIG-disabled / vGPU case) and no CounterSets are
+// returns nil for these full-GPU-only fixtures and no CounterSets are
 // emitted.
 func newTestDriverWithGPUs(useSplit bool, gpus map[PCIBusID]*GpuInfo) *driver {
 	allocatablesMap := make(map[PCIBusID]AllocatableDevices, len(gpus))
