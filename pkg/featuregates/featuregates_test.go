@@ -469,45 +469,6 @@ func TestValidateFeatureGates(t *testing.T) {
 			description: "should be valid when no feature gates are set explicitly",
 		},
 		{
-			name:        "CDCliques enabled with DNSNames enabled",
-			fgMap:       map[featuregate.Feature]bool{ComputeDomainCliques: true, IMEXDaemonsWithDNSNames: true},
-			expectError: false,
-			description: "should be valid when both ComputeDomainCliques and IMEXDaemonsWithDNSNames are enabled",
-		},
-		{
-			name:         "CDCliques enabled without DNSNames",
-			fgMap:        map[featuregate.Feature]bool{ComputeDomainCliques: true, IMEXDaemonsWithDNSNames: false},
-			expectError:  true,
-			errorMessage: "feature gate ComputeDomainCliques requires IMEXDaemonsWithDNSNames to also be enabled",
-			description:  "should fail when ComputeDomainCliques is enabled but IMEXDaemonsWithDNSNames is not",
-		},
-		{
-			name:        "DNSNames enabled without CDCliques",
-			fgMap:       map[featuregate.Feature]bool{IMEXDaemonsWithDNSNames: true, ComputeDomainCliques: false},
-			expectError: false,
-			description: "should be valid when IMEXDaemonsWithDNSNames is enabled but ComputeDomainCliques is not",
-		},
-		{
-			name:         "ComputeDomainDaemonSet without ComputeDomainChannelReservations",
-			fgMap:        map[featuregate.Feature]bool{ComputeDomainDaemonSet: true, ComputeDomainCliques: true, IMEXDaemonsWithDNSNames: true},
-			expectError:  true,
-			errorMessage: "feature gate ComputeDomainDaemonSet requires ComputeDomainChannelReservations to also be enabled",
-			description:  "static IMEX daemons serve reserved channels",
-		},
-		{
-			name:         "ComputeDomainDaemonSet without ComputeDomainCliques",
-			fgMap:        map[featuregate.Feature]bool{ComputeDomainDaemonSet: true, ComputeDomainChannelReservations: true, ComputeDomainCliques: false},
-			expectError:  true,
-			errorMessage: "feature gate ComputeDomainDaemonSet requires ComputeDomainCliques to also be enabled",
-			description:  "static IMEX daemons register in cliques",
-		},
-		{
-			name:        "ComputeDomainDaemonSet with its dependencies",
-			fgMap:       map[featuregate.Feature]bool{ComputeDomainDaemonSet: true, ComputeDomainChannelReservations: true, ComputeDomainCliques: true, IMEXDaemonsWithDNSNames: true},
-			expectError: false,
-			description: "should be valid with cliques, DNS names and channel reservations",
-		},
-		{
 			name:        "DynamicMIG enabled with NVMLDeviceHealthCheck",
 			fgMap:       map[featuregate.Feature]bool{DynamicMIG: true, NVMLDeviceHealthCheck: true},
 			expectError: false,
@@ -584,6 +545,71 @@ func TestValidateFeatureGates(t *testing.T) {
 				require.NoError(t, err, tt.description)
 			}
 		})
+	}
+}
+
+func TestFeatureGateDependencies(t *testing.T) {
+	tests := map[string]struct {
+		set         map[featuregate.Feature]bool
+		wantErr     string
+		wantEnabled map[featuregate.Feature]bool
+	}{
+		"defaults": {
+			wantEnabled: map[featuregate.Feature]bool{ComputeDomainCliques: true, IMEXDaemonsWithDNSNames: true},
+		},
+		"ComputeDomainCliques without IMEXDaemonsWithDNSNames": {
+			set:         map[featuregate.Feature]bool{ComputeDomainCliques: true, IMEXDaemonsWithDNSNames: false},
+			wantErr:     "ComputeDomainCliques is enabled, but depends on features that are disabled: [IMEXDaemonsWithDNSNames]",
+			wantEnabled: map[featuregate.Feature]bool{IMEXDaemonsWithDNSNames: true},
+		},
+		"IMEXDaemonsWithDNSNames without ComputeDomainCliques": {
+			set:         map[featuregate.Feature]bool{IMEXDaemonsWithDNSNames: true, ComputeDomainCliques: false},
+			wantEnabled: map[featuregate.Feature]bool{IMEXDaemonsWithDNSNames: true, ComputeDomainCliques: false},
+		},
+		"ComputeDomainDaemonSet without ComputeDomainChannelReservations": {
+			set:     map[featuregate.Feature]bool{ComputeDomainDaemonSet: true},
+			wantErr: "ComputeDomainDaemonSet is enabled, but depends on features that are disabled: [ComputeDomainChannelReservations]",
+		},
+		"ComputeDomainDaemonSet without ComputeDomainCliques": {
+			set:     map[featuregate.Feature]bool{ComputeDomainDaemonSet: true, ComputeDomainChannelReservations: true, ComputeDomainCliques: false},
+			wantErr: "ComputeDomainDaemonSet is enabled, but depends on features that are disabled: [ComputeDomainCliques]",
+		},
+		"ComputeDomainDaemonSet with its dependencies": {
+			set:         map[featuregate.Feature]bool{ComputeDomainDaemonSet: true, ComputeDomainChannelReservations: true},
+			wantEnabled: map[featuregate.Feature]bool{ComputeDomainDaemonSet: true},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			fg := newFeatureGates(TestVersion)
+			set := make(map[string]bool, len(tc.set))
+			for feature, state := range tc.set {
+				set[string(feature)] = state
+			}
+			err := fg.SetFromMap(set)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			for feature, want := range tc.wantEnabled {
+				require.Equal(t, want, fg.Enabled(feature), "feature %s", feature)
+			}
+		})
+	}
+}
+
+// A gate that needs an older Kubernetes release than one of its dependencies
+// would stay enabled on API servers in between, after its dependency got
+// disabled.
+func TestMinKubernetesVersionCoversDependencies(t *testing.T) {
+	for feature, deps := range newFeatureGates(TestVersion).Dependencies() {
+		for _, dep := range deps {
+			require.True(t, MinKubernetesVersion(feature).AtLeast(MinKubernetesVersion(dep)),
+				"feature %s requires Kubernetes %s, but depends on %s, which requires %s",
+				feature, MinKubernetesVersion(feature), dep, MinKubernetesVersion(dep))
+		}
 	}
 }
 

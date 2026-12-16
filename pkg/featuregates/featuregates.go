@@ -141,9 +141,9 @@ type featureSpec struct {
 	// every upstream API and feature gate this gate relies on is at least
 	// Beta. Kubelet plugins disable the gate at startup
 	// when the API server is older, unless the user set it explicitly. A
-	// default-enabled gate must not have a lower minimum than the
-	// default-enabled gates it requires (see ValidateFeatureGates), otherwise
-	// disabling those leaves an invalid default combination behind.
+	// gate must not have a lower minimum than the gates it depends on (see
+	// defaultFeatureGateDependencies), otherwise disabling those leaves an
+	// invalid default combination behind.
 	minKubernetesVersion *version.Version
 	// versionedSpecs is the gate's lifecycle, keyed by driver SemVer.
 	versionedSpecs featuregate.VersionedSpecs
@@ -348,7 +348,6 @@ var defaultFeatureGates = map[featuregate.Feature]featureSpec{
 			},
 		},
 	},
-	// ComputeDomainDaemonSet requires ComputeDomainChannelReservations.
 	ComputeDomainDaemonSet: {
 		minKubernetesVersion: version.MajorMinor(1, 36),
 		versionedSpecs: featuregate.VersionedSpecs{
@@ -359,6 +358,15 @@ var defaultFeatureGates = map[featuregate.Feature]featureSpec{
 			},
 		},
 	},
+}
+
+// defaultFeatureGateDependencies lists, for each project-specific feature
+// gate, the gates that must also be enabled. The feature gate registry
+// rejects any combination that leaves a dependency disabled.
+var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Feature{
+	ComputeDomainCliques: {IMEXDaemonsWithDNSNames},
+	// Static IMEX daemons register in cliques and serve reserved channels.
+	ComputeDomainDaemonSet: {ComputeDomainCliques, ComputeDomainChannelReservations},
 }
 
 var (
@@ -396,6 +404,13 @@ func newFeatureGates(version *version.Version) featuregate.MutableVersionedFeatu
 	}
 	utilruntime.Must(fg.AddVersioned(versionedSpecs))
 
+	// AddDependencies sorts the dependency lists in place.
+	dependencies := make(map[featuregate.Feature][]featuregate.Feature, len(defaultFeatureGateDependencies))
+	for feature, deps := range defaultFeatureGateDependencies {
+		dependencies[feature] = slices.Clone(deps)
+	}
+	utilruntime.Must(fg.AddDependencies(dependencies))
+
 	// Override default logging feature gate values
 	loggingOverrides := map[string]bool{
 		string(logsapi.ContextualLogging): true,
@@ -405,23 +420,10 @@ func newFeatureGates(version *version.Version) featuregate.MutableVersionedFeatu
 	return fg
 }
 
-// ValidateFeatureGates validates feature gate dependencies and returns an error if
-// any dependencies are not satisfied.
+// ValidateFeatureGates returns an error for feature gate combinations that
+// defaultFeatureGateDependencies cannot express, such as mutually exclusive
+// gates.
 func ValidateFeatureGates() error {
-	// ComputeDomainCliques requires IMEXDaemonsWithDNSNames
-	if Enabled(ComputeDomainCliques) && !Enabled(IMEXDaemonsWithDNSNames) {
-		return fmt.Errorf("feature gate %s requires %s to also be enabled", ComputeDomainCliques, IMEXDaemonsWithDNSNames)
-	}
-
-	// Static IMEX daemons register in cliques and serve reserved channels.
-	if Enabled(ComputeDomainDaemonSet) {
-		for _, required := range []featuregate.Feature{ComputeDomainCliques, ComputeDomainChannelReservations} {
-			if !Enabled(required) {
-				return fmt.Errorf("feature gate %s requires %s to also be enabled", ComputeDomainDaemonSet, required)
-			}
-		}
-	}
-
 	if Enabled(PassthroughSupport) && Enabled(NVMLDeviceHealthCheck) {
 		return fmt.Errorf("feature gate %s is currently mutually exclusive with %s", PassthroughSupport, NVMLDeviceHealthCheck)
 	}
