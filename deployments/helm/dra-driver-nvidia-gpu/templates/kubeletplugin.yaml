@@ -34,9 +34,14 @@ spec:
   {{- end }}
   template:
     metadata:
-      {{- with .Values.kubeletPlugin.podAnnotations }}
+      {{- if or .Values.kubeletPlugin.podAnnotations (include "dra-driver-nvidia-gpu.vgpuPolicyEnabled" .) }}
       annotations:
+        {{- with .Values.kubeletPlugin.podAnnotations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if include "dra-driver-nvidia-gpu.vgpuPolicyEnabled" . }}
+        checksum/vgpu-policy: {{ toYaml .Values.vgpu.policy | sha256sum }}
+        {{- end }}
       {{- end }}
       labels:
         {{- include "dra-driver-nvidia-gpu.templateLabels" . | nindent 8 }}
@@ -342,7 +347,7 @@ spec:
         - name: driver-root
           mountPath: /driver-root
           mountPropagation: HostToContainer
-        {{- if .Values.vgpu.policy }}
+        {{- if include "dra-driver-nvidia-gpu.vgpuPolicyEnabled" . }}
         - name: vgpu-policy
           mountPath: /etc/nvidia-dra/vgpu
           readOnly: true
@@ -390,7 +395,7 @@ spec:
         hostPath:
           path: {{ .Values.nvidiaDriverRoot }}
           type: DirectoryOrCreate
-      {{- if .Values.vgpu.policy }}
+      {{- if include "dra-driver-nvidia-gpu.vgpuPolicyEnabled" . }}
       - name: vgpu-policy
         configMap:
           name: {{ include "dra-driver-nvidia-gpu.name" . }}-vgpu-policy

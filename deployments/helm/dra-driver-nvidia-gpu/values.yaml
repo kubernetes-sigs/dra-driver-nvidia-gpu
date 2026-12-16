@@ -52,10 +52,12 @@ vgpu:
   # them; the empty policy (default) advertises no vGPU partitions.
   #
   # The policy is read only at plugin startup. Updating its contents through
-  # Helm does not automatically restart the plugin or refresh ResourceSlices.
-  # After updating the policy, manually restart the kubelet-plugin DaemonSet:
+  # Helm restarts the kubelet-plugin pods (the pod template carries a checksum
+  # of the policy), which refreshes the ResourceSlices. If you change the
+  # ConfigMap by other means, restart the DaemonSet manually:
   # kubectl -n <release-namespace> rollout restart daemonset/<release-name>-kubelet-plugin
   # Substitute the actual DaemonSet name if name overrides are configured.
+  # The policy is rendered only when resources.gpus.enabled=true.
   #
   # The selection applies across GPUs on the node, limited to profiles each
   # GPU supports.
