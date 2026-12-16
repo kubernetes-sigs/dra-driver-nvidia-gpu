@@ -499,6 +499,36 @@ func TestResourceClaimValidatingWebhook(t *testing.T) {
 			expectedAllowed: false,
 			expectedMessage: `1 configs failed to validate: object at spec.spec.devices.config[0].opaque.parameters is invalid: "MPS" is selected as the GPU sharing strategy, but the "MPSSupport" feature gate is not enabled`,
 		},
+		"admin DeviceClass with adminAccess in ResourceClaim": {
+			admissionReview: admissionReviewWithObject(
+				resourceClaimWithRequests(resourceClaimResourceV1Beta1, resourceapi.DeviceRequest{
+					Name: "admin", DeviceClassName: AdminDeviceClassName, AdminAccess: ptr.To(true),
+				}),
+			),
+			expectedAllowed: true,
+		},
+		"admin DeviceClass without adminAccess rejected in ResourceClaim": {
+			admissionReview: admissionReviewWithObject(
+				resourceClaimWithRequests(resourceClaimResourceV1Beta1, resourceapi.DeviceRequest{
+					Name: "admin", DeviceClassName: AdminDeviceClassName,
+				}),
+			),
+			expectedAllowed: false,
+			expectedMessage: `1 requests failed to validate: request "admin" at spec.devices.requests[0] uses DeviceClass admin.gpu.nvidia.com without adminAccess`,
+		},
+		"admin DeviceClass in subrequest rejected in ResourceClaimTemplate": {
+			admissionReview: admissionReviewWithObject(
+				resourceClaimTemplateWithRequests(resourceClaimTemplateResourceV1Beta1, resourceapi.DeviceRequest{
+					Name: "gpu",
+					FirstAvailable: []resourceapi.DeviceSubRequest{
+						{Name: "full", DeviceClassName: "gpu.nvidia.com"},
+						{Name: "admin", DeviceClassName: AdminDeviceClassName},
+					},
+				}),
+			),
+			expectedAllowed: false,
+			expectedMessage: `1 requests failed to validate: subrequest "admin" at spec.spec.devices.requests[0].firstAvailable[1] uses DeviceClass admin.gpu.nvidia.com, but subrequests cannot set adminAccess`,
+		},
 	}
 
 	s := httptest.NewServer(newMux())
@@ -688,4 +718,30 @@ func resourceClaimSpecWithGpuConfigs(gpuConfigs ...*configapi.GpuConfig) resourc
 		resourceClaimSpec.Devices.Config = append(resourceClaimSpec.Devices.Config, deviceConfig)
 	}
 	return resourceClaimSpec
+}
+
+func resourceClaimWithRequests(gvr metav1.GroupVersionResource, requests ...resourceapi.DeviceRequest) *resourceapi.ResourceClaim {
+	return &resourceapi.ResourceClaim{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: gvr.Group + "/" + gvr.Version,
+			Kind:       "ResourceClaim",
+		},
+		Spec: resourceapi.ResourceClaimSpec{
+			Devices: resourceapi.DeviceClaim{Requests: requests},
+		},
+	}
+}
+
+func resourceClaimTemplateWithRequests(gvr metav1.GroupVersionResource, requests ...resourceapi.DeviceRequest) *resourceapi.ResourceClaimTemplate {
+	return &resourceapi.ResourceClaimTemplate{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: gvr.Group + "/" + gvr.Version,
+			Kind:       "ResourceClaimTemplate",
+		},
+		Spec: resourceapi.ResourceClaimTemplateSpec{
+			Spec: resourceapi.ResourceClaimSpec{
+				Devices: resourceapi.DeviceClaim{Requests: requests},
+			},
+		},
+	}
 }

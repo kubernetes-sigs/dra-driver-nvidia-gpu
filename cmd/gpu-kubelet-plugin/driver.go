@@ -243,9 +243,10 @@ func (d *driver) GenerateDriverResources(ctx context.Context, nodeName string) r
 }
 
 // generateSplitResourceSlices generates ResourceSlices for DynamicMIG for k8s 1.35+.
-// Creates G+1 resource slices for G physical GPUs:
+// Creates G+2 resource slices for G physical GPUs:
 // - One slice with all SharedCounters (one counter set per GPU).
 // - For each GPU, one slice with devices only (full GPU + MIG partitions).
+// - One slice with the admin device.
 func (d *driver) generateSplitResourceSlices(nodeName string, checkpointedSlices map[string]resourceslice.Slice) resourceslice.DriverResources {
 	var gpuslices []resourceslice.Slice
 	var allCounterSets []resourceapi.CounterSet
@@ -259,6 +260,7 @@ func (d *driver) generateSplitResourceSlices(nodeName string, checkpointedSlices
 		}
 		gpuslices = append(gpuslices, splitSlice)
 	}
+	gpuslices = append(gpuslices, resourceslice.Slice{Devices: []resourceapi.Device{adminDevice()}})
 
 	sharedCountersSlice := resourceslice.Slice{
 		SharedCounters: allCounterSets,
@@ -276,7 +278,7 @@ func (d *driver) generateSplitResourceSlices(nodeName string, checkpointedSlices
 
 // generateCombinedResourceSlices generates ResourceSlices for DynamicMIG for k8s 1.34.
 // Creates G resource slices for G physical GPUs, each containing both,
-// SharedCounters and Devices.
+// SharedCounters and Devices, and one slice with the admin device.
 func (d *driver) generateCombinedResourceSlices(nodeName string, checkpointedSlices map[string]resourceslice.Slice) resourceslice.DriverResources {
 	var gpuslices []resourceslice.Slice
 
@@ -286,6 +288,7 @@ func (d *driver) generateCombinedResourceSlices(nodeName string, checkpointedSli
 		gpuSlice := d.state.generateSliceForGPU(checkpointedSlices, pciBusID)
 		gpuslices = append(gpuslices, gpuSlice)
 	}
+	gpuslices = append(gpuslices, resourceslice.Slice{Devices: []resourceapi.Device{adminDevice()}})
 
 	return resourceslice.DriverResources{
 		Pools: map[string]resourceslice.Pool{
@@ -465,6 +468,7 @@ func (d *driver) publishResources(ctx context.Context, config *Config) error {
 		resourceSlice.Devices = append(resourceSlice.Devices, device.GetDevice(config))
 	}
 	d.state.RUnlockTaints()
+	resourceSlice.Devices = append(resourceSlice.Devices, adminDevice())
 
 	resources := resourceslice.DriverResources{
 		Pools: map[string]resourceslice.Pool{
