@@ -553,7 +553,7 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 			return false, fmt.Errorf("failed to unprepare partially prepared claim %s: %w", claimRef.String(), err)
 		}
 	case ClaimCheckpointStatePrepareCompleted:
-		taintRemoved, err = s.unprepareDevices(ctx, claimUID, pc.PreparedDevices, checkpoint)
+		taintRemoved, err = s.unprepareDevices(ctx, claimUID, &pc, checkpoint)
 		if err != nil {
 			return false, fmt.Errorf("failed to unprepare devices for claim %s: %w", claimRef.String(), err)
 		}
@@ -1348,10 +1348,10 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 	return preparedDevices, nil
 }
 
-func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, devices PreparedDevices, checkpoint *Checkpoint) (bool, error) {
-	klog.V(6).Infof("Unpreparing claim '%s', previously prepared devices from checkpoint: %v", claimUID, devices.GetDeviceNames())
+func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, pc *PreparedClaim, checkpoint *Checkpoint) (bool, error) {
+	klog.V(6).Infof("Unpreparing claim '%s', previously prepared devices from checkpoint: %v", claimUID, pc.PreparedDevices.GetDeviceNames())
 	var taintRemoved bool
-	for _, group := range devices {
+	for _, group := range pc.PreparedDevices {
 		// Unconfigure the vfio-pci devices.
 		if featuregates.Enabled(featuregates.PassthroughSupport) && s.nvdevlib.IsVfioEnabled() {
 			err := s.unprepareVfioDevices(ctx, group.Devices.VfioDevices())
@@ -1403,15 +1403,25 @@ func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, dev
 		}
 		// Reset when time-slicing was applied at prepare (true), or when the
 		// checkpoint predates timeSliceApplied (nil — legacy implicit time-slicing).
+		// Claims prepared without time-slicing also leave the field nil, because
+		// writing false would break the V2 checksum of releases that predate it.
 		if featuregates.Enabled(featuregates.TimeSlicingSettings) &&
 			ptr.Deref(group.ConfigState.TimeSliceApplied, true) {
 			var gpuUUIDsToReset []string
-			for _, gpuUUID := range group.Devices.GpuUUIDs() {
-				if isConsumableSharesEnabled(s.config) && isGpuUUIDInUseByOtherClaims(checkpoint, claimUID, gpuUUID) {
-					klog.V(4).Infof("Unprepare: GPU %s still in use by other claims, skipping time-slice reset", gpuUUID)
-				} else {
-					gpuUUIDsToReset = append(gpuUUIDsToReset, gpuUUID)
+			for _, device := range group.Devices.Gpus() {
+				gpuUUID := device.Gpu.Info.UUID
+				// Admin access cannot carry a config, so it never changed the GPU.
+				if preparedClaimDeviceHasAdminAccess(pc, device.Gpu.Device.DeviceName) {
+					klog.V(4).Infof("Unprepare: GPU %s held with admin access, skipping time-slice reset", gpuUUID)
+					continue
 				}
+				// Without consumable shares a GPU is still shared when another
+				// claim holds it alongside an admin-access claim.
+				if isGpuUUIDInUseByOtherClaims(checkpoint, claimUID, gpuUUID) {
+					klog.V(4).Infof("Unprepare: GPU %s still in use by other claims, skipping time-slice reset", gpuUUID)
+					continue
+				}
+				gpuUUIDsToReset = append(gpuUUIDsToReset, gpuUUID)
 			}
 			if len(gpuUUIDsToReset) > 0 {
 				defaultInterval := configapi.DefaultTimeSlice
