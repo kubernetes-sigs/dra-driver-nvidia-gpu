@@ -388,18 +388,11 @@ func (cdi *CDIHandler) CreateClaimSpecFile(claimUID string, preparedDevices Prep
 					}
 				}
 
-				// vGPU partitions have no opaque config; their group carries the
-				// base container edits for VM consumers. Same rule as VFIO:
-				// replace the nvidia userspace-library common edits.
-				isVgpuDevice := dev.Type() == VgpuDeviceType
-				if isVgpuDevice {
-					commonEdits = group.ConfigState.containerEdits
-				}
-
-				// Only non-vfio and non-vgpu devices require the group config
-				// state to be applied to the device cdi spec (for vfio/vgpu the
-				// group's edits replaced the common edits instead, above).
-				if !isVfioDeviceConfigType && !isVgpuDevice {
+				// vGPU base edits must stay device-local: vendor-VFIO devices
+				// otherwise have empty edits and fail CDI validation, and mixed
+				// GPU/vGPU claims must retain their common NVIDIA edits.
+				// Only full-GPU VFIO configs replace the common edits above.
+				if !isVfioDeviceConfigType {
 					deviceEdits := &cdiapi.ContainerEdits{
 						ContainerEdits: &dspec.ContainerEdits,
 					}

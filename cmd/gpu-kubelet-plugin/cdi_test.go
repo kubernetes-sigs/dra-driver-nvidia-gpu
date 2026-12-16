@@ -367,6 +367,92 @@ func TestCreateClaimSpecFileMergesClaimContainerEdits(t *testing.T) {
 	require.Len(t, edits.DeviceNodes, 3)
 }
 
+func TestCreateClaimSpecFileVgpuDeviceEdits(t *testing.T) {
+	for name, tc := range map[string]struct {
+		framework string
+		mixed     bool
+	}{
+		"vendor VFIO":         {framework: vgpuFrameworkVf},
+		"mdev":                {framework: vgpuFrameworkMdev},
+		"GPU and vendor VFIO": {framework: vgpuFrameworkVf, mixed: true},
+		"GPU and mdev":        {framework: vgpuFrameworkMdev, mixed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			mdevDir := sysfsMdevDeviceDir(root, "test-mdev")
+			groupDir := filepath.Join(root, "iommu_groups", "7")
+			if tc.framework == vgpuFrameworkMdev {
+				require.NoError(t, os.MkdirAll(mdevDir, 0755))
+				require.NoError(t, os.MkdirAll(groupDir, 0755))
+				require.NoError(t, os.Symlink(groupDir, filepath.Join(mdevDir, "iommu_group")))
+			}
+			fake := &fakeNVCDI{
+				getCommonEdits: func() (*cdiapi.ContainerEdits, error) {
+					return containerEdits("/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools"), nil
+				},
+				getDeviceSpecs: func(...string) ([]cdispec.Device, error) {
+					return deviceSpecs("/dev/nvidia0"), nil
+				},
+			}
+			handler := &CDIHandler{
+				nvcdiClaim: fake, specCache: utilcache.NewExpiring(), cdiRoot: root,
+				vgpucdi: NewVgpuCDIHandler(&deviceLib{sysfsRoot: root}),
+			}
+			prepared := PreparedDevices{{
+				ConfigState: DeviceConfigState{containerEdits: vgpuCommonEdits()},
+				Devices: PreparedDeviceList{{Vgpu: &PreparedVgpuDevice{
+					Concrete: &VgpuConcrete{Framework: tc.framework, MdevUUID: "test-mdev"},
+					Device:   &CheckpointedDevice{DeviceName: "vgpu-gpu-1-4c-0"},
+				}}},
+			}}
+			if tc.mixed {
+				prepared = append(prepared, &PreparedDeviceGroup{Devices: PreparedDeviceList{{Gpu: &PreparedGpu{
+					Info:   &GpuLiveTuple{UUID: "GPU-0", Minor: ptr.To(0)},
+					Device: &CheckpointedDevice{DeviceName: "gpu-0"},
+				}}}})
+			}
+			require.NoError(t, handler.CreateClaimSpecFile("claim", prepared, nil))
+			fileName := cdiapi.GenerateTransientSpecName(cdiVendor, cdiClaimClass, "claim") + ".yaml"
+			// ReadSpec validates the serialized spec, including nonempty
+			// edits for every device even when common edits are present.
+			spec, err := cdiapi.ReadSpec(filepath.Join(root, fileName), 0)
+			require.NoError(t, err)
+			require.NotContains(t, spec.ContainerEdits.Env, "NVIDIA_VISIBLE_DEVICES=void")
+			devices := map[string]cdispec.ContainerEdits{}
+			for _, device := range spec.Devices {
+				devices[device.Name] = device.ContainerEdits
+			}
+			require.Contains(t, devices, "claim-vgpu-gpu-1-4c-0")
+			vgpuEdits := devices["claim-vgpu-gpu-1-4c-0"]
+			require.Contains(t, vgpuEdits.Env, "NVIDIA_VISIBLE_DEVICES=void")
+			var paths []string
+			for _, node := range vgpuEdits.DeviceNodes {
+				paths = append(paths, node.Path)
+			}
+			require.Contains(t, paths, "/dev/vfio/vfio")
+			if tc.framework == vgpuFrameworkMdev {
+				require.ElementsMatch(t, []string{"/dev/vfio/vfio", "/dev/vfio/7"}, paths)
+			} else {
+				require.Equal(t, []string{"/dev/vfio/vfio"}, paths)
+			}
+			if tc.mixed {
+				require.Len(t, spec.Devices, 2)
+				var commonPaths []string
+				for _, node := range spec.ContainerEdits.DeviceNodes {
+					commonPaths = append(commonPaths, node.Path)
+				}
+				require.ElementsMatch(t, []string{"/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools"}, commonPaths)
+				require.Contains(t, devices, "claim-gpu-0")
+				require.Empty(t, devices["claim-gpu-0"].Env)
+			} else {
+				require.Len(t, spec.Devices, 1)
+				require.Empty(t, spec.ContainerEdits.DeviceNodes)
+				require.Zero(t, fake.commonEditCalls)
+			}
+		})
+	}
+}
+
 func TestCreateClaimSpecFileRejectsMissingGpuDeviceMinor(t *testing.T) {
 	fake := &fakeNVCDI{
 		getCommonEdits: func() (*cdiapi.ContainerEdits, error) {

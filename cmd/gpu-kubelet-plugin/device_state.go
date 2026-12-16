@@ -1257,9 +1257,9 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 			return nil, fmt.Errorf("claim %s allocates vGPU devices but feature gate %s is disabled", ResourceClaimToString(claim), featuregates.VGPUSupport)
 		}
 		// The group exists only to carry the base container edits for
-		// VM-consumed vGPU devices, which replace the nvidia
-		// userspace-library common edits in CreateClaimSpecFile (the same
-		// role the VFIO config's edits play there).
+		// VM-consumed vGPU devices. CreateClaimSpecFile applies these edits
+		// to each vGPU device while preserving common NVIDIA edits needed
+		// by any full-GPU or MIG devices in the same claim.
 		groups = append(groups, deviceGroup{
 			configState: &DeviceConfigState{containerEdits: vgpuCommonEdits()},
 			results:     vgpuResults,
