@@ -52,8 +52,7 @@ type VgpuConcrete struct {
 	VFPCIBusID string `json:"vfPCIBusID,omitempty"`
 }
 
-// id returns the stable host-level identifier of the concrete device, used
-// for ownership marker file names.
+// id returns the concrete device's host-level identifier for logs and errors.
 func (c *VgpuConcrete) id() string {
 	if c.Framework == vgpuFrameworkVf {
 		return c.VFPCIBusID

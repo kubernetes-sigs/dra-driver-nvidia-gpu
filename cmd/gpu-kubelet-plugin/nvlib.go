@@ -61,7 +61,6 @@ type deviceLib struct {
 	vfioEnabled       bool
 	gpuInfosByUUID    map[string]*GpuInfo
 	gpuUUIDbyPCIBusID map[PCIBusID]string
-	devhandleByUUID   map[string]nvml.Device
 
 	// vgpuPolicy selects profiles across GPUs on the node, limited to
 	// profiles each GPU supports. An empty policy advertises no partitions.
@@ -121,7 +120,6 @@ func newDeviceLib(driver *root.Driver, hostRoot string, policy *vgpuprofiles.Pol
 		nvpasst:           nvpassthrough,
 		gpuInfosByUUID:    make(map[string]*GpuInfo),
 		gpuUUIDbyPCIBusID: make(map[PCIBusID]string),
-		devhandleByUUID:   make(map[string]nvml.Device),
 		vgpuPolicy:        policy,
 		vgpuMdev:          newSysfsMdevStore(sysfsRoot),
 	}
