@@ -406,9 +406,6 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 	}
 
 	// TODO: Remove this once partitionable device support is introduced for vfio devices.
-	// With VGPUSupport the partitionable publish path replaces sibling
-	// removal: exclusivity between vfio/gpu and vgpu partitions is provided by
-	// the shared CounterSet (full consumption) plus compatibility groups.
 	if (featuregates.Enabled(featuregates.PassthroughSupport) && s.nvdevlib.IsVfioEnabled()) && !featuregates.Enabled(featuregates.VGPUSupport) {
 		for _, device := range preparedDevices.GetDevices() {
 			allocatableDevice := s.perGPUAllocatable.GetAllocatableDevice(device.DeviceName)
