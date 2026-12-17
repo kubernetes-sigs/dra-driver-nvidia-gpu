@@ -2334,3 +2334,62 @@ func TestCompletedUnprepareRediscoversVfioAfterNativeCleanup(t *testing.T) {
 		})
 	}
 }
+
+func TestPrepareDevicesRejectsMixedVfioAndNonVfioClaims(t *testing.T) {
+	previous := featuregates.ToMap()
+	require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{
+		string(featuregates.PassthroughSupport): true,
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, featuregates.FeatureGates().SetFromMap(previous))
+	})
+
+	gpu := &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000", index: 0, minor: 0, pciBusID: "0000:00:00.0"}}
+	vfio := &AllocatableDevice{Vfio: &VfioDeviceInfo{UUID: "GPU-0001", index: 1, PciBusID: "0000:00:01.0"}}
+	perGPU := &PerGPUAllocatableDevices{
+		allocatablesMap: map[PCIBusID]AllocatableDevices{
+			"0000:00:00.0": {"gpu-0": gpu},
+			"0000:00:01.0": {"vfio-1": vfio},
+		},
+	}
+
+	state := &DeviceState{
+		nvdevlib:          &deviceLib{vfioEnabled: true},
+		perGPUAllocatable: perGPU,
+	}
+
+	tests := []struct {
+		name    string
+		results []resourceapi.DeviceRequestAllocationResult
+	}{
+		{
+			name: "vfio_and_native_gpu",
+			results: []resourceapi.DeviceRequestAllocationResult{
+				{Driver: DriverName, Pool: "node-a", Device: "gpu-0", Request: "req-gpu"},
+				{Driver: DriverName, Pool: "node-a", Device: "vfio-1", Request: "req-vfio"},
+			},
+		},
+		{
+			name: "vfio_and_admin_device",
+			results: []resourceapi.DeviceRequestAllocationResult{
+				{Driver: DriverName, Pool: "node-a", Device: AdminDeviceName, Request: "req-admin"},
+				{Driver: DriverName, Pool: "node-a", Device: "vfio-1", Request: "req-vfio"},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			claim := &resourceapi.ResourceClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "mixed-claim", Namespace: "default", UID: "mixed-uid"},
+				Status: resourceapi.ResourceClaimStatus{
+					Allocation: &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{Results: tc.results},
+					},
+				},
+			}
+			_, err := state.prepareDevices(context.Background(), claim, &Checkpoint{})
+			require.ErrorContains(t, err, "mixes VFIO devices with non-VFIO devices")
+		})
+	}
+}

@@ -1184,6 +1184,9 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 		if vfioGroups > 1 {
 			return nil, fmt.Errorf("claim %s contains %d VFIO device groups, but at most one is supported per claim", ResourceClaimToString(claim), vfioGroups)
 		}
+		if vfioGroups == 1 && (len(configResultsMap) > 1 || len(getAdminDevices(string(claim.UID), claim.Status.Allocation)) > 0) {
+			return nil, fmt.Errorf("claim %s mixes VFIO devices with non-VFIO devices, which is not supported", ResourceClaimToString(claim))
+		}
 	}
 
 	if s.fabricManagerPartitioningEnabled() {
