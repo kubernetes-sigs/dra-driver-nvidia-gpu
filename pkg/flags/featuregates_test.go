@@ -149,7 +149,7 @@ func TestFeatureGateConfigSetFromMap(t *testing.T) {
 
 func TestDisableFeatureGatesUnsupportedByServer(t *testing.T) {
 	// TimeSlicingSettings is enabled by default and requires Kubernetes 1.32;
-	// DRAListTypeAttributes is disabled by default and requires 1.36.
+	// DRAListTypeAttributes is disabled by default and requires 1.38.
 	tests := map[string]struct {
 		gitVersion  string
 		set         map[string]bool

@@ -152,6 +152,11 @@ type featureSpec struct {
 	// defaultFeatureGateDependencies), otherwise disabling those leaves an
 	// invalid default combination behind.
 	minKubernetesVersion *version.Version
+	// kubernetesFeatureGates are the upstream Kubernetes feature gates this
+	// gate relies on. Before minKubernetesVersion, some of them are not Beta
+	// yet and must be enabled explicitly in the cluster, otherwise the API
+	// server drops the fields they guard.
+	kubernetesFeatureGates []string
 	// versionedSpecs is the gate's lifecycle, keyed by driver SemVer.
 	versionedSpecs featuregate.VersionedSpecs
 }
@@ -201,7 +206,8 @@ var defaultFeatureGates = map[featuregate.Feature]featureSpec{
 	},
 	// PassthroughSupport needs DRAPartitionableDevices (Beta in 1.36).
 	PassthroughSupport: {
-		minKubernetesVersion: version.MajorMinor(1, 36),
+		minKubernetesVersion:   version.MajorMinor(1, 36),
+		kubernetesFeatureGates: []string{"DRAPartitionableDevices"},
 		versionedSpecs: featuregate.VersionedSpecs{
 			{
 				Default:    false,
@@ -214,7 +220,8 @@ var defaultFeatureGates = map[featuregate.Feature]featureSpec{
 	// devices that no prepared claim uses, which breaks static MIG setups.
 	// It needs DRAPartitionableDevices (Beta in 1.36).
 	DynamicMIG: {
-		minKubernetesVersion: version.MajorMinor(1, 36),
+		minKubernetesVersion:   version.MajorMinor(1, 36),
+		kubernetesFeatureGates: []string{"DRAPartitionableDevices"},
 		versionedSpecs: featuregate.VersionedSpecs{
 			{
 				Default:    false,
@@ -230,7 +237,8 @@ var defaultFeatureGates = map[featuregate.Feature]featureSpec{
 	},
 	// NVMLDeviceHealthCheck needs DRADeviceTaints (Beta in 1.36).
 	NVMLDeviceHealthCheck: {
-		minKubernetesVersion: version.MajorMinor(1, 36),
+		minKubernetesVersion:   version.MajorMinor(1, 36),
+		kubernetesFeatureGates: []string{"DRADeviceTaints"},
 		versionedSpecs: featuregate.VersionedSpecs{
 			{
 				Default:    false,
@@ -312,7 +320,8 @@ var defaultFeatureGates = map[featuregate.Feature]featureSpec{
 	// DRAListTypeAttributes needs the Kubernetes gate of the same name (Beta
 	// in 1.38).
 	DRAListTypeAttributes: {
-		minKubernetesVersion: version.MajorMinor(1, 38),
+		minKubernetesVersion:   version.MajorMinor(1, 38),
+		kubernetesFeatureGates: []string{"DRAListTypeAttributes"},
 		versionedSpecs: featuregate.VersionedSpecs{
 			{
 				Default:    false,
@@ -323,7 +332,8 @@ var defaultFeatureGates = map[featuregate.Feature]featureSpec{
 	},
 	// ConsumableShares needs DRAConsumableCapacity (Beta in 1.36).
 	ConsumableShares: {
-		minKubernetesVersion: version.MajorMinor(1, 36),
+		minKubernetesVersion:   version.MajorMinor(1, 36),
+		kubernetesFeatureGates: []string{"DRAConsumableCapacity"},
 		versionedSpecs: featuregate.VersionedSpecs{
 			{
 				Default:    false,
@@ -347,6 +357,12 @@ var defaultFeatureGates = map[featuregate.Feature]featureSpec{
 	// DRAResourceClaimDeviceStatus (Beta in 1.33).
 	ComputeDomainChannelReservations: {
 		minKubernetesVersion: version.MajorMinor(1, 36),
+		kubernetesFeatureGates: []string{
+			"DRAConsumableCapacity",
+			"DRADeviceBindingConditions",
+			"DRADeviceTaints",
+			"DRAResourceClaimDeviceStatus",
+		},
 		versionedSpecs: featuregate.VersionedSpecs{
 			{
 				Default:    false,
@@ -444,38 +460,49 @@ func MinKubernetesVersion(feature featuregate.Feature) *version.Version {
 	return defaultFeatureGates[feature].minKubernetesVersion
 }
 
+// KubernetesFeatureGates returns the upstream Kubernetes feature gates that a
+// project-specific feature gate relies on, or nil for any other gate.
+func KubernetesFeatureGates(feature featuregate.Feature) []string {
+	return slices.Clone(defaultFeatureGates[feature].kubernetesFeatureGates)
+}
+
 // DisableUnsupportedFeatureGates disables every project-specific feature gate
 // that is enabled by default and whose minimum Kubernetes version is newer
-// than serverVersion, and returns the disabled gates sorted by name. Gates the
-// user set explicitly, by name or through AllAlpha or AllBeta, are left as
-// they are.
-func DisableUnsupportedFeatureGates(serverVersion *version.Version) ([]featuregate.Feature, error) {
+// than serverVersion. Gates the user enabled explicitly, by name or through
+// AllAlpha or AllBeta, are left as they are, because the cluster may have
+// enabled the Kubernetes feature gates they rely on. It returns the disabled
+// gates and the explicitly enabled gates below their minimum, both sorted by
+// name.
+func DisableUnsupportedFeatureGates(serverVersion *version.Version) (disabled, kept []featuregate.Feature, err error) {
 	return disableUnsupportedFeatureGates(FeatureGates(), defaultFeatureGates, serverVersion)
 }
 
-func disableUnsupportedFeatureGates(fg featuregate.MutableVersionedFeatureGate, specs map[featuregate.Feature]featureSpec, serverVersion *version.Version) ([]featuregate.Feature, error) {
-	var unsupported []featuregate.Feature
+func disableUnsupportedFeatureGates(fg featuregate.MutableVersionedFeatureGate, specs map[featuregate.Feature]featureSpec, serverVersion *version.Version) ([]featuregate.Feature, []featuregate.Feature, error) {
+	var disabled, kept []featuregate.Feature
 	for feature, spec := range specs {
-		if userSet(fg, feature) || !fg.Enabled(feature) {
+		if !fg.Enabled(feature) || serverVersion.AtLeast(spec.minKubernetesVersion) {
 			continue
 		}
-		if !serverVersion.AtLeast(spec.minKubernetesVersion) {
-			unsupported = append(unsupported, feature)
+		if userSet(fg, feature) {
+			kept = append(kept, feature)
+		} else {
+			disabled = append(disabled, feature)
 		}
 	}
-	if len(unsupported) == 0 {
-		return nil, nil
+	slices.Sort(kept)
+	if len(disabled) == 0 {
+		return nil, kept, nil
 	}
-	slices.Sort(unsupported)
+	slices.Sort(disabled)
 
-	disabled := make(map[string]bool, len(unsupported))
-	for _, feature := range unsupported {
-		disabled[string(feature)] = false
+	states := make(map[string]bool, len(disabled))
+	for _, feature := range disabled {
+		states[string(feature)] = false
 	}
-	if err := fg.SetFromMap(disabled); err != nil {
-		return nil, fmt.Errorf("disable feature gates unsupported by Kubernetes %s: %w", serverVersion, err)
+	if err := fg.SetFromMap(states); err != nil {
+		return nil, nil, fmt.Errorf("disable feature gates unsupported by Kubernetes %s: %w", serverVersion, err)
 	}
-	return unsupported, nil
+	return disabled, kept, nil
 }
 
 // userSet reports whether the user set feature by name, or set AllAlpha or

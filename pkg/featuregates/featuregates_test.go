@@ -122,6 +122,7 @@ func TestDefaultFeatureGates(t *testing.T) {
 			require.NotEmpty(t, spec.versionedSpecs, "Feature %s should have at least one spec", feature)
 			require.NotNil(t, spec.minKubernetesVersion, "Feature %s should have a minimum Kubernetes version", feature)
 			require.Equal(t, spec.minKubernetesVersion, MinKubernetesVersion(feature))
+			require.Equal(t, spec.kubernetesFeatureGates, KubernetesFeatureGates(feature))
 
 			// Check that each spec has valid PreRelease stage
 			for i, versionedSpec := range spec.versionedSpecs {
@@ -644,6 +645,7 @@ func TestDisableUnsupportedFeatureGates(t *testing.T) {
 		serverVersion string
 		set           map[featuregate.Feature]bool
 		wantDisabled  []featuregate.Feature
+		wantKept      []featuregate.Feature
 		wantEnabled   map[featuregate.Feature]bool
 	}{
 		"default-enabled gate below its minimum is disabled": {
@@ -667,23 +669,37 @@ func TestDisableUnsupportedFeatureGates(t *testing.T) {
 		"explicitly enabled default-enabled gate is left alone": {
 			serverVersion: "v1.33.4",
 			set:           map[featuregate.Feature]bool{defaultOnFeature: true},
+			wantKept:      []featuregate.Feature{defaultOnFeature},
 			wantEnabled:   map[featuregate.Feature]bool{defaultOnFeature: true},
 		},
 		"explicitly enabled default-disabled gate is left alone": {
 			serverVersion: "v1.33.4",
 			set:           map[featuregate.Feature]bool{defaultOffFeature: true},
 			wantDisabled:  []featuregate.Feature{defaultOnFeature},
+			wantKept:      []featuregate.Feature{defaultOffFeature},
 			wantEnabled:   map[featuregate.Feature]bool{defaultOnFeature: false, defaultOffFeature: true},
+		},
+		"explicitly enabled gate at its minimum is not reported": {
+			serverVersion: "v1.34.0",
+			set:           map[featuregate.Feature]bool{defaultOffFeature: true},
+			wantEnabled:   map[featuregate.Feature]bool{defaultOnFeature: true, defaultOffFeature: true},
+		},
+		"explicitly disabled gate is not reported": {
+			serverVersion: "v1.33.4",
+			set:           map[featuregate.Feature]bool{defaultOnFeature: false},
+			wantEnabled:   map[featuregate.Feature]bool{defaultOnFeature: false},
 		},
 		"Beta gates enabled through AllBeta are left alone": {
 			serverVersion: "v1.33.4",
 			set:           map[featuregate.Feature]bool{allBetaGate: true},
+			wantKept:      []featuregate.Feature{defaultOffBetaFeature, defaultOnFeature},
 			wantEnabled:   map[featuregate.Feature]bool{defaultOnFeature: true, defaultOffBetaFeature: true, defaultOffFeature: false},
 		},
 		"Alpha gates enabled through AllAlpha are left alone": {
 			serverVersion: "v1.33.4",
 			set:           map[featuregate.Feature]bool{allAlphaGate: true},
 			wantDisabled:  []featuregate.Feature{defaultOnFeature},
+			wantKept:      []featuregate.Feature{defaultOffFeature},
 			wantEnabled:   map[featuregate.Feature]bool{defaultOnFeature: false, defaultOffFeature: true, defaultOffBetaFeature: false},
 		},
 	}
@@ -702,9 +718,10 @@ func TestDisableUnsupportedFeatureGates(t *testing.T) {
 			}
 			require.NoError(t, fg.SetFromMap(set))
 
-			disabled, err := disableUnsupportedFeatureGates(fg, specs, utilversion.MustParseGeneric(tc.serverVersion))
+			disabled, kept, err := disableUnsupportedFeatureGates(fg, specs, utilversion.MustParseGeneric(tc.serverVersion))
 			require.NoError(t, err)
 			require.Equal(t, tc.wantDisabled, disabled)
+			require.Equal(t, tc.wantKept, kept)
 			for feature, want := range tc.wantEnabled {
 				require.Equal(t, want, fg.Enabled(feature), "feature %s", feature)
 			}
@@ -722,7 +739,7 @@ func TestDisableUnsupportedFeatureGatesKeepsDefaultsValid(t *testing.T) {
 			featureGates = newFeatureGates(TestVersion)
 			defer func() { featureGates = oldGates }()
 
-			_, err := DisableUnsupportedFeatureGates(utilversion.MustParseGeneric(serverVersion))
+			_, _, err := DisableUnsupportedFeatureGates(utilversion.MustParseGeneric(serverVersion))
 			require.NoError(t, err)
 			require.NoError(t, ValidateFeatureGates())
 		})

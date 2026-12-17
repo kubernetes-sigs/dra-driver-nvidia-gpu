@@ -59,8 +59,9 @@ func (f *FeatureGateConfig) Flags() []cli.Flag {
 
 // DisableFeatureGatesUnsupportedByServer disables the default-enabled feature
 // gates that require a newer Kubernetes release than the API server runs.
-// Gates the user set explicitly, by name or through AllAlpha or AllBeta, are
-// left as they are.
+// Gates the user enabled explicitly, by name or through AllAlpha or AllBeta,
+// are left as they are, with a warning naming the Kubernetes feature gates
+// the cluster must enable for them.
 func DisableFeatureGatesUnsupportedByServer(client discovery.ServerVersionInterface) error {
 	info, err := client.ServerVersion()
 	if err != nil {
@@ -71,13 +72,23 @@ func DisableFeatureGatesUnsupportedByServer(client discovery.ServerVersionInterf
 		return fmt.Errorf("parse Kubernetes server version %q: %w", info.GitVersion, err)
 	}
 
-	disabled, err := featuregates.DisableUnsupportedFeatureGates(serverVersion)
+	disabled, kept, err := featuregates.DisableUnsupportedFeatureGates(serverVersion)
 	if err != nil {
 		return err
 	}
 	for _, feature := range disabled {
 		klog.Warningf("Disabled default-enabled feature gate %s: it requires Kubernetes %s or later, but the API server runs %s; set %s=true explicitly to keep it enabled",
 			feature, featuregates.MinKubernetesVersion(feature), info.GitVersion, feature)
+	}
+	for _, feature := range kept {
+		kubernetesGates := featuregates.KubernetesFeatureGates(feature)
+		if len(kubernetesGates) == 0 {
+			klog.Warningf("Feature gate %s is enabled explicitly, but it requires Kubernetes %s or later and the API server runs %s",
+				feature, featuregates.MinKubernetesVersion(feature), info.GitVersion)
+			continue
+		}
+		klog.Warningf("Feature gate %s is enabled explicitly, but it requires Kubernetes %s or later and the API server runs %s; the cluster must enable the Kubernetes feature gates %s, otherwise the API server drops the fields they guard",
+			feature, featuregates.MinKubernetesVersion(feature), info.GitVersion, strings.Join(kubernetesGates, ", "))
 	}
 	klog.Infof("Feature gates after checking Kubernetes %s: %#v", info.GitVersion, featuregates.ToMap())
 	return nil
