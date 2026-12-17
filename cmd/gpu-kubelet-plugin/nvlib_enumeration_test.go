@@ -261,7 +261,7 @@ func TestHostVgpuResourceSlices(t *testing.T) {
 				require.NoError(t, err)
 				d := &driver{useSplitResourceSlices: split, state: state}
 				pool := d.GenerateDriverResources(context.Background(), "node-a").Pools["node-a"]
-				wantSlices := 2
+				wantSlices := 3
 				if split {
 					wantSlices++
 				}
@@ -285,6 +285,9 @@ func TestHostVgpuResourceSlices(t *testing.T) {
 					deviceType := *device.Attributes["type"].StringValue
 					counts[deviceType]++
 					switch deviceType {
+					case AdminDeviceType:
+						require.Equal(t, AdminDeviceName, device.Name)
+						require.Empty(t, device.ConsumesCounters)
 					case GpuDeviceType:
 						require.True(t, tc.mixed)
 						require.Equal(t, "gpu-1", device.Name)
@@ -310,6 +313,7 @@ func TestHostVgpuResourceSlices(t *testing.T) {
 						}
 					}
 				}
+				require.Equal(t, 1, counts[AdminDeviceType])
 				if tc.mixed {
 					require.Equal(t, 10, counts[VgpuDeviceType])
 					require.Equal(t, 1, counts[GpuDeviceType])

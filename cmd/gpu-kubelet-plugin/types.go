@@ -39,7 +39,7 @@ const (
 	UnknownDeviceType    = "unknown"
 	// Abstract NVIDIA vGPU partition of a physical GPU,
 	// managed by us (VGPUSupport).
-	VgpuDeviceType    = "vgpu"
+	VgpuDeviceType = "vgpu"
 )
 
 type UUIDProvider interface {

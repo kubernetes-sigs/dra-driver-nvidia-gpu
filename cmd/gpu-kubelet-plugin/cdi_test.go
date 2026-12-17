@@ -411,7 +411,7 @@ func TestCreateClaimSpecFileVgpuDeviceEdits(t *testing.T) {
 					Device: &CheckpointedDevice{DeviceName: "gpu-0"},
 				}}}})
 			}
-			require.NoError(t, handler.CreateClaimSpecFile("claim", prepared, nil))
+			require.NoError(t, handler.CreateClaimSpecFile("claim", prepared, nil, nil))
 			fileName := cdiapi.GenerateTransientSpecName(cdiVendor, cdiClaimClass, "claim") + ".yaml"
 			// ReadSpec validates the serialized spec, including nonempty
 			// edits for every device even when common edits are present.

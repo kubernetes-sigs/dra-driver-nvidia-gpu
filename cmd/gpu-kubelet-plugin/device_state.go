@@ -2516,7 +2516,7 @@ func (s *DeviceState) getVgpuResults(allocation *resourceapi.AllocationResult) (
 
 	var results []*resourceapi.DeviceRequestAllocationResult
 	for _, result := range allocation.Devices.Results {
-		if result.Driver != DriverName {
+		if result.Driver != DriverName || result.Device == AdminDeviceName {
 			continue
 		}
 		device := s.perGPUAllocatable.GetAllocatableDevice(result.Device)
