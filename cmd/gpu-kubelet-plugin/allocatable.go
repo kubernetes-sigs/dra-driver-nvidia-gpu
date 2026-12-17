@@ -47,6 +47,7 @@ type PerGPUAllocatableDevices struct {
 }
 
 // AllocatableDevice represents an individual device that can be allocated.
+// Use pointer receivers to avoid copying the device during taint updates.
 type AllocatableDevice struct {
 	Gpu        *GpuInfo
 	MigDynamic *MigSpec
@@ -57,9 +58,13 @@ type AllocatableDevice struct {
 	// as part of the device's ResourceSlice entry so the scheduler and
 	// kubelet honour them per KEP-5055.
 	taints []resourceapi.DeviceTaint
+	// parentXID holds the first fatal XID from the whole GPU. Keep it
+	// separate so clearing an instance-local XID during Dynamic MIG
+	// teardown does not clear the parent fault.
+	parentXID *resourceapi.DeviceTaint
 }
 
-func (d AllocatableDevice) Type() string {
+func (d *AllocatableDevice) Type() string {
 	if d.Gpu != nil {
 		return GpuDeviceType
 	}
@@ -75,7 +80,7 @@ func (d AllocatableDevice) Type() string {
 	return UnknownDeviceType
 }
 
-func (d AllocatableDevice) IsStaticOrDynMigDevice() bool {
+func (d *AllocatableDevice) IsStaticOrDynMigDevice() bool {
 	switch d.Type() {
 	case MigStaticDeviceType, MigDynamicDeviceType:
 		return true
@@ -124,7 +129,7 @@ func (d *AllocatableDevice) GetDevice(config *Config) resourceapi.Device {
 // allocatable devices are abstract devices that do not have a UUID before
 // actualization -- hence, the idea of `AllocatableDevices` implementing
 // UUIDProvider is brittle.
-func (d AllocatableDevice) UUID() string {
+func (d *AllocatableDevice) UUID() string {
 	if d.Gpu != nil {
 		return d.Gpu.UUID
 	}
@@ -309,6 +314,36 @@ func (d *PerGPUAllocatableDevices) GetAllDevices(pciBusIDs ...string) Allocatabl
 	return all
 }
 
+// gpuPCIBusIDByUUID finds the PCI address of a physical GPU from its full-GPU
+// entry or its MIG devices. VFIO entries alone do not identify an NVIDIA device
+// in the live inventory.
+func (d *PerGPUAllocatableDevices) gpuPCIBusIDByUUID(uuid string) (PCIBusID, bool) {
+	if uuid == "" {
+		return "", false
+	}
+	d.Lock()
+	defer d.Unlock()
+	for pciBusID, devices := range d.allocatablesMap {
+		for _, device := range devices {
+			var parentUUID string
+			switch device.Type() {
+			case GpuDeviceType:
+				parentUUID = device.Gpu.UUID
+			case MigStaticDeviceType:
+				parentUUID = device.MigStatic.ParentUUID
+			case MigDynamicDeviceType:
+				if device.MigDynamic.Parent != nil {
+					parentUUID = device.MigDynamic.Parent.UUID
+				}
+			}
+			if parentUUID == uuid {
+				return pciBusID, true
+			}
+		}
+	}
+	return "", false
+}
+
 func (d *PerGPUAllocatableDevices) GetPCIBusIDs() []string {
 	d.Lock()
 	defer d.Unlock()
@@ -321,7 +356,43 @@ func (d *PerGPUAllocatableDevices) GetPCIBusIDs() []string {
 // Taints returns a copy of the device's taints to prevent data races
 // when being read concurrently by the ResourceSlice builder.
 func (d *AllocatableDevice) Taints() []resourceapi.DeviceTaint {
-	return slices.Clone(d.taints)
+	taints := slices.Clone(d.taints)
+	if d.parentXID == nil {
+		return taints
+	}
+	for i, taint := range taints {
+		if taint.Key == TaintKeyXID {
+			// Preserve the first NoSchedule XID until the fault that set
+			// it is cleared. Expose only one taint for the XID key.
+			if taint.Effect != resourceapi.DeviceTaintEffectNoSchedule {
+				taints[i] = *d.parentXID
+			}
+			return taints
+		}
+	}
+	return append(taints, *d.parentXID)
+}
+
+func (d *AllocatableDevice) addParentXID(taint *resourceapi.DeviceTaint) bool {
+	// Each fatal whole-GPU XID targets every advertised native device on
+	// that physical GPU, including MIG devices. As in AddOrUpdateTaint,
+	// keep the first NoSchedule taint for the key. For example, if the
+	// first parent fault publishes gpu.nvidia.com/xid=63 with NoSchedule,
+	// a later fatal parent XID 48 has the same key. The taint stays at 63,
+	// so a claim that tolerates 63 doesn't see a separate taint for 48.
+	//
+	// Later events are still processed, but this taint is not a fault history.
+	// TODO: Revisit whether later fatal XIDs should be reported for diagnosis
+	// or affect scheduling. Keep the NoSchedule fault until recovery.
+	if d.parentXID != nil {
+		return false
+	}
+	// Keep the parent fault even if the device already has a NoSchedule XID.
+	// In that case the exposed taint hasn't changed, so no republish is needed.
+	d.parentXID = taint.DeepCopy()
+	return !slices.ContainsFunc(d.taints, func(taint resourceapi.DeviceTaint) bool {
+		return taint.Key == TaintKeyXID && taint.Effect == resourceapi.DeviceTaintEffectNoSchedule
+	})
 }
 
 // AddOrUpdateTaint adds a new taint or updates an existing one with the same
@@ -329,6 +400,9 @@ func (d *AllocatableDevice) Taints() []resourceapi.DeviceTaint {
 // recovery removes them.
 // Returns true if the taint set was modified.
 func (d *AllocatableDevice) AddOrUpdateTaint(taint *resourceapi.DeviceTaint) bool {
+	if taint.Key == TaintKeyXID && d.parentXID != nil {
+		return false
+	}
 	for i, existing := range d.taints {
 		if existing.Key == taint.Key {
 			// 1. If nothing actually changed, exit early to avoid API calls

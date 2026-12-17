@@ -342,10 +342,6 @@ func ValidateFeatureGates() error {
 		}
 	}
 
-	if Enabled(PassthroughSupport) && Enabled(NVMLDeviceHealthCheck) {
-		return fmt.Errorf("feature gate %s is currently mutually exclusive with %s", PassthroughSupport, NVMLDeviceHealthCheck)
-	}
-
 	return nil
 }
 

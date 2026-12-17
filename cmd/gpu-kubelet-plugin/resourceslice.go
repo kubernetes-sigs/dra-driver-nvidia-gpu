@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flock"
 )
 
+// The caller must hold the taints read lock while building a slice.
 func (s *DeviceState) generateSliceForGPU(checkpointedSlices map[string]resourceslice.Slice, pciBusID string) resourceslice.Slice {
 	var slice resourceslice.Slice
 	var gpuInfo *GpuInfo

@@ -39,6 +39,7 @@ import (
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
+	"k8s.io/dynamic-resource-allocation/resourceslice"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	cperrors "k8s.io/kubernetes/pkg/kubelet/checkpointmanager/errors"
@@ -71,12 +72,18 @@ type DeviceConfigState struct {
 	TimeSliceApplied   *bool `json:"timeSliceApplied,omitempty"`
 }
 
+type nvmlHealthMonitor interface {
+	Suspend() error
+	Resume()
+}
+
 type DeviceState struct {
 	sync.Mutex
 	cdi                      *CDIHandler
 	tsManager                *TimeSlicingManager
 	mpsManager               *MpsManager
 	vfioPciManager           *VfioPciManager
+	nvmlHealthMonitor        nvmlHealthMonitor
 	checkpointCleanupManager *CheckpointCleanupManager
 	config                   *Config
 
@@ -555,54 +562,12 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 			return false, fmt.Errorf("failed to unprepare partially prepared claim %s: %w", claimRef.String(), err)
 		}
 	case ClaimCheckpointStatePrepareCompleted:
-		taintRemoved, err = s.unprepareDevices(ctx, claimUID, &pc, checkpoint)
+		taintRemoved, err = s.unprepareDevices(ctx, claimRef, &pc, checkpoint)
 		if err != nil {
-			return false, fmt.Errorf("failed to unprepare devices for claim %s: %w", claimRef.String(), err)
+			return false, err
 		}
 	default:
 		return false, fmt.Errorf("unsupported ClaimCheckpointState: %v", pc.CheckpointState)
-	}
-
-	// TODO: Remove this once partitionable device support is introduced for vfio devices.
-	if featuregates.Enabled(featuregates.PassthroughSupport) && s.nvdevlib.IsVfioEnabled() {
-		for _, device := range pc.PreparedDevices.GetDevices() {
-			allocatableDevice := s.perGPUAllocatable.GetAllocatableDevice(device.DeviceName)
-			if allocatableDevice == nil {
-				klog.Warningf("allocatable not found for device: %v", device.DeviceName)
-				continue
-			}
-			// If consumable shares is enabled and this shared GPU/MIG device is still in use
-			// by other active container claims, do not re-advertise its sibling VFIO device yet.
-			if isConsumableSharesEnabled(s.config) {
-				var inUse bool
-				if allocatableDevice.Type() == GpuDeviceType && allocatableDevice.Gpu != nil {
-					inUse = isGpuUUIDInUseByOtherClaims(checkpoint, claimUID, allocatableDevice.Gpu.UUID)
-				} else if allocatableDevice.IsStaticOrDynMigDevice() {
-					var migUUID string
-					if preparedMig := s.getPreparedMigDevice(checkpoint, device.DeviceName); preparedMig != nil && preparedMig.Concrete != nil {
-						migUUID = preparedMig.Concrete.MigUUID
-					}
-					inUse = isMigDeviceInUseByOtherClaims(checkpoint, claimUID, migUUID, device.DeviceName)
-				}
-				if inUse {
-					klog.V(4).Infof("Unprepare: device %s still in use by other claims, skipping sibling rediscovery", device.DeviceName)
-					continue
-				}
-			}
-			// Rediscover all sibling devices on the parent GPU of the unprepared device.
-			// When vfio type is unprepared, gpu type should be advertised and vice versa.
-			// For a VFIO device this also repopulates its parent GpuInfo (now
-			// back on the nvidia driver) with fresh Fabric Manager info.
-			err := s.discoverSiblingAllocatables(allocatableDevice)
-			if err != nil {
-				return false, fmt.Errorf("error discovering sibling allocatables: %w", err)
-			}
-		}
-	}
-	if s.fabricManagerPartitioningEnabled() {
-		if err := s.deactivateFabricPartition(claimUID, &pc, checkpoint); err != nil {
-			return false, fmt.Errorf("error deactivating fabric partition: %w", err)
-		}
 	}
 
 	// TODOMIG: we delete per-claim CDI spec files here in the happy path. In
@@ -827,23 +792,28 @@ func (s *DeviceState) rollbackPartiallyPreparedVFIODevices(ctx context.Context, 
 	}
 
 	var pciBusIDs []string
-	for _, device := range vfioDevices {
-		if device.Type() != VfioDeviceType {
-			continue
-		}
+	if err := s.withNVMLHealthSuspended(func() error {
+		for _, device := range vfioDevices {
+			if device.Type() != VfioDeviceType {
+				continue
+			}
 
-		info := device.Vfio
-		pciBusIDs = append(pciBusIDs, info.PciBusID)
-		// Unconfigure() is idempotent and is expected to revert any
-		// changes from the past Configure() call.
-		if err := s.vfioPciManager.Unconfigure(ctx, info); err != nil {
-			return fmt.Errorf("error unconfiguring vfio device %q: %w", info.CanonicalName(), err)
+			info := device.Vfio
+			pciBusIDs = append(pciBusIDs, info.PciBusID)
+			// Unconfigure() is idempotent and is expected to revert any
+			// changes from the past Configure() call.
+			if err := s.vfioPciManager.Unconfigure(ctx, info); err != nil {
+				return fmt.Errorf("error unconfiguring vfio device %q: %w", info.CanonicalName(), err)
+			}
+			// Rediscover all siblings of the VFIO device now that the GPU
+			// is back on the nvidia driver.
+			if err := s.discoverSiblingAllocatables(device); err != nil {
+				return fmt.Errorf("error discovering sibling allocatables for vfio device %q: %w", info.CanonicalName(), err)
+			}
 		}
-		// Rediscover all siblings of the VFIO device now that the GPU
-		// is back on the nvidia driver.
-		if err := s.discoverSiblingAllocatables(device); err != nil {
-			return fmt.Errorf("error discovering sibling allocatables for vfio device %q: %w", info.CanonicalName(), err)
-		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	// The GPU entries in the slice checkpoint is added while the claim is still in
 	// the PrepareStarted state. This operation is idempotent, so we can safely
@@ -1360,16 +1330,66 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 	return preparedDevices, nil
 }
 
-func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, pc *PreparedClaim, checkpoint *Checkpoint) (bool, error) {
-	klog.V(6).Infof("Unpreparing claim '%s', previously prepared devices from checkpoint: %v", claimUID, pc.PreparedDevices.GetDeviceNames())
+func (s *DeviceState) unprepareDevices(ctx context.Context, claimRef kubeletplugin.NamespacedObject, pc *PreparedClaim, checkpoint *Checkpoint) (bool, error) {
+	claimUID := string(claimRef.UID)
+	devices := pc.PreparedDevices
+	klog.V(6).Infof("Unpreparing claim '%s', previously prepared devices from checkpoint: %v", claimUID, devices.GetDeviceNames())
+	vfioGroup := -1
+	if s.nvmlHealthMonitor != nil && featuregates.Enabled(featuregates.PassthroughSupport) && s.nvdevlib.IsVfioEnabled() {
+		vfioGroup = slices.IndexFunc(devices, func(group *PreparedDeviceGroup) bool {
+			return len(group.Devices.VfioDevices()) > 0
+		})
+	}
+	if vfioGroup < 0 {
+		// Without a pause, process all groups in the first pass.
+		vfioGroup = len(devices)
+	}
+
+	// Prepare allows one VFIO group, but a native group can come before it.
+	// Keep monitoring those earlier GPUs until teardown reaches the switch.
+	taintRemoved, err := s.unprepareDeviceGroups(ctx, claimUID, pc, devices[:vfioGroup], checkpoint)
+	if err == nil && vfioGroup < len(devices) {
+		// Keep monitoring paused through rediscovery without moving it ahead
+		// of cleanup of the remaining groups.
+		var removedWhilePaused bool
+		var cleanupErr error
+		err = s.withNVMLHealthSuspended(func() error {
+			removedWhilePaused, cleanupErr = s.unprepareDeviceGroups(ctx, claimUID, pc, devices[vfioGroup:], checkpoint)
+			return cleanupErr
+		})
+		if err != nil && cleanupErr == nil {
+			err = fmt.Errorf("error unpreparing VFIO devices: %w", err)
+		}
+		taintRemoved = taintRemoved || removedWhilePaused
+	}
+	if err != nil {
+		// Preserve the existing error format: add claim context to device
+		// cleanup errors, but not to Fabric Manager errors.
+		return false, fmt.Errorf("failed to unprepare devices for claim %s: %w", claimRef.String(), err)
+	}
+
+	// VFIO rediscovery has finished and monitoring can resume. The
+	// partial rollback path already releases its own FM partition.
+	if s.fabricManagerPartitioningEnabled() {
+		if err := s.deactivateFabricPartition(claimUID, pc, checkpoint); err != nil {
+			return false, fmt.Errorf("error deactivating fabric partition: %w", err)
+		}
+	}
+	return taintRemoved, nil
+}
+
+func (s *DeviceState) unprepareDeviceGroups(ctx context.Context, claimUID string, pc *PreparedClaim, devices PreparedDevices, checkpoint *Checkpoint) (bool, error) {
 	var taintRemoved bool
-	for _, group := range pc.PreparedDevices {
+	var returnedVfioDevices PreparedDeviceList
+	for _, group := range devices {
 		// Unconfigure the vfio-pci devices.
 		if featuregates.Enabled(featuregates.PassthroughSupport) && s.nvdevlib.IsVfioEnabled() {
-			err := s.unprepareVfioDevices(ctx, group.Devices.VfioDevices())
+			vfioDevices := group.Devices.VfioDevices()
+			err := s.unprepareVfioDevices(ctx, vfioDevices)
 			if err != nil {
 				return false, fmt.Errorf("error unpreparing VFIO devices: %w", err)
 			}
+			returnedVfioDevices = append(returnedVfioDevices, vfioDevices...)
 		}
 
 		// TODOMIG: do this after MPS/TimeSlicing primitive teardown?
@@ -1453,6 +1473,22 @@ func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, pc 
 		}
 
 	}
+
+	for _, device := range returnedVfioDevices {
+		name := device.Vfio.Device.DeviceName
+		allocatableDevice := s.perGPUAllocatable.GetAllocatableDevice(name)
+		if allocatableDevice == nil {
+			klog.Warningf("allocatable not found for device: %v", name)
+			continue
+		}
+		// Rediscover all sibling devices on the parent GPU of the unprepared device.
+		// For a VFIO device this also repopulates its parent GpuInfo (now
+		// back on the nvidia driver) with fresh Fabric Manager info.
+		if err := s.discoverSiblingAllocatables(allocatableDevice); err != nil {
+			return false, fmt.Errorf("error discovering sibling allocatables for vfio device %q: %w", name, err)
+		}
+	}
+
 	return taintRemoved, nil
 }
 
@@ -1462,25 +1498,45 @@ func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, pc 
 // GpuInfo has been repopulated (via discoverSiblingAllocatables) with a fresh
 // gpuModuleID resolved from NVML now that the GPU is visible again.
 func (s *DeviceState) unprepareVfioDevices(ctx context.Context, devices PreparedDeviceList) error {
+	if len(devices) == 0 {
+		return nil
+	}
 	var pciBusIDs []string
 	for _, device := range devices {
 		vfioAllocatable := s.perGPUAllocatable.GetAllocatableDevice(device.Vfio.Device.DeviceName)
-		if vfioAllocatable == nil {
+		if vfioAllocatable == nil || vfioAllocatable.Vfio == nil {
 			return fmt.Errorf("allocatable not found for vfio device %q", device.Vfio.Device.DeviceName)
 		}
-		pciBusIDs = append(pciBusIDs, vfioAllocatable.Vfio.PciBusID)
-		if err := s.vfioPciManager.Unconfigure(ctx, vfioAllocatable.Vfio); err != nil {
-			return fmt.Errorf("error unconfiguring vfio device %q: %w", vfioAllocatable.Vfio.CanonicalName(), err)
+		info := vfioAllocatable.Vfio
+		pciBusIDs = append(pciBusIDs, info.PciBusID)
+		// Unconfigure() is idempotent and is expected to revert any
+		// changes from the past Configure() call.
+		if err := s.vfioPciManager.Unconfigure(ctx, info); err != nil {
+			return fmt.Errorf("error unconfiguring vfio device %q: %w", info.CanonicalName(), err)
 		}
 	}
 	// VFIO unprepare is idempotent, so as long as the prepared device entry exists in the checkpoint,
 	// we can assume the GPU entry is still present in the slice checkpoint. This operation is also
 	// idempotent.
-	err := s.deleteGPUsFromSliceCheckpoint(ctx, pciBusIDs...)
-	if err != nil {
+	// The slice entry is written before the switch, so this also applies to rollback
+	// of partially prepared claims.
+	if err := s.deleteGPUsFromSliceCheckpoint(ctx, pciBusIDs...); err != nil {
 		return fmt.Errorf("error deleting gpu entry from slice checkpoint: %w", err)
 	}
 	return nil
+}
+
+// Request Resume when the group exits, even if a PCI worker is still in the
+// kernel. The monitor skips GPUs still switching and reopens in the background
+// so the claim does not wait for NVML registration.
+func (s *DeviceState) withNVMLHealthSuspended(runGroup func() error) error {
+	if monitor := s.nvmlHealthMonitor; monitor != nil {
+		if err := monitor.Suspend(); err != nil {
+			return err
+		}
+		defer monitor.Resume()
+	}
+	return runGroup()
 }
 
 // Discover all sibling devices on the parent GPU of the given device.
@@ -1493,39 +1549,86 @@ func (s *DeviceState) unprepareVfioDevices(ctx context.Context, devices Prepared
 func (s *DeviceState) discoverSiblingAllocatables(device *AllocatableDevice) error {
 	switch device.Type() {
 	case GpuDeviceType, MigStaticDeviceType, MigDynamicDeviceType:
+		// Native GPU and MIG teardown don't change the PCI driver binding.
 		return nil
 	case VfioDeviceType:
+		busID := device.Vfio.PciBusID
+		bindingChanged := s.vfioPciManager.driverBindingChanged(busID)
+		if !bindingChanged && device.Vfio.parent != nil {
+			// Treat this as a no-op when this process saw no binding
+			// change and still has a cached parent. Reuse the records so
+			// already-queued faults still target the live inventory.
+			//
+			// For example, WaitForGPUFree can fail before Prepare unbinds
+			// a GPU with a fatal XID. Later Unprepare finds it still on
+			// nvidia; a fresh record would drop its NoSchedule taint.
+			//
+			// TODO: Always call DiscoverGPUByPCIBusID after a successful
+			// Unconfigure instead of trusting the cached parent. NVML can
+			// confirm NVIDIA visibility; use sysfs if the actual binding
+			// needs checking, since a failed lookup does not imply VFIO.
+			// Revisit driverBindingChanges once rediscovery can preserve
+			// recorded and queued faults on a no-op without carrying them
+			// across a real rebind.
+			return nil
+		}
+
 		allocatables := make(AllocatableDevices)
-		gpu, migs, err := s.nvdevlib.DiscoverGPUByPCIBusID(device.Vfio.index, device.Vfio.PciBusID)
+		parent, siblings, err := s.nvdevlib.DiscoverGPUByPCIBusID(device.Vfio.index, busID)
 		if err != nil {
 			return fmt.Errorf("error discovering gpu by pci bus id: %w", err)
 		}
-		// We expect to receive the gpu device from nvml since we already driver-switched
-		// at this point.
-		if gpu == nil {
-			return fmt.Errorf("gpu device not found for pci bus id %q", device.Vfio.PciBusID)
+		vfio := *device.Vfio
+		vfio.parent = parent
+		allocatables[device.CanonicalName()] = &AllocatableDevice{Vfio: &vfio}
+		for _, sibling := range siblings {
+			allocatables[sibling.CanonicalName()] = sibling
 		}
-		allocatables[gpu.CanonicalName()] = gpu
-		device.Vfio.parent = gpu.Gpu
-		allocatables[device.CanonicalName()] = device
-		for _, mig := range migs {
-			allocatables[mig.CanonicalName()] = mig
+		// The GPU is back on the nvidia driver: its freshly discovered parent
+		// GpuInfo already carries the gpuModuleID (resolved from NVML in
+		// getGpuInfo). Attach the FM partition mapping before the GPU is
+		// advertised, so that publishing never reads it while it changes.
+		if err := s.attachFabricManagerPartitions(parent); err != nil {
+			return fmt.Errorf("error attaching fabric manager partitions for gpu %q: %w", parent.CanonicalName(), err)
 		}
 		// Replace all existing allocatable devices for the PCI Bus ID.
-		err = s.perGPUAllocatable.AddGPUAllocatables(device.GetGPUPCIBusID(), allocatables)
-		if err != nil {
-			return fmt.Errorf("error adding allocatable device: %w", err)
+		if err := s.replaceVfioAllocatables(busID, allocatables, bindingChanged); err != nil {
+			return fmt.Errorf("error replacing allocatable devices: %w", err)
 		}
+		s.vfioPciManager.ackDriverBindingChange(busID)
 		// Always invalidate after rebinding, even if the minor is unchanged.
 		// getDeviceSpecsByUUIDAndMinor only refreshes entries with a mismatched
 		// minor, so a same-minor cache entry could hide a stale host device node.
-		s.cdi.InvalidateDeviceSpec(gpu.Gpu.UUID)
+		s.cdi.InvalidateDeviceSpec(parent.UUID)
+	}
+	return nil
+}
 
-		// The GPU is back on the nvidia driver: its freshly discovered parent
-		// GpuInfo already carries the gpuModuleID (resolved from NVML in
-		// getGpuInfo). Attach the FM partition mapping.
-		if err := s.attachFabricManagerPartitions(gpu.Gpu); err != nil {
-			return fmt.Errorf("error attaching fabric manager partitions for gpu %q: %w", gpu.Gpu.CanonicalName(), err)
+// A real rebind starts a fresh health record for this GPU. Copy the old
+// faults only if no switch was observed, so a no-op retry doesn't clear them.
+func (s *DeviceState) replaceVfioAllocatables(busID PCIBusID, devices AllocatableDevices, bindingChanged bool) error {
+	s.taintsMu.Lock()
+	defer s.taintsMu.Unlock()
+
+	oldDevices := s.perGPUAllocatable.GetAllDevices(busID)
+	if !bindingChanged {
+		// Partial Prepare may never have switched this GPU at all.
+		for name, device := range devices {
+			if old := oldDevices[name]; old != nil {
+				device.taints = slices.Clone(old.taints)
+				device.parentXID = old.parentXID
+			}
+		}
+	}
+	if err := s.perGPUAllocatable.AddGPUAllocatables(busID, devices); err != nil {
+		return err
+	}
+	if bindingChanged {
+		for _, device := range oldDevices {
+			if len(device.taints) > 0 || device.parentXID != nil {
+				s.taintsChanged.Store(true)
+				break
+			}
 		}
 	}
 	return nil
@@ -1698,19 +1801,38 @@ func (s *DeviceState) applyVfioDeviceConfig(ctx context.Context, config *configa
 
 	// Before doing any driver switches, update the slice checkpoint to preserve the
 	// GPU resourceslices (in case of a plugin restart).
+	// The saved device entries and their taints can be published until VFIO cleanup
+	// removes the snapshot.
+	if len(infos) == 0 {
+		return &configState, nil
+	}
+	// Build the live snapshot outside the checkpoint update. Publication can
+	// read the checkpoint while holding the taints lock.
+	gpuSlices := make(map[PCIBusID]resourceslice.Slice, len(infos))
+	s.RLockTaints()
+	for _, device := range infos {
+		gpuSlices[device.PciBusID] = s.generateSliceForGPU(nil, device.PciBusID)
+	}
+	s.RUnlockTaints()
 	err = s.updateSliceCheckpoint(ctx, func(cp *SliceCheckpoint) {
-		for _, device := range infos {
-			slice := s.generateSliceForGPU(nil, device.PciBusID)
-			cp.V1.SliceByPCIBusID[device.PciBusID] = slice
+		for busID, slice := range gpuSlices {
+			cp.V1.SliceByPCIBusID[busID] = slice
 		}
 	})
 	if err != nil {
 		return nil, fmt.Errorf("error updating slice checkpoint: %w", err)
 	}
-	for i, r := range results {
-		if err := s.vfioPciManager.Configure(ctx, config, infos[i]); err != nil {
-			return nil, fmt.Errorf("error configuring vfio device %q: %w", r.Device, err)
+	// The health monitor holds GPU handles through NVML. Release them
+	// before Configure checks for other open clients in WaitForGPUFree.
+	if err := s.withNVMLHealthSuspended(func() error {
+		for i, r := range results {
+			if err := s.vfioPciManager.Configure(ctx, config, infos[i]); err != nil {
+				return fmt.Errorf("error configuring vfio device %q: %w", r.Device, err)
+			}
 		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	return &configState, nil
@@ -2563,8 +2685,19 @@ func syncPreparedDevicesGaugeFromCheckpoint(nodeName string, cp *Checkpoint) {
 // the DeviceState lock, so a Prepare or Unprepare that is stuck cannot keep a
 // fault from being recorded.
 func (s *DeviceState) AddDeviceTaint(d *AllocatableDevice, taint *resourceapi.DeviceTaint) bool {
+	return s.addDeviceTaints([]*AllocatableDevice{d}, taint, false)
+}
+
+func (s *DeviceState) addDeviceTaints(devices []*AllocatableDevice, taint *resourceapi.DeviceTaint, parentXID bool) bool {
 	s.taintsMu.Lock()
-	modified := d.AddOrUpdateTaint(taint)
+	var modified bool
+	for _, device := range devices {
+		if parentXID {
+			modified = device.addParentXID(taint) || modified
+		} else {
+			modified = device.AddOrUpdateTaint(taint) || modified
+		}
+	}
 	if modified {
 		s.taintsChanged.Store(true)
 	}
@@ -2613,6 +2746,7 @@ func isAdminAccess(results []resourceapi.DeviceRequestAllocationResult) bool {
 // clearDynamicMIGXIDTaint clears health state that belongs to a concrete
 // Dynamic MIG incarnation after that device no longer exists. Parent-scoped
 // taints, such as GPU lost or an unavailable health monitor, remain intact.
+// That includes a fatal XID from the parent GPU.
 //
 // NOTE: An XID event already queued before deletion could re-add the taint.
 // This cleanup intentionally does not track concrete MIG

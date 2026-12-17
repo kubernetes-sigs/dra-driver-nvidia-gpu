@@ -22,9 +22,12 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/NVIDIA/go-nvlib/pkg/nvpassthrough"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func TestCheckIommuEnabled(t *testing.T) {
@@ -134,82 +137,262 @@ func TestGetDriver(t *testing.T) {
 	})
 }
 
-func TestTryChangeDriverWithTimeout(t *testing.T) {
-	vm := &VfioPciManager{
-		nvidiaEnabled: true,
+type bindingTestPassthrough struct {
+	nvpassthrough.Interface
+	unbind func(string) error
+	bind   func(string, string) error
+}
+
+func (p bindingTestPassthrough) Unbind(address string) error {
+	return p.unbind(address)
+}
+
+func (p bindingTestPassthrough) BindToDriver(address, driver string) error {
+	return p.bind(address, driver)
+}
+
+func TestDriverBindingChangeTracking(t *testing.T) {
+	const pciAddress = "0000:00:01.0"
+	switchErr := errors.New("driver switch failed")
+	for name, tc := range map[string]struct {
+		currentDriver string
+		unbindErr     error
+		removeBinding bool
+		bindErr       error
+		wantChanged   bool
+	}{
+		"already on target driver": {currentDriver: nvidiaDriver},
+		"bind an unbound GPU":      {wantChanged: true},
+		"failed bind":              {bindErr: switchErr},
+		"failed unbind":            {currentDriver: "vfio-pci", unbindErr: switchErr},
+		"unbind before failed bind": {
+			currentDriver: "vfio-pci",
+			removeBinding: true,
+			bindErr:       switchErr,
+			wantChanged:   true,
+		},
+		"auxiliary unbind fails after GPU unbind": {
+			currentDriver: "vfio-pci",
+			removeBinding: true,
+			unbindErr:     switchErr,
+			wantChanged:   true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			devicesPath := t.TempDir()
+			devicePath := filepath.Join(devicesPath, pciAddress)
+			require.NoError(t, os.Mkdir(devicePath, 0o700))
+			driverLink := filepath.Join(devicePath, "driver")
+			if tc.currentDriver != "" {
+				require.NoError(t, os.Symlink(tc.currentDriver, driverLink))
+			}
+			passthrough := bindingTestPassthrough{
+				unbind: func(string) error {
+					if tc.removeBinding {
+						if err := os.Remove(driverLink); err != nil {
+							return err
+						}
+					}
+					return tc.unbindErr
+				},
+				bind: func(_ string, driver string) error {
+					if tc.bindErr != nil {
+						return tc.bindErr
+					}
+					return os.Symlink(driver, driverLink)
+				},
+			}
+			vm := NewVfioPciManager("", "", &deviceLib{nvpasst: passthrough}, true)
+			err := vm.changeDriver(devicesPath, pciAddress, nvidiaDriver)
+			if tc.unbindErr != nil || tc.bindErr != nil {
+				require.ErrorIs(t, err, switchErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.wantChanged, vm.driverBindingChanged(pciAddress))
+			vm.ackDriverBindingChange("0000:00:02.0")
+			require.Equal(t, tc.wantChanged, vm.driverBindingChanged(pciAddress))
+			vm.ackDriverBindingChange(pciAddress)
+			require.False(t, vm.driverBindingChanged(pciAddress))
+		})
 	}
+}
 
-	t.Run("returns success", func(t *testing.T) {
-		err := vm.tryChangeDriverWithTimeout(context.Background(), time.Second, func() error {
+func TestTrackBindingChangeAfterTimeout(t *testing.T) {
+	const pciAddress = "0000:00:01.0"
+	synctest.Test(t, func(t *testing.T) {
+		devicesPath := t.TempDir()
+		releaseCtx, release := context.WithCancel(t.Context())
+		defer release()
+		passthrough := bindingTestPassthrough{bind: func(string, string) error {
+			<-releaseCtx.Done()
 			return nil
-		})
-		require.NoError(t, err)
-	})
-
-	t.Run("returns error", func(t *testing.T) {
-		expected := errors.New("work function failed")
-		err := vm.tryChangeDriverWithTimeout(context.Background(), time.Second, func() error {
-			return expected
-		})
-		require.ErrorIs(t, err, expected)
-	})
-
-	t.Run("returns on timeout", func(t *testing.T) {
-		started := make(chan struct{})
-		release := make(chan struct{})
-		finished := make(chan struct{})
-
-		err := vm.tryChangeDriverWithTimeout(context.Background(), 10*time.Millisecond, func() error {
-			close(started)
-			defer close(finished)
-			<-release
-			return nil
+		}}
+		vm := NewVfioPciManager("", "", &deviceLib{nvpasst: passthrough}, true)
+		err := vm.tryChangeDriverWithTimeout(t.Context(), pciAddress, time.Second, func() error {
+			return vm.changeDriver(devicesPath, pciAddress, nvidiaDriver)
 		})
 		require.ErrorIs(t, err, context.DeadlineExceeded)
-		requireClosed(t, started)
+		require.True(t, vm.isDriverSwitchInflight(pciAddress))
+		require.False(t, vm.driverBindingChanged(pciAddress))
 
-		close(release)
-		requireEventuallyClosed(t, finished)
-	})
-
-	t.Run("returns on caller cancellation", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		started := make(chan struct{})
-		release := make(chan struct{})
-		finished := make(chan struct{})
-
-		go func() {
-			<-started
-			cancel()
-		}()
-
-		err := vm.tryChangeDriverWithTimeout(ctx, time.Second, func() error {
-			close(started)
-			defer close(finished)
-			<-release
-			return nil
-		})
-		require.ErrorIs(t, err, context.Canceled)
-
-		close(release)
-		requireEventuallyClosed(t, finished)
+		release()
+		synctest.Wait()
+		require.False(t, vm.isDriverSwitchInflight(pciAddress))
+		require.True(t, vm.driverBindingChanged(pciAddress), "a retry must still see the late binding change")
 	})
 }
 
-func requireClosed(t *testing.T, ch <-chan struct{}) {
-	t.Helper()
-	select {
-	case <-ch:
-	default:
-		t.Fatal("expected channel to be closed")
+func TestWaitForGPUFree(t *testing.T) {
+	const waitBound = 5 * time.Second
+	vm := NewVfioPciManager("", "/", &deviceLib{hostRoot: "/"}, true)
+	info := &VfioDeviceInfo{PciBusID: "0000:00:01.0", parent: &GpuInfo{minor: 0}}
+
+	mockFuser := func(t *testing.T, script string) {
+		t.Helper()
+		binDir := t.TempDir()
+		script = "#!/bin/sh\n[ \"$2\" = fuser ] || exit 2\n" + script
+		require.NoError(t, os.WriteFile(filepath.Join(binDir, "chroot"), []byte(script), 0o700))
+		t.Setenv("PATH", binDir)
 	}
+
+	t.Run("exit code one means no open clients", func(t *testing.T) {
+		mockFuser(t, "exit 1\n")
+		ctx, cancel := context.WithTimeout(t.Context(), waitBound)
+		defer cancel()
+		require.NoError(t, vm.WaitForGPUFree(ctx, info))
+	})
+
+	t.Run("expired deadline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 0)
+		defer cancel()
+		require.ErrorIs(t, vm.WaitForGPUFree(ctx, info), context.DeadlineExceeded)
+	})
+
+	t.Run("cancel a running fuser", func(t *testing.T) {
+		dir := t.TempDir()
+		started := filepath.Join(dir, "started")
+		block := filepath.Join(dir, "block")
+		require.NoError(t, unix.Mkfifo(block, 0o600))
+		// The subprocess blocks reading the FIFO. Closing our end also
+		// releases it if the test fails before cancellation takes effect.
+		pipe, err := os.OpenFile(block, os.O_RDWR, 0)
+		require.NoError(t, err)
+		defer pipe.Close()
+		t.Setenv("VFIO_FUSER_TEST_STARTED", started)
+		t.Setenv("VFIO_FUSER_TEST_BLOCK", block)
+		mockFuser(t, `
+exec 3<"$VFIO_FUSER_TEST_BLOCK"
+: >"$VFIO_FUSER_TEST_STARTED"
+read -r line <&3
+exit 1
+`)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			result <- vm.WaitForGPUFree(ctx, info)
+		}()
+		require.Eventually(t, func() bool {
+			_, err := os.Stat(started)
+			return err == nil
+		}, waitBound, 10*time.Millisecond)
+
+		cancel()
+		select {
+		case err := <-result:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(waitBound):
+			t.Fatal("fuser did not stop after cancellation")
+		}
+	})
 }
 
-func requireEventuallyClosed(t *testing.T, ch <-chan struct{}) {
-	t.Helper()
-	select {
-	case <-ch:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for channel to close")
+func TestTryChangeDriverWithTimeout(t *testing.T) {
+	const pciAddress = "0000:00:01.0"
+
+	for name, wantErr := range map[string]error{
+		"success": nil,
+		"failure": errors.New("driver switch failed"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vm := NewVfioPciManager("", "", nil, true)
+
+				err := vm.tryChangeDriverWithTimeout(t.Context(), pciAddress, time.Second, func() error {
+					if !vm.isDriverSwitchInflight(pciAddress) {
+						t.Error("driver switch must be marked while the worker runs")
+					}
+					return wantErr
+				})
+				require.ErrorIs(t, err, wantErr)
+				require.False(t, vm.isDriverSwitchInflight(pciAddress))
+			})
+		})
+	}
+
+	t.Run("does not start when already canceled", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vm := NewVfioPciManager("", "", nil, true)
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			err := vm.tryChangeDriverWithTimeout(ctx, pciAddress, time.Second, func() error {
+				t.Error("driver switch ran with an already canceled context")
+				return nil
+			})
+			require.ErrorIs(t, err, context.Canceled)
+			synctest.Wait()
+			require.False(t, vm.isDriverSwitchInflight(pciAddress))
+		})
+	})
+
+	for name, wantErr := range map[string]error{
+		"bounded wait times out before completion": context.DeadlineExceeded,
+		"caller cancels before completion":         context.Canceled,
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vm := NewVfioPciManager("", "", nil, true)
+				callerCtx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				workerCtx, release := context.WithCancel(t.Context())
+				defer release()
+				result := make(chan error, 1)
+				go func() {
+					result <- vm.tryChangeDriverWithTimeout(callerCtx, pciAddress, time.Second, func() error {
+						<-workerCtx.Done()
+						return errors.New("driver switch failed after the caller stopped waiting")
+					})
+				}()
+				synctest.Wait()
+				require.True(t, vm.isDriverSwitchInflight(pciAddress))
+				require.Empty(t, result, "caller must still be waiting for the worker")
+
+				unexpectedSwitch := func() error {
+					t.Error("duplicate driver switch ran")
+					return nil
+				}
+				err := vm.tryChangeDriverWithTimeout(t.Context(), pciAddress, time.Second, unexpectedSwitch)
+				require.ErrorContains(t, err, "inflight")
+
+				if wantErr == context.Canceled {
+					cancel()
+				}
+				require.ErrorIs(t, <-result, wantErr)
+				require.True(t, vm.isDriverSwitchInflight(pciAddress))
+				err = vm.tryChangeDriverWithTimeout(t.Context(), pciAddress, time.Second, unexpectedSwitch)
+				require.ErrorContains(t, err, "inflight")
+
+				noOpSwitch := func() error { return nil }
+				require.NoError(t, vm.tryChangeDriverWithTimeout(t.Context(), "0000:00:02.0", time.Second, noOpSwitch))
+				require.True(t, vm.isDriverSwitchInflight(pciAddress), "another GPU can complete without clearing the first GPU's marker")
+
+				release()
+				synctest.Wait()
+				require.False(t, vm.isDriverSwitchInflight(pciAddress))
+				require.NoError(t, vm.tryChangeDriverWithTimeout(t.Context(), pciAddress, time.Second, noOpSwitch))
+			})
+		})
 	}
 }

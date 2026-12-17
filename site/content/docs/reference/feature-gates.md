@@ -60,12 +60,6 @@ The Kubernetes column identifies additional Kubernetes version or Kubernetes fea
 The driver components check these constraints at startup.
 If a constraint is not met, they fail to start and log the settings that resolve it, including gates that are enabled only by default.
 
-The following feature gate combinations are mutually exclusive and cannot be enabled together.
-
-| Combination | Reason |
-| --- | --- |
-| `PassthroughSupport` + `NVMLDeviceHealthCheck` | Mutually exclusive |
-
 The feature gates below have the following dependencies:
 
 | Feature gate | Requires |

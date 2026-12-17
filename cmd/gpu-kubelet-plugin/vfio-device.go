@@ -59,7 +59,15 @@ type VfioPciManager struct {
 	nvlib               *deviceLib
 	nvidiaEnabled       bool
 
+	// Switch bookkeeping must not wait for NVML persistence operations.
+	driverSwitchMu         sync.Mutex
 	inflightDriverSwitches map[string]struct{}
+
+	// driverBindingChanges records local bind/unbind changes until
+	// rediscovery succeeds. A retry can find nvidia already bound after a
+	// late rebind or after no switch at all. The marker lets Unprepare reset
+	// health after the rebind without clearing faults on a no-op rollback.
+	driverBindingChanges map[string]struct{}
 }
 
 func NewVfioPciManager(containerDriverRoot string, hostDriverRoot string, nvlib *deviceLib, nvidiaEnabled bool) *VfioPciManager {
@@ -69,6 +77,7 @@ func NewVfioPciManager(containerDriverRoot string, hostDriverRoot string, nvlib 
 		nvlib:                  nvlib,
 		nvidiaEnabled:          nvidiaEnabled,
 		inflightDriverSwitches: make(map[string]struct{}),
+		driverBindingChanges:   make(map[string]struct{}),
 	}
 
 	return vm
@@ -88,7 +97,8 @@ func (vm *VfioPciManager) Configure(ctx context.Context, config *configapi.VfioD
 		return fmt.Errorf("error checking if module %q is loaded: %w", vfioModule, err)
 	}
 	if !loaded {
-		err := vm.loadKernelModule(vfioModule)
+		// Honor Prepare cancellation while NVML monitoring is paused.
+		err := vm.loadKernelModule(ctx, vfioModule)
 		if err != nil {
 			return fmt.Errorf("failed to load module %q: %w", vfioModule, err)
 		}
@@ -131,7 +141,7 @@ func (vm *VfioPciManager) Configure(ctx context.Context, config *configapi.VfioD
 
 	if driver == nvidiaDriver {
 		// Disable GPU Persistence Mode.
-		err = vm.disableGPUPersistenceMode(info.PciBusID)
+		err = vm.disableGPUPersistenceMode(ctx, info.PciBusID)
 		if err != nil {
 			return fmt.Errorf("error disabling persistence mode for GPU %q: %w", info.PciBusID, err)
 		}
@@ -149,8 +159,8 @@ func (vm *VfioPciManager) Configure(ctx context.Context, config *configapi.VfioD
 	// driver change holds the inflight marker until it completes so that a
 	// subsequent Configure/Unconfigure call will not attempt to change the
 	// driver again.
-	err = vm.tryChangeDriverWithTimeout(ctx, driverChangeTimeout, func() error {
-		return vm.changeDriver(info.PciBusID, vfioDriver)
+	err = vm.tryChangeDriverWithTimeout(ctx, info.PciBusID, driverChangeTimeout, func() error {
+		return vm.changeDriver(pciDevicesPath, info.PciBusID, vfioDriver)
 	})
 	if err != nil {
 		return fmt.Errorf("error changing driver for GPU %q: %w", info.PciBusID, err)
@@ -173,31 +183,37 @@ func (vm *VfioPciManager) WaitForGPUFree(ctx context.Context, info *VfioDeviceIn
 	if info.parent == nil {
 		return nil
 	}
-	timeout := time.After(gpuFreeCheckTimeout)
+	ctx, cancel := context.WithTimeout(ctx, gpuFreeCheckTimeout)
+	defer cancel()
 	ticker := time.NewTicker(gpuFreeCheckInterval)
 	defer ticker.Stop()
 
 	gpuDeviceNode := filepath.Join(vm.hostDriverRoot, "dev", fmt.Sprintf("nvidia%d", info.parent.minor))
-	var err error
+	var lastErr error
+wait:
 	for {
 		select {
-		case <-timeout:
-			return fmt.Errorf("timed out waiting for gpu to be free: %w", err)
+		case <-ctx.Done():
+			break wait
 		case <-ticker.C:
-			out, cmdErr := execCommandWithChroot(vm.nvlib.hostRoot, "fuser", []string{gpuDeviceNode}) //nolint:gosec
-			if cmdErr != nil {
-				// fuser returns exit code 1 if no process is using the device.
-				if exitErr, ok := cmdErr.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
-					return nil
-				}
-				err = fmt.Errorf("unexpected error checking if gpu device %q is free: %w", info.PciBusID, cmdErr)
-				klog.V(6).Infof("%v", err)
-				continue
-			}
-			err = fmt.Errorf("gpu device %q has open fds by process(es): %q", info.PciBusID, string(out))
-			klog.V(6).Infof("%v", err)
 		}
+
+		out, cmdErr := execCommandWithChroot(ctx, vm.nvlib.hostRoot, "fuser", []string{gpuDeviceNode})
+		if ctx.Err() != nil {
+			break
+		}
+		if cmdErr != nil {
+			// fuser returns exit code 1 if no process is using the device.
+			if exitErr, ok := cmdErr.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
+				return nil
+			}
+			lastErr = fmt.Errorf("unexpected error checking if gpu device %q is free: %w", info.PciBusID, cmdErr)
+		} else {
+			lastErr = fmt.Errorf("gpu device %q has open fds by process(es): %q", info.PciBusID, string(out))
+		}
+		klog.V(6).Infof("%v", lastErr)
 	}
+	return fmt.Errorf("waiting for gpu to be free: %w", errors.Join(ctx.Err(), lastErr))
 }
 
 // Unconfigure binds the GPU to the nvidia driver.
@@ -208,7 +224,9 @@ func (vm *VfioPciManager) Unconfigure(ctx context.Context, info *VfioDeviceInfo)
 	}
 
 	// Change the GPU driver to nvidia.
-	err := vm.changeDriver(info.PciBusID, nvidiaDriver)
+	err := vm.tryChangeDriverWithTimeout(ctx, info.PciBusID, driverChangeTimeout, func() error {
+		return vm.changeDriver(pciDevicesPath, info.PciBusID, nvidiaDriver)
+	})
 	if err != nil {
 		return fmt.Errorf("error changing driver for GPU %q: %w", info.PciBusID, err)
 	}
@@ -216,6 +234,8 @@ func (vm *VfioPciManager) Unconfigure(ctx context.Context, info *VfioDeviceInfo)
 	// Enable GPU Persistence Mode.
 	err = vm.enableGPUPersistenceMode(info.PciBusID)
 	if err != nil {
+		// The bind already succeeded, so the monitor can register this
+		// GPU on resume even if teardown must retry persistence and rediscovery.
 		return fmt.Errorf("error enabling persistence mode for GPU %q: %w", info.PciBusID, err)
 	}
 
@@ -283,16 +303,28 @@ func getDriver(pciDevicesPath, pciAddress string) (string, error) {
 // reboot to recover. This is executed with a fixed timeout to avoid holding the
 // `pu.lock` when running in the context of the goroutine serving the
 // NodePrepare/NodeUnprepare API call.
-func (vm *VfioPciManager) tryChangeDriverWithTimeout(ctx context.Context, timeout time.Duration, changeDriverFn func() error) error {
+//
+// The inflight marker outlives the caller's wait so a retry cannot start
+// a second driver change while the first is still running.
+func (vm *VfioPciManager) tryChangeDriverWithTimeout(ctx context.Context, pciAddress string, timeout time.Duration, changeDriverFn func() error) error {
 	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if err := timeoutCtx.Err(); err != nil {
+		return err
+	}
+	// Reserve the address before launching the worker: the caller can stop
+	// waiting before the goroutine even gets scheduled.
+	if err := vm.markDriverSwitchInflight(pciAddress); err != nil {
+		return err
+	}
 
 	// Create a buffered channel to avoid blocking the goroutine
 	// if this function times out and exits.
 	errCh := make(chan error, 1)
 	go func() {
-		defer close(errCh)
-		errCh <- changeDriverFn()
+		err := changeDriverFn()
+		vm.unmarkDriverSwitchInflight(pciAddress)
+		errCh <- err
 	}()
 
 	select {
@@ -304,22 +336,8 @@ func (vm *VfioPciManager) tryChangeDriverWithTimeout(ctx context.Context, timeou
 }
 
 // Change the driver the GPU is bound to.
-//
-// Here, we keep track of inflight driver switches so that we don't attempt to
-// switch the driver again while a previous driver switch for a GPU is in progress.
-// A previous driver switch if stuck for some reason is expected to be stalled
-// in the kernel and hence we error out early without reattempting it. The
-// goroutine responsible for this stuck operation will also block any attempt to
-// terminate the plugin process. Once the goroutine is freed up, we're safe to
-// reattempt the driver switch.
-func (vm *VfioPciManager) changeDriver(pciAddress, driver string) error {
-	err := vm.markDriverSwitchInflight(pciAddress)
-	if err != nil {
-		return err
-	}
-	defer vm.unmarkDriverSwitchInflight(pciAddress)
-
-	currentDriver, err := getDriver(pciDevicesPath, pciAddress)
+func (vm *VfioPciManager) changeDriver(devicesPath, pciAddress, driver string) error {
+	currentDriver, err := getDriver(devicesPath, pciAddress)
 	if err != nil {
 		return fmt.Errorf("error getting driver details for GPU %q: %w", pciAddress, err)
 	}
@@ -332,29 +350,57 @@ func (vm *VfioPciManager) changeDriver(pciAddress, driver string) error {
 	if currentDriver != "" {
 		err := vm.nvlib.nvpasst.Unbind(pciAddress)
 		if err != nil {
+			// Unbind can fail on an auxiliary function after unbinding the GPU.
+			if after, readErr := getDriver(devicesPath, pciAddress); readErr == nil && after != currentDriver {
+				vm.markDriverBindingChange(pciAddress)
+			}
 			return fmt.Errorf("error unbinding GPU %q from driver %q: %w", pciAddress, currentDriver, err)
 		}
+		vm.markDriverBindingChange(pciAddress)
 	}
 
 	err = vm.nvlib.nvpasst.BindToDriver(pciAddress, driver)
 	if err != nil {
 		return fmt.Errorf("error binding GPU %q to driver %q: %w", pciAddress, driver, err)
 	}
+	vm.markDriverBindingChange(pciAddress)
 	return nil
+}
+
+// Keep a binding change until rediscovery succeeds, so a retry can see a
+// switch that completed after the caller returned.
+func (vm *VfioPciManager) markDriverBindingChange(pciBusID string) {
+	vm.driverSwitchMu.Lock()
+	defer vm.driverSwitchMu.Unlock()
+	vm.driverBindingChanges[pciBusID] = struct{}{}
+}
+
+func (vm *VfioPciManager) driverBindingChanged(pciBusID string) bool {
+	vm.driverSwitchMu.Lock()
+	defer vm.driverSwitchMu.Unlock()
+	_, changed := vm.driverBindingChanges[pciBusID]
+	return changed
+}
+
+// Acknowledge a binding change only after the GPU was successfully replaced.
+func (vm *VfioPciManager) ackDriverBindingChange(pciBusID string) {
+	vm.driverSwitchMu.Lock()
+	defer vm.driverSwitchMu.Unlock()
+	delete(vm.driverBindingChanges, pciBusID)
 }
 
 // Check if a driver switch is inflight for the given PCI address.
 func (vm *VfioPciManager) isDriverSwitchInflight(pciAddress string) bool {
-	vm.Lock()
-	defer vm.Unlock()
+	vm.driverSwitchMu.Lock()
+	defer vm.driverSwitchMu.Unlock()
 	_, exists := vm.inflightDriverSwitches[pciAddress]
 	return exists
 }
 
 // Mark a driver switch as inflight for the given PCI address.
 func (vm *VfioPciManager) markDriverSwitchInflight(pciAddress string) error {
-	vm.Lock()
-	defer vm.Unlock()
+	vm.driverSwitchMu.Lock()
+	defer vm.driverSwitchMu.Unlock()
 	if _, exists := vm.inflightDriverSwitches[pciAddress]; exists {
 		return fmt.Errorf("an existing driver switch for GPU %q is inflight, please check the kernel logs for more details", pciAddress)
 	}
@@ -365,8 +411,8 @@ func (vm *VfioPciManager) markDriverSwitchInflight(pciAddress string) error {
 
 // Unmark inflight driver switch for the given PCI address.
 func (vm *VfioPciManager) unmarkDriverSwitchInflight(pciAddress string) {
-	vm.Lock()
-	defer vm.Unlock()
+	vm.driverSwitchMu.Lock()
+	defer vm.driverSwitchMu.Unlock()
 	delete(vm.inflightDriverSwitches, pciAddress)
 }
 
@@ -401,7 +447,7 @@ func (vm *VfioPciManager) enableGPUPersistenceMode(pciAddress string) error {
 }
 
 // Disable GPU Persistence Mode.
-func (vm *VfioPciManager) disableGPUPersistenceMode(pciAddress string) error {
+func (vm *VfioPciManager) disableGPUPersistenceMode(ctx context.Context, pciAddress string) error {
 	// Obtain a lock to serialize persistence mode operations.
 	// This is a cautious approach to avoid any NVML race conditions.
 	vm.Lock()
@@ -417,7 +463,7 @@ func (vm *VfioPciManager) disableGPUPersistenceMode(pciAddress string) error {
 		return nil
 	}
 
-	err = vm.nvlib.DisableGPUPersistenceMode(pciAddress)
+	err = vm.nvlib.DisableGPUPersistenceMode(ctx, pciAddress)
 	if err != nil {
 		return fmt.Errorf("error disabling persistence mode for GPU %q: %w", pciAddress, err)
 	}
@@ -442,13 +488,9 @@ func (vm *VfioPciManager) checkKernelModuleLoaded(module string) (bool, error) {
 }
 
 // Load given kernel module.
-func (vm *VfioPciManager) loadKernelModule(module string) error {
-	_, err := execCommandWithChroot(vm.nvlib.hostRoot, "modprobe", []string{module}) //nolint:gosec
-	if err != nil {
-		return err
-	}
-
-	return nil
+func (vm *VfioPciManager) loadKernelModule(ctx context.Context, module string) error {
+	_, err := execCommandWithChroot(ctx, vm.nvlib.hostRoot, "modprobe", []string{module})
+	return err
 }
 
 // Check if IOMMU is enabled.
@@ -487,8 +529,17 @@ func checkIommuFDEnabled(hostRoot string) (bool, error) {
 }
 
 // Execute a command with chroot.
-func execCommandWithChroot(fsRoot, cmd string, args []string) ([]byte, error) {
+// Use the caller's context so a running host command can be canceled while
+// NVML monitoring is paused.
+func execCommandWithChroot(ctx context.Context, fsRoot, cmd string, args []string) ([]byte, error) {
 	chrootArgs := []string{fsRoot, cmd}
 	chrootArgs = append(chrootArgs, args...)
-	return exec.Command("chroot", chrootArgs...).CombinedOutput()
+	command := exec.CommandContext(ctx, "chroot", chrootArgs...) //nolint:gosec
+	// Bound the wait for inherited output pipes after canceling the process.
+	command.WaitDelay = gpuFreeCheckInterval
+	output, err := command.CombinedOutput()
+	if ctx.Err() != nil {
+		return output, ctx.Err()
+	}
+	return output, err
 }

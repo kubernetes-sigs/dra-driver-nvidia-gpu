@@ -42,9 +42,8 @@ func (m *mockNVMLDevice) GetFieldValues(values []nvml.FieldValue) nvml.Return {
 	return m.getFieldValuesFunc(values)
 }
 
-// mockHealthMonitor implements deviceHealthMonitor for testing healthEventToTaint.
+// mockHealthMonitor supplies a controllable heartbeat for health reports.
 type mockHealthMonitor struct {
-	nonFatalXids map[uint64]bool
 	// heartbeat is returned by LastHeartbeat, in Unix nanoseconds; zero
 	// means the monitor is working. Atomic because a health watcher reads it
 	// while a test changes it.
@@ -56,19 +55,13 @@ func (m *mockHealthMonitor) setHeartbeat(t time.Time) { m.heartbeat.Store(t.Unix
 func (m *mockHealthMonitor) Start(context.Context) error          { return nil }
 func (m *mockHealthMonitor) Stop()                                {}
 func (m *mockHealthMonitor) Unhealthy() <-chan *DeviceHealthEvent { return nil }
+func (m *mockHealthMonitor) IsMonitored(PCIBusID) bool            { return true }
 func (m *mockHealthMonitor) LastHeartbeat() time.Time {
 	if ns := m.heartbeat.Load(); ns != 0 {
 		return time.Unix(0, ns)
 	}
 	return time.Now()
 }
-func (m *mockHealthMonitor) IsEventNonFatal(e *DeviceHealthEvent) bool {
-	if e.EventType == HealthEventXID {
-		return m.nonFatalXids[e.EventData]
-	}
-	return false
-}
-
 func TestAddOrUpdateTaint_NewTaint(t *testing.T) {
 	dev := &AllocatableDevice{}
 	taint := &resourceapi.DeviceTaint{
@@ -219,14 +212,9 @@ func TestPartGetDeviceIncludesHealthTaints(t *testing.T) {
 }
 
 func TestHealthEventToTaint(t *testing.T) {
-	monitor := &mockHealthMonitor{
-		nonFatalXids: map[uint64]bool{13: true, 31: true},
-	}
-
 	tests := []struct {
 		name           string
 		event          *DeviceHealthEvent
-		monitor        deviceHealthMonitor
 		expectedKey    string
 		expectedValue  string
 		expectedEffect resourceapi.DeviceTaintEffect
@@ -237,39 +225,26 @@ func TestHealthEventToTaint(t *testing.T) {
 				EventType: HealthEventXID,
 				EventData: 48,
 			},
-			monitor:        monitor,
 			expectedKey:    TaintKeyXID,
 			expectedValue:  "48",
 			expectedEffect: resourceapi.DeviceTaintEffectNoSchedule,
 		},
 		{
-			name: "non-fatal XID (skipped)",
+			name: "non-fatal XID",
 			event: &DeviceHealthEvent{
 				EventType: HealthEventXID,
 				EventData: 13,
+				NonFatal:  true,
 			},
-			monitor:        monitor,
 			expectedKey:    TaintKeyXID,
 			expectedValue:  "13",
 			expectedEffect: resourceapi.DeviceTaintEffectNone,
-		},
-		{
-			name: "XID with nil monitor defaults to fatal",
-			event: &DeviceHealthEvent{
-				EventType: HealthEventXID,
-				EventData: 13,
-			},
-			monitor:        nil,
-			expectedKey:    TaintKeyXID,
-			expectedValue:  "13",
-			expectedEffect: resourceapi.DeviceTaintEffectNoSchedule,
 		},
 		{
 			name: "GPU lost",
 			event: &DeviceHealthEvent{
 				EventType: HealthEventGPULost,
 			},
-			monitor:        monitor,
 			expectedKey:    TaintKeyGPULost,
 			expectedValue:  "",
 			expectedEffect: resourceapi.DeviceTaintEffectNoSchedule,
@@ -279,7 +254,6 @@ func TestHealthEventToTaint(t *testing.T) {
 			event: &DeviceHealthEvent{
 				EventType: HealthEventUnmonitored,
 			},
-			monitor:        monitor,
 			expectedKey:    TaintKeyUnmonitored,
 			expectedValue:  "",
 			expectedEffect: resourceapi.DeviceTaintEffectNone,
@@ -289,7 +263,6 @@ func TestHealthEventToTaint(t *testing.T) {
 			event: &DeviceHealthEvent{
 				EventType: DeviceHealthEventType("bogus"),
 			},
-			monitor:        monitor,
 			expectedKey:    TaintKeyUnmonitored,
 			expectedValue:  "",
 			expectedEffect: resourceapi.DeviceTaintEffectNone,
@@ -298,7 +271,7 @@ func TestHealthEventToTaint(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			taint := healthEventToTaint(tc.monitor, tc.event)
+			taint := healthEventToTaint(tc.event)
 			assert.Equal(t, tc.expectedKey, taint.Key)
 			assert.Equal(t, tc.expectedValue, taint.Value)
 			assert.Equal(t, tc.expectedEffect, taint.Effect)
@@ -424,7 +397,7 @@ func TestQueryGPURecoveryAction(t *testing.T) {
 	}
 }
 
-func TestIsEventNonFatal(t *testing.T) {
+func TestIsXIDNonFatal(t *testing.T) {
 	const (
 		pciBusID = "0000:01:00.0"
 		xid      = uint64(43)
@@ -434,7 +407,6 @@ func TestIsEventNonFatal(t *testing.T) {
 		eventType DeviceHealthEventType
 		action    nvml.DeviceGpuRecoveryAction
 		ignored   bool
-		mig       bool
 		handleRet nvml.Return
 		queryRet  nvml.Return
 		fieldRet  nvml.Return
@@ -443,12 +415,6 @@ func TestIsEventNonFatal(t *testing.T) {
 		"recovery action none is non-fatal": {
 			eventType: HealthEventXID,
 			action:    nvml.GPU_RECOVERY_ACTION_NONE,
-			want:      true,
-		},
-		"MIG event queries the parent GPU": {
-			eventType: HealthEventXID,
-			action:    nvml.GPU_RECOVERY_ACTION_NONE,
-			mig:       true,
 			want:      true,
 		},
 		"GPU reset is fatal": {
@@ -516,17 +482,6 @@ func TestIsEventNonFatal(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			parent := &GpuInfo{UUID: "GPU-parent-1", pciBusID: pciBusID}
-			affectedDevice := &AllocatableDevice{Gpu: parent}
-			if tc.mig {
-				affectedDevice = &AllocatableDevice{
-					MigStatic: &MigDeviceInfo{
-						ParentUUID: parent.UUID,
-						parent:     parent,
-					},
-				}
-			}
-
 			device := newMockRecoveryActionDevice(
 				t,
 				tc.action,
@@ -554,26 +509,17 @@ func TestIsEventNonFatal(t *testing.T) {
 				nvmllib:     nvmllib,
 				skippedXids: skippedXids,
 			}
-			event := &DeviceHealthEvent{
-				EventType: tc.eventType,
-				EventData: xid,
+			event := &DeviceHealthEvent{EventType: tc.eventType, EventData: xid}
+			if event.EventType == HealthEventXID {
+				event.NonFatal = monitor.isXIDNonFatal(pciBusID, xid)
+				assert.Equal(t, 1, nvmllib.deviceGetHandleByPciBusIdCalls)
 			}
-			if tc.eventType == HealthEventXID {
-				event.Devices = []*AllocatableDevice{affectedDevice}
+			assert.Equal(t, tc.want, event.NonFatal)
+			wantQueries := 0
+			if event.EventType == HealthEventXID && tc.handleRet == nvml.SUCCESS {
+				wantQueries = 1
 			}
-
-			assert.Equal(t, tc.want, monitor.IsEventNonFatal(event))
-
-			wantHandleCalls := 0
-			wantQueryCalls := 0
-			if tc.eventType == HealthEventXID {
-				wantHandleCalls = 1
-				if tc.handleRet == nvml.SUCCESS {
-					wantQueryCalls = 1
-				}
-			}
-			assert.Equal(t, wantHandleCalls, nvmllib.deviceGetHandleByPciBusIdCalls)
-			assert.Equal(t, wantQueryCalls, device.getFieldValuesCalls)
+			assert.Equal(t, wantQueries, device.getFieldValuesCalls)
 		})
 	}
 }
@@ -640,7 +586,7 @@ func TestAllocatableDevicesFindDynamicMIGBySpec(t *testing.T) {
 	}
 }
 
-func TestResolveDeviceByEventAddressUsesGPUUUIDIndex(t *testing.T) {
+func TestMIGScopedXID(t *testing.T) {
 	parent := &GpuInfo{UUID: "GPU-parent-1", minor: 0, pciBusID: "0000:01:00.0"}
 	staticMIG := &AllocatableDevice{
 		MigStatic: &MigDeviceInfo{
@@ -650,6 +596,12 @@ func TestResolveDeviceByEventAddressUsesGPUUUIDIndex(t *testing.T) {
 			parent:     parent},
 	}
 	monitor := &nvmlDeviceHealthMonitor{
+		nvmllib: &mockNVMLLibrary{
+			deviceGetHandleByPciBusIdFunc: func(busID string) (nvml.Device, nvml.Return) {
+				require.Equal(t, parent.pciBusID, busID)
+				return newMockRecoveryActionDevice(t, nvml.GPU_RECOVERY_ACTION_GPU_RESET, nvml.SUCCESS, nvml.SUCCESS, nvml.VALUE_TYPE_UNSIGNED_INT), nvml.SUCCESS
+			},
+		},
 		perGPUAllocatable: &PerGPUAllocatableDevices{
 			allocatablesMap: map[PCIBusID]AllocatableDevices{
 				parent.pciBusID: {
@@ -657,20 +609,98 @@ func TestResolveDeviceByEventAddressUsesGPUUUIDIndex(t *testing.T) {
 				},
 			},
 		},
-		gpuInfosByUUID: map[string]*GpuInfo{parent.UUID: parent},
 	}
 
-	got, err := monitor.resolveDeviceByEventAddress(parent.UUID, nil, 2, 3)
+	got, err := monitor.xidHealthEvent(parent.pciBusID, parent.UUID, nil, 2, 3, 79)
 	require.NoError(t, err)
-	require.Equal(t, staticMIG, got)
+	require.NotNil(t, got)
+	require.Equal(t, []*AllocatableDevice{staticMIG}, got.Devices)
+	require.False(t, got.ParentXID)
 
-	got, err = monitor.resolveDeviceByEventAddress(parent.UUID, nil, FullGPUInstanceID, 3)
+	got, err = monitor.xidHealthEvent(parent.pciBusID, parent.UUID, nil, FullGPUInstanceID, 3, 79)
 	require.Nil(t, got)
 	require.NoError(t, err)
 
-	_, err = monitor.resolveDeviceByEventAddress("GPU-unknown", nil, 2, 3)
-	require.ErrorContains(t, err, "failed to find parent GPU UUID")
+	got, err = monitor.xidHealthEvent(parent.pciBusID, "GPU-unknown", nil, 2, 3, 79)
+	require.ErrorContains(t, err, "no allocatable MIG device for parent GPU GPU-unknown, GI=2, CI=3")
+	require.Nil(t, got)
+}
 
+func TestWholeGPUXIDAffectsOnlyItsNativeDevices(t *testing.T) {
+	for name, tc := range map[string]struct {
+		action        nvml.DeviceGpuRecoveryAction
+		migOnly       bool
+		static        bool
+		wantGPU       bool
+		wantMIG       bool
+		wantParentXID bool
+	}{
+		"fatal on dynamic MIG and full GPU": {action: nvml.GPU_RECOVERY_ACTION_GPU_RESET, wantGPU: true, wantMIG: true, wantParentXID: true},
+		"fatal on static MIG-only GPU":      {action: nvml.GPU_RECOVERY_ACTION_GPU_RESET, migOnly: true, static: true, wantMIG: true, wantParentXID: true},
+		"fatal on dynamic MIG-only GPU":     {action: nvml.GPU_RECOVERY_ACTION_GPU_RESET, migOnly: true, wantMIG: true, wantParentXID: true},
+		"non-fatal remains on full GPU":     {action: nvml.GPU_RECOVERY_ACTION_NONE, wantGPU: true},
+		"non-fatal on MIG-only GPU":         {action: nvml.GPU_RECOVERY_ACTION_NONE, migOnly: true, static: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			parent := &GpuInfo{UUID: "GPU-parent", pciBusID: "0000:01:00.0"}
+			gpu := &AllocatableDevice{Gpu: parent}
+			mig := &AllocatableDevice{MigDynamic: &MigSpec{Parent: parent}}
+			if tc.static {
+				mig = &AllocatableDevice{MigStatic: &MigDeviceInfo{parent: parent, ParentUUID: parent.UUID}}
+			}
+			siblings := AllocatableDevices{"mig": mig, "vfio": {Vfio: &VfioDeviceInfo{PciBusID: parent.pciBusID}}}
+			var secondMIG *AllocatableDevice
+			if tc.migOnly && !tc.static {
+				secondMIG = &AllocatableDevice{MigDynamic: &MigSpec{
+					Parent:    parent,
+					Placement: nvml.GpuInstancePlacement{Start: 1},
+				}}
+				siblings["second-mig"] = secondMIG
+			}
+			if !tc.migOnly {
+				siblings["gpu"] = gpu
+			}
+			nvmlGPU := newMockRecoveryActionDevice(t, tc.action, nvml.SUCCESS, nvml.SUCCESS, nvml.VALUE_TYPE_UNSIGNED_INT)
+			monitor := &nvmlDeviceHealthMonitor{
+				nvmllib: &mockNVMLLibrary{
+					deviceGetHandleByPciBusIdFunc: func(busID string) (nvml.Device, nvml.Return) {
+						require.Equal(t, parent.pciBusID, busID)
+						return nvmlGPU, nvml.SUCCESS
+					},
+				},
+				perGPUAllocatable: &PerGPUAllocatableDevices{
+					allocatablesMap: map[PCIBusID]AllocatableDevices{
+						parent.pciBusID: siblings,
+						"0000:02:00.0":  {"other-gpu": {Gpu: &GpuInfo{}}},
+					},
+				},
+			}
+
+			pciBusID, found := monitor.perGPUAllocatable.gpuPCIBusIDByUUID(parent.UUID)
+			require.True(t, found)
+			event, err := monitor.xidHealthEvent(pciBusID, parent.UUID, nil, FullGPUInstanceID, FullGPUInstanceID, 79)
+			require.NoError(t, err)
+			require.Equal(t, 1, nvmlGPU.getFieldValuesCalls)
+			var want []*AllocatableDevice
+			if tc.wantGPU {
+				want = append(want, gpu)
+			}
+			if tc.wantMIG {
+				want = append(want, mig)
+				if secondMIG != nil {
+					want = append(want, secondMIG)
+				}
+			}
+			if len(want) == 0 {
+				require.Nil(t, event)
+				return
+			}
+			require.NotNil(t, event)
+			assert.ElementsMatch(t, want, event.Devices)
+			assert.Equal(t, tc.wantParentXID, event.ParentXID)
+			assert.Equal(t, !tc.wantParentXID, event.NonFatal)
+		})
+	}
 }
 
 func TestAllocatableDevicesFindRejectsWrongParent(t *testing.T) {
@@ -793,11 +823,10 @@ func TestSendBatchedHealthEvent(t *testing.T) {
 	})
 }
 
-func TestSendHealthEventForAllDevices(t *testing.T) {
+func TestGPULostEventWithoutPassthrough(t *testing.T) {
 	devA := &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-a"}}
 	devB := &AllocatableDevice{MigStatic: &MigDeviceInfo{ParentUUID: "GPU-a"}}
 	m := &nvmlDeviceHealthMonitor{
-		unhealthy: make(chan *DeviceHealthEvent, 1),
 		perGPUAllocatable: &PerGPUAllocatableDevices{
 			allocatablesMap: map[PCIBusID]AllocatableDevices{
 				"0000:01:00.0": {"gpu": devA, "mig": devB},
@@ -805,24 +834,20 @@ func TestSendHealthEventForAllDevices(t *testing.T) {
 		},
 	}
 
-	m.sendHealthEventForAllDevices(HealthEventGPULost)
-
-	require.Len(t, m.unhealthy, 1)
-	event := <-m.unhealthy
+	event := m.gpuLostEvent()
 	assert.Equal(t, HealthEventGPULost, event.EventType)
 	assert.Len(t, event.Devices, 2)
 }
 
-func TestResolveDeviceByEventAddressUnknownPCIBus(t *testing.T) {
+func TestXIDUnknownPCIBus(t *testing.T) {
 	parent := &GpuInfo{index: 0, UUID: "GPU-parent-1", pciBusID: "0000:01:00.0"}
 	monitor := &nvmlDeviceHealthMonitor{
 		perGPUAllocatable: &PerGPUAllocatableDevices{
 			allocatablesMap: map[PCIBusID]AllocatableDevices{},
 		},
-		gpuInfosByUUID: map[string]*GpuInfo{parent.UUID: parent},
 	}
 
-	_, err := monitor.resolveDeviceByEventAddress(parent.UUID, nil, FullGPUInstanceID, FullGPUInstanceID)
+	_, err := monitor.xidHealthEvent(parent.pciBusID, parent.UUID, nil, FullGPUInstanceID, FullGPUInstanceID, 79)
 	require.ErrorContains(t, err, "failed to find PCI Bus ID")
 }
 
@@ -834,6 +859,31 @@ type fakeEventSet struct {
 
 func (f *fakeEventSet) Wait(uint32) (nvml.EventData, nvml.Return) { return f.wait() }
 
+type unreadableUUIDDevice struct{ nvml.Device }
+
+func (unreadableUUIDDevice) GetUUID() (string, nvml.Return) {
+	return "", nvml.ERROR_UNKNOWN
+}
+
+func TestWaitForHealthEventSkipsXIDWithoutGPUUUID(t *testing.T) {
+	m := &nvmlDeviceHealthMonitor{
+		eventSet: &fakeEventSet{wait: func() (nvml.EventData, nvml.Return) {
+			return nvml.EventData{
+				Device:    unreadableUUIDDevice{},
+				EventType: nvml.EventTypeXidCriticalError,
+				EventData: 79,
+			}, nvml.SUCCESS
+		}},
+		perGPUAllocatable: &PerGPUAllocatableDevices{
+			allocatablesMap: map[PCIBusID]AllocatableDevices{
+				"0000:01:00.0": {"gpu": {Gpu: &GpuInfo{UUID: "GPU-peer"}}},
+			},
+		},
+	}
+
+	require.Nil(t, m.waitForHealthEvent(500))
+}
+
 // TestNvmlDeviceHealthMonitor_Heartbeat checks that the heartbeat advances
 // only while NVML actually answers the event wait, so that a monitor whose
 // wait keeps failing stops vouching for healthy devices.
@@ -842,6 +892,7 @@ func TestNvmlDeviceHealthMonitor_Heartbeat(t *testing.T) {
 	waitRet.Store(int32(nvml.ERROR_UNKNOWN))
 	var waits atomic.Int64
 	m := &nvmlDeviceHealthMonitor{
+		registrationComplete: true,
 		eventSet: &fakeEventSet{wait: func() (nvml.EventData, nvml.Return) {
 			waits.Add(1)
 			time.Sleep(time.Millisecond)

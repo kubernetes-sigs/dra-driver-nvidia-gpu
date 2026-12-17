@@ -27,11 +27,13 @@ import (
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"github.com/stretchr/testify/require"
 	resourceapi "k8s.io/api/resource/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/dynamic-resource-allocation/resourceslice"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	cperrors "k8s.io/kubernetes/pkg/kubelet/checkpointmanager/errors"
 
+	configapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flock"
 )
@@ -130,6 +132,127 @@ func TestGenerateSliceForGPU(t *testing.T) {
 			require.Empty(t, device.ConsumesCounters)
 		}
 	})
+}
+
+func TestCheckpointedSliceTaints(t *testing.T) {
+	setVfioTestFeatureGate(t, featuregates.PassthroughSupport, true)
+	const pci = "0000:01:00.0"
+	const bootID = "same-boot"
+	saved := resourceslice.Slice{
+		Devices:        []resourceapi.Device{{Name: "gpu-0"}, {Name: "gpu-0-mig-1g10gb-19-0"}, {Name: "gpu-vfio-0"}},
+		SharedCounters: []resourceapi.CounterSet{{Name: "stored-counters"}},
+	}
+	saved.Devices[0].Taints = []resourceapi.DeviceTaint{{Key: TaintKeyXID, Value: "48", Effect: resourceapi.DeviceTaintEffectNoSchedule}}
+	saved.Devices[1].Taints = []resourceapi.DeviceTaint{{Key: TaintKeyUnmonitored, Effect: resourceapi.DeviceTaintEffectNone}}
+	liveTaint := resourceapi.DeviceTaint{Key: TaintKeyXID, Value: "79", Effect: resourceapi.DeviceTaintEffectNoSchedule}
+
+	for name, tc := range map[string]struct {
+		healthEnabled  bool
+		liveGPU        bool
+		liveGPUTainted bool
+	}{
+		"saved taints survive restart":            {healthEnabled: true},
+		"live GPU does not replace saved XID":     {healthEnabled: true, liveGPU: true, liveGPUTainted: true},
+		"fresh GPU does not clear saved XID":      {healthEnabled: true, liveGPU: true},
+		"health disabled still uses saved taints": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setVfioTestFeatureGate(t, featuregates.NVMLDeviceHealthCheck, tc.healthEnabled)
+			state := newSliceCheckpointTestState(t)
+			vfio := &AllocatableDevice{Vfio: newPartTestVfio(nil)}
+			devices := AllocatableDevices{vfio.CanonicalName(): vfio}
+			if tc.liveGPU {
+				gpu := &AllocatableDevice{Gpu: newTestGpuInfo(nil)}
+				devices[gpu.CanonicalName()] = gpu
+				if tc.liveGPUTainted {
+					require.True(t, state.AddDeviceTaint(gpu, &liveTaint))
+				}
+			}
+			state.perGPUAllocatable = &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{pci: devices}}
+
+			require.NoError(t, state.checkpointManager.CreateCheckpoint(DriverPluginSliceCheckpointFileBasename,
+				&SliceCheckpoint{V1: &SliceCheckpointV1{NodeBootID: bootID, SliceByPCIBusID: ResourceSliceByPCIBusIDV1{pci: saved}}}))
+			cp, err := state.reconcileSliceCheckpoint(t.Context(), []string{DriverPluginSliceCheckpointFileBasename}, bootID)
+			require.NoError(t, err)
+
+			state.RLockTaints()
+			got := state.generateSliceForGPU(cp.V1.SliceByPCIBusID, pci)
+			state.RUnlockTaints()
+			require.Equal(t, saved, got)
+			require.Equal(t, saved, cp.V1.SliceByPCIBusID[pci])
+		})
+	}
+}
+
+type checkpointTestHealthMonitor struct{}
+
+func (checkpointTestHealthMonitor) Suspend() error { return nvml.ERROR_UNKNOWN }
+func (checkpointTestHealthMonitor) Resume()        {}
+
+func TestVfioSliceCheckpointCapturesTaintsAtSave(t *testing.T) {
+	setVfioTestFeatureGate(t, featuregates.DynamicMIG, true)
+	setVfioTestFeatureGate(t, featuregates.PassthroughSupport, true)
+	setVfioTestFeatureGate(t, featuregates.NVMLDeviceHealthCheck, true)
+
+	state := newSliceCheckpointTestState(t)
+	gpu := &AllocatableDevice{Gpu: newPartTestGpu(PartCapacityMap{"memory": intcap(int64(20) << 30)}, 2)}
+	mig := &AllocatableDevice{MigDynamic: newPartTestMigSpec(gpu.Gpu, 0, 1)}
+	vfio := &AllocatableDevice{Vfio: newPartTestVfio(gpu.Gpu)}
+	pci := gpu.Gpu.pciBusID
+	state.perGPUAllocatable = &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{pci: {
+		gpu.CanonicalName(): gpu, mig.CanonicalName(): mig, vfio.CanonicalName(): vfio,
+	}}}
+	state.cdi = &CDIHandler{vfiocdi: &vfioCDIHandler{}}
+	state.nvmlHealthMonitor = checkpointTestHealthMonitor{}
+
+	taint := resourceapi.DeviceTaint{Key: TaintKeyXID, Value: "79", Effect: resourceapi.DeviceTaintEffectNoSchedule}
+	require.True(t, state.AddDeviceTaint(gpu, &taint))
+	state.RLockTaints()
+	want := state.generateSliceForGPU(nil, pci)
+	state.RUnlockTaints()
+	require.Len(t, want.Devices, 3)
+	require.NotEmpty(t, want.SharedCounters)
+
+	const peerPCI = "0000:02:00.0"
+	ctx := t.Context()
+	require.NoError(t, state.checkpointManager.CreateCheckpoint(DriverPluginSliceCheckpointFileBasename,
+		&SliceCheckpoint{V1: &SliceCheckpointV1{SliceByPCIBusID: ResourceSliceByPCIBusIDV1{peerPCI: {
+			Devices: []resourceapi.Device{{Name: "gpu-1", Taints: []resourceapi.DeviceTaint{taint}}},
+		}}}}))
+
+	// Stop after saving the snapshot and before touching any hardware.
+	_, err := state.applyVfioDeviceConfig(ctx, configapi.DefaultVfioDeviceConfig(), nil,
+		[]*resourceapi.DeviceRequestAllocationResult{{Device: vfio.CanonicalName()}})
+	require.ErrorIs(t, err, nvml.ERROR_UNKNOWN)
+	cp, err := state.getSliceCheckpoint(ctx)
+	require.NoError(t, err)
+	got := cp.V1.SliceByPCIBusID[pci]
+	require.True(t, apiequality.Semantic.DeepEqual(want, got), "expected checkpoint to preserve devices and taints as saved, got %+v", got)
+	require.Equal(t, []resourceapi.Device{{Name: "gpu-1", Taints: []resourceapi.DeviceTaint{taint}}}, cp.V1.SliceByPCIBusID[peerPCI].Devices)
+
+	// Prepare never switched drivers. A later XID updates the live MIG
+	// record, but publication uses the snapshot until cleanup removes it.
+	lateTaint := resourceapi.DeviceTaint{Key: TaintKeyXID, Value: "48", Effect: resourceapi.DeviceTaintEffectNoSchedule}
+	require.True(t, state.AddDeviceTaint(mig, &lateTaint))
+	state.RLockTaints()
+	published := state.generateSliceForGPU(cp.V1.SliceByPCIBusID, pci)
+	state.RUnlockTaints()
+	require.Equal(t, got, published)
+
+	require.NoError(t, state.deleteGPUsFromSliceCheckpoint(ctx, pci))
+	cp, err = state.getSliceCheckpoint(ctx)
+	require.NoError(t, err)
+	require.NotContains(t, cp.V1.SliceByPCIBusID, pci)
+	state.RLockTaints()
+	published = state.generateSliceForGPU(cp.V1.SliceByPCIBusID, pci)
+	state.RUnlockTaints()
+	wantPublished := want.DeepCopy()
+	for i := range wantPublished.Devices {
+		if wantPublished.Devices[i].Name == mig.CanonicalName() {
+			wantPublished.Devices[i].Taints = []resourceapi.DeviceTaint{lateTaint}
+		}
+	}
+	require.Equal(t, *wantPublished, published)
 }
 
 func newSliceCheckpointTestState(t *testing.T) *DeviceState {

@@ -524,11 +524,16 @@ func TestValidateFeatureGates(t *testing.T) {
 			description: "should be valid when only DynamicMIG is enabled",
 		},
 		{
-			name:         "PassthroughSupport enabled with NVMLDeviceHealthCheck",
-			fgMap:        map[featuregate.Feature]bool{PassthroughSupport: true, NVMLDeviceHealthCheck: true},
-			expectError:  true,
-			errorMessage: "feature gate PassthroughSupport is currently mutually exclusive with NVMLDeviceHealthCheck",
-			description:  "should fail when both PassthroughSupport and NVMLDeviceHealthCheck are enabled",
+			name:        "PassthroughSupport enabled with NVMLDeviceHealthCheck",
+			fgMap:       map[featuregate.Feature]bool{PassthroughSupport: true, NVMLDeviceHealthCheck: true},
+			expectError: false,
+			description: "should allow NVML health checks for GPUs still bound to NVIDIA",
+		},
+		{
+			name:        "PassthroughSupport and DynamicMIG enabled with NVMLDeviceHealthCheck",
+			fgMap:       map[featuregate.Feature]bool{PassthroughSupport: true, DynamicMIG: true, NVMLDeviceHealthCheck: true},
+			expectError: false,
+			description: "should allow health monitoring on mixed-workload nodes",
 		},
 		{
 			name:        "Only PassthroughSupport enabled",

@@ -49,18 +49,19 @@ type deviceHealthMonitor interface {
 	Start(context.Context) error
 	Stop()
 	Unhealthy() <-chan *DeviceHealthEvent
-	// Allows the driver to query the HealthMonitor's health policy
-	IsEventNonFatal(event *DeviceHealthEvent) bool
+	IsMonitored(PCIBusID) bool
 	// LastHeartbeat returns when the monitor last heard from NVML, so that
 	// health is not reported as Healthy by a monitor that has stopped working.
 	LastHeartbeat() time.Time
 }
 
 type driver struct {
-	client              coreclientset.Interface
-	pluginhelper        *kubeletplugin.Helper
-	state               *DeviceState
-	pulock              *flock.Flock
+	client       coreclientset.Interface
+	pluginhelper *kubeletplugin.Helper
+	state        *DeviceState
+	pulock       *flock.Flock
+	// publishMu keeps a publish from overwriting a newer inventory snapshot.
+	publishMu           sync.Mutex
 	healthcheck         *healthcheck
 	deviceHealthMonitor deviceHealthMonitor
 	wg                  sync.WaitGroup
@@ -151,6 +152,23 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 		}
 		driver.deviceHealthMonitor = deviceHealthMonitor
 
+		if manager := state.vfioPciManager; manager != nil {
+			state.nvmlHealthMonitor = deviceHealthMonitor
+			// The inventory can retain NVIDIA siblings even while the GPU
+			// is bound to VFIO. Check the actual binding before attaching.
+			deviceHealthMonitor.shouldRegisterGPU = func(busID PCIBusID) bool {
+				if manager.isDriverSwitchInflight(busID) {
+					return false
+				}
+				boundDriver, err := getDriver(pciDevicesPath, busID)
+				if err != nil {
+					klog.V(4).Infof("Unable to check driver binding for GPU %s: %v", busID, err)
+					return false
+				}
+				return boundDriver == nvidiaDriver
+			}
+		}
+
 		// Events recorded after registration remain queued until Start begins
 		// waiting after the kubelet helper is available.
 		if err := deviceHealthMonitor.RegisterEvents(); err != nil {
@@ -205,10 +223,10 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 		// starts. Publish the initial ResourceSlices first, so subsequent health
 		// updates republish tainted resources without an initial snapshot
 		// overwriting them.
-		// TODO: NVML does not replay XIDs emitted before registration. Because
-		// health taints are not persisted, a restart can advertise a device as
-		// healthy unless the fault emits another event. Persist health state or
-		// validate recovery before clearing taints during startup.
+		// TODO: NVML does not replay XIDs emitted before registration. A
+		// saved VFIO slice can retain its taints, but the monitor does not
+		// restore live faults on restart. Persist health state or validate
+		// recovery before clearing taints during startup.
 		driver.wg.Add(1)
 		go func() {
 			defer driver.wg.Done()
@@ -440,6 +458,17 @@ func (d *driver) nodeUnprepareResource(ctx context.Context, claimRef kubeletplug
 }
 
 func (d *driver) publishResources(ctx context.Context, config *Config) error {
+	return d.publishResourceSnapshot(ctx, config, d.pluginhelper.PublishResources)
+}
+
+// Passing submit separately lets tests hold a submission open without
+// bypassing the publication lock used by the driver.
+func (d *driver) publishResourceSnapshot(ctx context.Context, config *Config, submit func(context.Context, resourceslice.DriverResources) error) error {
+	// Serialize snapshot creation and submission. Otherwise Unprepare on
+	// GPU A can snapshot before a fatal XID taints GPU B, then submit after
+	// the health handler and hide B's taint from the scheduler.
+	d.publishMu.Lock()
+	defer d.publishMu.Unlock()
 
 	if featuregates.Enabled(featuregates.DynamicMIG) || featuregates.Enabled(featuregates.PassthroughSupport) {
 		// From KEP 4815: "we will add client-side validation in the
@@ -453,10 +482,7 @@ func (d *driver) publishResources(ctx context.Context, config *Config) error {
 		d.state.RLockTaints()
 		resources := d.GenerateDriverResources(ctx, config.flags.nodeName)
 		d.state.RUnlockTaints()
-		if err := d.pluginhelper.PublishResources(ctx, resources); err != nil {
-			return err
-		}
-		return nil
+		return submit(ctx, resources)
 	}
 
 	// Enumerate the set of GPU, MIG and VFIO devices and publish them
@@ -476,12 +502,7 @@ func (d *driver) publishResources(ctx context.Context, config *Config) error {
 		},
 	}
 
-	if err := d.pluginhelper.PublishResources(ctx, resources); err != nil {
-		return err
-	}
-
-	return nil
-
+	return submit(ctx, resources)
 }
 
 func (d *driver) deviceHealthEvents(ctx context.Context) {
@@ -498,15 +519,11 @@ func (d *driver) deviceHealthEvents(ctx context.Context) {
 				return
 			}
 
-			taint := healthEventToTaint(d.deviceHealthMonitor, event)
-			modified := false
-			for _, dev := range event.Devices {
-				klog.Warningf("Received %s health event for device %s", event.EventType, dev.CanonicalName())
-				if d.state.AddDeviceTaint(dev, taint) {
-					modified = true
-				}
+			taint := healthEventToTaint(event)
+			for _, device := range event.Devices {
+				klog.Warningf("Received %s health event for device %s", event.EventType, device.CanonicalName())
 			}
-			if !modified {
+			if !d.state.addDeviceTaints(event.Devices, taint, event.ParentXID) {
 				continue
 			}
 
@@ -526,7 +543,8 @@ func (d *driver) deviceHealthEvents(ctx context.Context) {
 
 			// NOTE: GPU_LOST and unmonitored events are already batched at the
 			// sender (all affected devices arrive in a single DeviceHealthEvent).
-			// XID events are still per-device and may cause repeated publishes.
+			// Fatal full-GPU XIDs also batch affected devices. Separate events
+			// may still cause repeated publishes.
 			// TODO: Add receiver-side event aggregation before PublishResources.
 			// Evaluate two strategies:
 			// 1. Channel drain: non-blocking pull of all pending events (Pro: zero latency; Con: susceptible to NVML lag).

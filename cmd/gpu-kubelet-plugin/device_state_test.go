@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -31,9 +32,11 @@ import (
 	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilcache "k8s.io/apimachinery/pkg/util/cache"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/component-base/featuregate"
+	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/mount-utils"
 	"k8s.io/utils/ptr"
 
@@ -854,14 +857,17 @@ func TestSharingReferenceCountingHelpers(t *testing.T) {
 }
 
 type testFMClient struct {
-	partitions     []fabricmanager.Partition
-	activatedIDs   []int
-	deactivatedIDs []int
+	partitions       []fabricmanager.Partition
+	activatedIDs     []int
+	deactivatedIDs   []int
+	partitionQueries int
+	onDeactivate     func() error
 }
 
 func (c *testFMClient) Init() error     { return nil }
 func (c *testFMClient) Shutdown() error { return nil }
 func (c *testFMClient) GetSupportedFabricPartitions() ([]fabricmanager.Partition, error) {
+	c.partitionQueries++
 	return c.partitions, nil
 }
 func (c *testFMClient) ActivateFabricPartition(id int) error {
@@ -875,6 +881,11 @@ func (c *testFMClient) ActivateFabricPartition(id int) error {
 }
 func (c *testFMClient) DeactivateFabricPartition(id int) error {
 	c.deactivatedIDs = append(c.deactivatedIDs, id)
+	if c.onDeactivate != nil {
+		if err := c.onDeactivate(); err != nil {
+			return err
+		}
+	}
 	for i := range c.partitions {
 		if c.partitions[i].ID == id {
 			c.partitions[i].IsActive = false
@@ -884,6 +895,86 @@ func (c *testFMClient) DeactivateFabricPartition(id int) error {
 }
 func (c *testFMClient) IsFabricPartitionActive(id int) (bool, error) {
 	return false, nil
+}
+
+func TestUnprepareDeactivatesFabricPartitionOnce(t *testing.T) {
+	setVfioTestFeatureGate(t, featuregates.FabricManagerPartitioning, true)
+	setVfioTestFeatureGate(t, featuregates.PassthroughSupport, false)
+	setVfioTestFeatureGate(t, featuregates.MPSSupport, false)
+	setVfioTestFeatureGate(t, featuregates.TimeSlicingSettings, false)
+
+	fmErr := errors.New("fabric manager unavailable")
+	for name, tc := range map[string]struct {
+		checkpointState ClaimCheckpointState
+		deactivateErr   error
+	}{
+		"partial prepare":      {checkpointState: ClaimCheckpointStatePrepareStarted},
+		"completed prepare":    {checkpointState: ClaimCheckpointStatePrepareCompleted},
+		"fabric manager error": {checkpointState: ClaimCheckpointStatePrepareCompleted, deactivateErr: fmErr},
+	} {
+		t.Run(name, func(t *testing.T) {
+			const (
+				claimUID = "claim"
+				gpuUUID  = "GPU-0000"
+				pci      = "0000:01:00.0"
+				name     = "gpu-0"
+			)
+			claim := PreparedClaim{
+				CheckpointState: tc.checkpointState,
+				Status: resourceapi.ResourceClaimStatus{
+					Allocation: &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{
+							Results: []resourceapi.DeviceRequestAllocationResult{{Driver: DriverName, Device: name}},
+						},
+					},
+				},
+			}
+			if tc.checkpointState == ClaimCheckpointStatePrepareCompleted {
+				claim.PreparedDevices = PreparedDevices{{Devices: PreparedDeviceList{{Gpu: &PreparedGpu{
+					Info:   &GpuLiveTuple{UUID: gpuUUID},
+					Device: &CheckpointedDevice{DeviceName: name},
+				}}}}}
+			}
+			state := newCleanupTestDeviceState(t, &Checkpoint{V3: &CheckpointV3{
+				PreparedClaims: PreparedClaimsByUID{claimUID: claim},
+			}})
+			state.config = &Config{flags: &Flags{}}
+			state.nvdevlib = &deviceLib{}
+			state.cdi = &CDIHandler{cdiRoot: t.TempDir()}
+			state.localIPCManager = NewLocalIPCManager(t.TempDir(), mount.NewFakeMounter(nil))
+			state.perGPUAllocatable = &PerGPUAllocatableDevices{
+				allocatablesMap: map[PCIBusID]AllocatableDevices{pci: {name: {Gpu: &GpuInfo{
+					UUID: gpuUUID, pciBusID: pci, gpuModuleID: 1,
+				}}}},
+			}
+			client := &testFMClient{
+				partitions: []fabricmanager.Partition{{
+					ID: 1, IsActive: true, GPUs: []fabricmanager.PartitionGPU{{PhysicalID: 1, UUID: gpuUUID}},
+				}},
+				onDeactivate: func() error { return tc.deactivateErr },
+			}
+			manager, err := fabricmanager.Open(client)
+			require.NoError(t, err)
+			state.fmManager = manager
+			queriesBefore := client.partitionQueries
+
+			_, err = state.Unprepare(t.Context(), kubeletplugin.NamespacedObject{
+				NamespacedName: types.NamespacedName{Namespace: "default", Name: "claim"},
+				UID:            claimUID,
+			})
+			if tc.deactivateErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, fmErr)
+				require.EqualError(t, err, "error deactivating fabric partition: deactivating fabric partition 1: "+
+					"fabricmanager: fmDeactivateFabricPartition(1): fabric manager unavailable")
+			}
+			// Repeating deactivation wouldn't issue a second deactivation RPC
+			// for an inactive partition, but would still query its state again.
+			require.Equal(t, 1, client.partitionQueries-queriesBefore)
+			require.Equal(t, []int{1}, client.deactivatedIDs)
+		})
+	}
 }
 
 func TestDeactivateFabricPartitionRefCounting(t *testing.T) {
@@ -1945,7 +2036,7 @@ func TestUnprepareDevicesTimeSliceReset(t *testing.T) {
 	t.Run("resets the GPU to the default time slice", func(t *testing.T) {
 		smi := newFakeSMI(t, 0)
 
-		_, err := newState(smi).unprepareDevices(context.Background(), "claim-uid", claim, &Checkpoint{})
+		_, err := newState(smi).unprepareDevices(context.Background(), kubeletplugin.NamespacedObject{UID: "claim-uid"}, claim, &Checkpoint{})
 		require.NoError(t, err)
 
 		invocations := smi.invocations(t)
@@ -1961,7 +2052,7 @@ func TestUnprepareDevicesTimeSliceReset(t *testing.T) {
 			"claim-workload": newClaim(false, ptr.To(true)),
 		}}}
 
-		_, err := newState(smi).unprepareDevices(context.Background(), "claim-admin", &admin, checkpoint)
+		_, err := newState(smi).unprepareDevices(context.Background(), kubeletplugin.NamespacedObject{UID: "claim-admin"}, &admin, checkpoint)
 		require.NoError(t, err)
 
 		require.Empty(t, smi.invocations(t))
@@ -1972,7 +2063,7 @@ func TestUnprepareDevicesTimeSliceReset(t *testing.T) {
 		admin := newClaim(true, nil)
 		checkpoint := &Checkpoint{V3: &CheckpointV3{PreparedClaims: PreparedClaimsByUID{"claim-admin": admin}}}
 
-		_, err := newState(smi).unprepareDevices(context.Background(), "claim-admin", &admin, checkpoint)
+		_, err := newState(smi).unprepareDevices(context.Background(), kubeletplugin.NamespacedObject{UID: "claim-admin"}, &admin, checkpoint)
 		require.NoError(t, err)
 
 		require.Empty(t, smi.invocations(t))
@@ -1986,7 +2077,7 @@ func TestUnprepareDevicesTimeSliceReset(t *testing.T) {
 			"claim-workload": newClaim(false, ptr.To(true)),
 		}}}
 
-		_, err := newState(smi).unprepareDevices(context.Background(), "claim-legacy", &legacy, checkpoint)
+		_, err := newState(smi).unprepareDevices(context.Background(), kubeletplugin.NamespacedObject{UID: "claim-legacy"}, &legacy, checkpoint)
 		require.NoError(t, err)
 
 		require.Empty(t, smi.invocations(t))
@@ -2000,7 +2091,7 @@ func TestUnprepareDevicesTimeSliceReset(t *testing.T) {
 			"claim-workload": workload,
 		}}}
 
-		_, err := newState(smi).unprepareDevices(context.Background(), "claim-workload", &workload, checkpoint)
+		_, err := newState(smi).unprepareDevices(context.Background(), kubeletplugin.NamespacedObject{UID: "claim-workload"}, &workload, checkpoint)
 		require.NoError(t, err)
 
 		invocations := smi.invocations(t)
@@ -2013,7 +2104,7 @@ func TestUnprepareDevicesTimeSliceReset(t *testing.T) {
 		// target device.
 		smi := newFakeSMI(t, 3)
 
-		_, err := newState(smi).unprepareDevices(context.Background(), "claim-uid", claim, &Checkpoint{})
+		_, err := newState(smi).unprepareDevices(context.Background(), kubeletplugin.NamespacedObject{UID: "claim-uid"}, claim, &Checkpoint{})
 		require.NoError(t, err)
 	})
 
@@ -2029,7 +2120,7 @@ func TestUnprepareDevicesTimeSliceReset(t *testing.T) {
 			}},
 		}
 
-		_, err := newState(smi).unprepareDevices(context.Background(), "claim-uid", &PreparedClaim{PreparedDevices: group}, &Checkpoint{})
+		_, err := newState(smi).unprepareDevices(context.Background(), kubeletplugin.NamespacedObject{UID: "claim-uid"}, &PreparedClaim{PreparedDevices: group}, &Checkpoint{})
 		require.NoError(t, err)
 
 		invocations := strings.Join(smi.invocations(t), "\n")
@@ -2049,14 +2140,197 @@ func TestUnprepareDevicesTimeSliceReset(t *testing.T) {
 			}},
 		}
 
-		_, err := newState(smi).unprepareDevices(context.Background(), "claim-uid", &PreparedClaim{PreparedDevices: group}, &Checkpoint{})
+		_, err := newState(smi).unprepareDevices(context.Background(), kubeletplugin.NamespacedObject{UID: "claim-uid"}, &PreparedClaim{PreparedDevices: group}, &Checkpoint{})
 		require.Error(t, err)
 	})
 
 	t.Run("other nvidia-smi failures still fail unprepare", func(t *testing.T) {
 		smi := newFakeSMI(t, 4)
 
-		_, err := newState(smi).unprepareDevices(context.Background(), "claim-uid", claim, &Checkpoint{})
+		_, err := newState(smi).unprepareDevices(context.Background(), kubeletplugin.NamespacedObject{UID: "claim-uid"}, claim, &Checkpoint{})
 		require.Error(t, err)
 	})
+}
+
+type testCompletedUnprepareMonitor struct {
+	events     *[]string
+	suspendErr error
+}
+
+func (m testCompletedUnprepareMonitor) Suspend() error {
+	*m.events = append(*m.events, "suspend")
+	return m.suspendErr
+}
+
+func (m testCompletedUnprepareMonitor) Resume() {
+	*m.events = append(*m.events, "resume")
+}
+
+func TestCompletedUnprepareRediscoversVfioAfterNativeCleanup(t *testing.T) {
+	setVfioTestFeatureGate(t, featuregates.PassthroughSupport, true)
+	setVfioTestFeatureGate(t, featuregates.DynamicMIG, true)
+	setVfioTestFeatureGate(t, featuregates.MPSSupport, false)
+	setVfioTestFeatureGate(t, featuregates.TimeSlicingSettings, false)
+	setVfioTestFeatureGate(t, featuregates.FabricManagerPartitioning, true)
+	// An address that cannot exist in host sysfs keeps the bind mock independent of hardware.
+	const pci = "test-completed-unprepare"
+	const migParent = "GPU-mig-parent"
+
+	for name, tc := range map[string]struct {
+		monitor          bool
+		fabricManager    bool
+		migLookupOK      bool
+		nativeFirst      bool
+		nativeOnly       bool
+		failPersistence  bool
+		suspendErr       error
+		wantErr          error
+		wantTaintRemoved bool
+		keepCheckpoint   bool
+		steps            string
+	}{
+		"monitor enabled": {monitor: true, migLookupOK: true, steps: "suspend rebind restore-persistence destroy-ci destroy-gi set-mig-mode rediscover resume"},
+		"monitor disabled": {
+			fabricManager: true, migLookupOK: true,
+			steps: "rebind restore-persistence destroy-ci destroy-gi set-mig-mode rediscover deactivate-fm",
+		},
+		"native cleanup failure after VFIO": {
+			monitor: true, wantErr: nvml.ERROR_NOT_FOUND, steps: "suspend rebind restore-persistence resume",
+		},
+		"native cleanup before VFIO": {
+			monitor: true, fabricManager: true, migLookupOK: true, nativeFirst: true, wantTaintRemoved: true,
+			steps: "destroy-ci destroy-gi set-mig-mode suspend rebind restore-persistence rediscover resume deactivate-fm",
+		},
+		"native cleanup failure before VFIO": {
+			monitor: true, nativeFirst: true, wantErr: nvml.ERROR_NOT_FOUND, keepCheckpoint: true,
+		},
+		"suspend failure after native cleanup": {
+			monitor: true, migLookupOK: true, nativeFirst: true, suspendErr: nvml.ERROR_UNKNOWN,
+			wantErr: nvml.ERROR_UNKNOWN, keepCheckpoint: true, steps: "destroy-ci destroy-gi set-mig-mode suspend",
+		},
+		"persistence failure after rebind": {
+			monitor: true, fabricManager: true, migLookupOK: true, failPersistence: true, wantErr: nvml.ERROR_UNKNOWN,
+			keepCheckpoint: true, steps: "suspend rebind restore-persistence resume",
+		},
+		"native-only claim": {
+			monitor: true, migLookupOK: true, nativeOnly: true, keepCheckpoint: true, steps: "destroy-ci destroy-gi set-mig-mode",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			var events []string
+			state := newSliceCheckpointTestState(t)
+			require.NoError(t, state.createSliceCheckpoint(ctx, &SliceCheckpoint{V1: &SliceCheckpointV1{
+				SliceByPCIBusID: ResourceSliceByPCIBusIDV1{pci: {}},
+			}}))
+
+			returned := fakeNVDevice{uuid: "GPU-returned"}
+			nvmlLib := &mockNVMLLibrary{}
+			nvmlLib.deviceGetHandleByPciBusIdFunc = func(address string) (nvml.Device, nvml.Return) {
+				require.Equal(t, pci, address)
+				checkpoint, err := state.getSliceCheckpoint(ctx)
+				require.NoError(t, err)
+				if nvmlLib.deviceGetHandleByPciBusIdCalls == 1 {
+					require.Contains(t, checkpoint.V1.SliceByPCIBusID, pci)
+					events = append(events, "restore-persistence")
+					if tc.failPersistence {
+						return nil, nvml.ERROR_UNKNOWN
+					}
+					return &persistenceTestGPU{mode: nvml.FEATURE_ENABLED}, nvml.SUCCESS
+				}
+				require.NotContains(t, checkpoint.V1.SliceByPCIBusID, pci)
+				events = append(events, "rediscover")
+				return returned, nvml.SUCCESS
+			}
+			if tc.migLookupOK {
+				nvmlLib.devices = map[string]nvml.Device{migParent: &fakeNVMLGPU{
+					gi: &fakeNVMLGpuInstance{
+						ci:     &fakeNVMLComputeInstance{events: &events},
+						events: &events,
+					},
+					events: &events,
+				}}
+			}
+			lib := &deviceLib{
+				Interface: fakeNVMLDeviceLib{device: returned},
+				nvmllib:   nvmlLib,
+				nvpasst: bindingTestPassthrough{bind: func(_, _ string) error {
+					events = append(events, "rebind")
+					return nil
+				}},
+				gpuInfosByUUID:    map[string]*GpuInfo{migParent: {UUID: migParent}},
+				gpuUUIDbyPCIBusID: make(map[PCIBusID]string),
+				vfioEnabled:       true,
+			}
+			vfio := &AllocatableDevice{Vfio: &VfioDeviceInfo{PciBusID: pci}}
+			state.nvdevlib = lib
+			state.vfioPciManager = NewVfioPciManager("", "", lib, true)
+			state.cdi = &CDIHandler{specCache: utilcache.NewExpiring()}
+			if tc.monitor {
+				state.nvmlHealthMonitor = testCompletedUnprepareMonitor{events: &events, suspendErr: tc.suspendErr}
+			}
+			state.perGPUAllocatable = &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{
+				pci: {vfio.CanonicalName(): vfio},
+			}}
+			if tc.wantTaintRemoved {
+				state.perGPUAllocatable.allocatablesMap["test-mig-parent"] = AllocatableDevices{
+					"mig-1": {
+						MigDynamic: &MigSpec{},
+						taints:     []resourceapi.DeviceTaint{{Key: TaintKeyXID, Value: "48", Effect: resourceapi.DeviceTaintEffectNoSchedule}},
+					},
+				}
+			}
+			devices := PreparedDevices{
+				{Devices: PreparedDeviceList{{Vfio: &PreparedVfioDevice{Device: &CheckpointedDevice{DeviceName: vfio.CanonicalName()}}}}},
+				{Devices: PreparedDeviceList{{Mig: &PreparedMigDevice{
+					Concrete: &MigLiveTuple{ParentUUID: migParent, MigUUID: "MIG-1"},
+					Device:   &CheckpointedDevice{DeviceName: "mig-1"},
+				}}}},
+			}
+			if tc.nativeFirst {
+				devices[0], devices[1] = devices[1], devices[0]
+			}
+			if tc.nativeOnly {
+				devices = devices[1:]
+			}
+			claim := &PreparedClaim{PreparedDevices: devices}
+			if tc.fabricManager {
+				client := &testFMClient{
+					partitions: []fabricmanager.Partition{{
+						ID: 1, IsActive: true, GPUs: []fabricmanager.PartitionGPU{{PhysicalID: 1, UUID: returned.uuid}},
+					}},
+					onDeactivate: func() error {
+						events = append(events, "deactivate-fm")
+						return nil
+					},
+				}
+				manager, err := fabricmanager.Open(client)
+				require.NoError(t, err)
+				state.fmManager = manager
+				claim.Status.Allocation = &resourceapi.AllocationResult{
+					Devices: resourceapi.DeviceAllocationResult{
+						Results: []resourceapi.DeviceRequestAllocationResult{{Driver: DriverName, Device: vfio.CanonicalName()}},
+					},
+				}
+			}
+			claimRef := kubeletplugin.NamespacedObject{
+				NamespacedName: types.NamespacedName{Namespace: "default", Name: "claim"},
+				UID:            "completed-claim",
+			}
+			taintRemoved, err := state.unprepareDevices(ctx, claimRef, claim, &Checkpoint{})
+			if tc.wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.ErrorContains(t, err, "failed to unprepare devices for claim default/claim:completed-claim: ")
+			}
+			require.Equal(t, tc.wantTaintRemoved, taintRemoved)
+			require.Equal(t, strings.Join(strings.Fields(tc.steps), " "), strings.Join(events, " "))
+			if tc.keepCheckpoint {
+				checkpoint, err := state.getSliceCheckpoint(ctx)
+				require.NoError(t, err)
+				require.Contains(t, checkpoint.V1.SliceByPCIBusID, pci)
+			}
+		})
+	}
 }
