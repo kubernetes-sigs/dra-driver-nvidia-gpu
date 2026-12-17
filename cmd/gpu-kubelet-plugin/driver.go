@@ -176,27 +176,7 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 		}
 	}
 
-	opts := []kubeletplugin.Option{
-		kubeletplugin.KubeClient(driver.client),
-		kubeletplugin.NodeName(config.flags.nodeName),
-		kubeletplugin.DriverName(DriverName),
-		kubeletplugin.Serialize(false),
-		kubeletplugin.RegistrarDirectoryPath(config.flags.kubeletRegistrarDirectoryPath),
-		kubeletplugin.PluginDataDirectoryPath(config.DriverPluginPath()),
-	}
-	// KEP-5304: Enable Device Metadata support for the kubelet plugin implementation.
-	// See: https://github.com/kubernetes/enhancements/tree/master/keps/sig-node/5304-dra-attributes-downward-api
-	if featuregates.Enabled(featuregates.DeviceMetadata) {
-		opts = append(opts, kubeletplugin.EnableDeviceMetadata(true, []schema.GroupVersion{
-			drametadatav1beta1.SchemeGroupVersion,
-			drametadatav1alpha1.SchemeGroupVersion,
-		}))
-	}
-	// KEP-4680: report device health to the kubelet only when the NVML
-	// health monitor runs, since that is the sole source of health data.
-	// Without it, the DRAResourceHealth service is not advertised and the
-	// kubelet does not subscribe. WatchHealthStatus uses the same predicate.
-	opts = append(opts, kubeletplugin.HealthService(driver.deviceHealthMonitor != nil))
+	opts := buildKubeletPluginOptions(driver, config)
 	helper, err := kubeletplugin.Start(ctx, driver, opts...)
 	if err != nil {
 		return nil, err
@@ -313,6 +293,34 @@ func (d *driver) generateCombinedResourceSlices(nodeName string, checkpointedSli
 			nodeName: {Slices: gpuslices},
 		},
 	}
+}
+
+func buildKubeletPluginOptions(d *driver, config *Config) []kubeletplugin.Option {
+	opts := []kubeletplugin.Option{
+		kubeletplugin.KubeClient(d.client),
+		kubeletplugin.NodeName(config.flags.nodeName),
+		kubeletplugin.DriverName(DriverName),
+		kubeletplugin.Serialize(false),
+		kubeletplugin.RegistrarDirectoryPath(config.flags.kubeletRegistrarDirectoryPath),
+		kubeletplugin.PluginDataDirectoryPath(config.DriverPluginPath()),
+	}
+	// KEP-5304: Enable Device Metadata support for the kubelet plugin implementation.
+	// See: https://github.com/kubernetes/enhancements/tree/master/keps/sig-node/5304-dra-attributes-downward-api
+	if featuregates.Enabled(featuregates.DeviceMetadata) {
+		opts = append(opts, kubeletplugin.EnableDeviceMetadata(true, []schema.GroupVersion{
+			drametadatav1beta1.SchemeGroupVersion,
+			drametadatav1alpha1.SchemeGroupVersion,
+		}))
+		if config.flags.cdiRoot != "" {
+			opts = append(opts, kubeletplugin.CDIDirectory(config.flags.cdiRoot))
+		}
+	}
+	// KEP-4680: report device health to the kubelet only when the NVML
+	// health monitor runs, since that is the sole source of health data.
+	// Without it, the DRAResourceHealth service is not advertised and the
+	// kubelet does not subscribe. WatchHealthStatus uses the same predicate.
+	opts = append(opts, kubeletplugin.HealthService(d.deviceHealthMonitor != nil))
+	return opts
 }
 
 func (d *driver) Shutdown() error {
