@@ -471,3 +471,92 @@ func TestGetDevNodesForMigDeviceReadsAltProcDriverPath(t *testing.T) {
 		{Path: "/dev/nvidia-caps/nvidia-cap36", Type: "c", FileMode: ptr.To(os.FileMode(292)), Major: 236, Minor: 36},
 	}, nodes)
 }
+
+func TestCDICacheReturnsIsolatedDeepCopies(t *testing.T) {
+	fake := &fakeNVCDI{
+		getCommonEdits: func() (*cdiapi.ContainerEdits, error) {
+			return &cdiapi.ContainerEdits{
+				ContainerEdits: &cdispec.ContainerEdits{
+					Env: []string{"NVIDIA_VISIBLE_DEVICES=void"},
+					DeviceNodes: []*cdispec.DeviceNode{
+						{Path: "/dev/nvidiactl", HostPath: "/driver-root/dev/nvidiactl"},
+						{Path: "/dev/nvidia-uvm", HostPath: "/driver-root/dev/nvidia-uvm"},
+						{Path: "/dev/nvidia-uvm-tools", HostPath: "/driver-root/dev/nvidia-uvm-tools"},
+					},
+					Mounts: []*cdispec.Mount{
+						{HostPath: "/driver-root/usr/lib/libcuda.so.1", ContainerPath: "/usr/lib/libcuda.so.1", Options: []string{"ro", "bind"}},
+					},
+				},
+			}, nil
+		},
+		getDeviceSpecs: func(...string) ([]cdispec.Device, error) {
+			return []cdispec.Device{{
+				Name:        "gpu",
+				Annotations: map[string]string{"owner": "cache"},
+				ContainerEdits: cdispec.ContainerEdits{
+					DeviceNodes: []*cdispec.DeviceNode{
+						{Path: "/dev/nvidia0", HostPath: "/driver-root/dev/nvidia0"},
+					},
+					Mounts: []*cdispec.Mount{
+						{HostPath: "/driver-root/dev/nvidia0-meta", ContainerPath: "/meta", Options: []string{"ro"}},
+					},
+				},
+			}}, nil
+		},
+	}
+
+	cdiRoot := t.TempDir()
+	handler := &CDIHandler{
+		nvcdiClaim:       fake,
+		specCache:        utilcache.NewExpiring(),
+		cdiRoot:          cdiRoot,
+		driverRoot:       "/driver-root",
+		targetDriverRoot: "/run/nvidia/driver",
+	}
+
+	// Mutate returned edits/specs directly and via writeSpec/transformroot.
+	common1, err := handler.GetCommonEditsCached()
+	require.NoError(t, err)
+	common1.Mounts[0].HostPath = "/mutated/by/caller"
+	common1.DeviceNodes[0].HostPath = "/mutated/dev"
+
+	common2, err := handler.GetCommonEditsCached()
+	require.NoError(t, err)
+	require.Equal(t, "/driver-root/usr/lib/libcuda.so.1", common2.Mounts[0].HostPath,
+		"mutating GetCommonEditsCached() result must not corrupt cached Mount.HostPath")
+	require.Equal(t, "/driver-root/dev/nvidiactl", common2.DeviceNodes[0].HostPath,
+		"mutating GetCommonEditsCached() result must not corrupt cached DeviceNode.HostPath")
+
+	devs1, err := handler.GetDeviceSpecsByUUIDCached("GPU-0")
+	require.NoError(t, err)
+	devs1[0].Annotations["owner"] = "mutated"
+	devs1[0].ContainerEdits.DeviceNodes[0].HostPath = "/mutated/nvidia0"
+	devs1[0].ContainerEdits.Mounts[0].HostPath = "/mutated/meta"
+
+	devs2, err := handler.GetDeviceSpecsByUUIDCached("GPU-0")
+	require.NoError(t, err)
+	require.Equal(t, "cache", devs2[0].Annotations["owner"],
+		"mutating GetDeviceSpecsByUUIDCached() result must not corrupt cached Annotations")
+	require.Equal(t, "/driver-root/dev/nvidia0", devs2[0].ContainerEdits.DeviceNodes[0].HostPath,
+		"mutating GetDeviceSpecsByUUIDCached() result must not corrupt cached DeviceNode.HostPath")
+	require.Equal(t, "/driver-root/dev/nvidia0-meta", devs2[0].ContainerEdits.Mounts[0].HostPath,
+		"mutating GetDeviceSpecsByUUIDCached() result must not corrupt cached Mount.HostPath")
+
+	// Realistic end-to-end check: CreateClaimSpecFile runs transformroot in-place on the spec;
+	// cached entries must still retain original /driver-root paths afterwards.
+	prepared := PreparedDevices{{
+		Devices: PreparedDeviceList{{
+			Gpu: &PreparedGpu{
+				Info:   &GpuLiveTuple{UUID: "GPU-0", Minor: ptr.To(0)},
+				Device: &CheckpointedDevice{DeviceName: "gpu-0"},
+			},
+		}},
+	}}
+	require.NoError(t, handler.CreateClaimSpecFile("claim-a", prepared, nil, nil))
+	commonAfterWrite, err := handler.GetCommonEditsCached()
+	require.NoError(t, err)
+	require.Equal(t, "/driver-root/usr/lib/libcuda.so.1", commonAfterWrite.Mounts[0].HostPath,
+		"CreateClaimSpecFile/transformroot must not mutate cached commonEdits in place")
+	require.Equal(t, 1, fake.commonEditCalls)
+	require.Equal(t, 1, fake.deviceSpecCalls)
+}
