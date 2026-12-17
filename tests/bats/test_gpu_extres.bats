@@ -41,11 +41,20 @@ bats::on_failure() {
     skip "Kubernetes version ${k8s_version} is < 1.35, DRAExtendedResource not available"
   fi
 
-  run kubectl get pod -n kube-system -l component=kube-apiserver -o yaml
-  assert_success
+  # The gate is GA and locked on from 1.37, on by default from 1.36 (beta),
+  # and off by default before that (alpha). The API server flags are only
+  # inspected where the gate can still be toggled.
+  if [[ "$major" -eq 1 && "$minor" -lt 37 ]]; then
+    run kubectl get pod -n kube-system -l component=kube-apiserver -o yaml
+    assert_success
 
-  if ! echo "$output" | grep -q "DRAExtendedResource=true"; then
-    skip "DRAExtendedResource=true not found in API server pod spec"
+    if [[ "$minor" -ge 36 ]]; then
+      if echo "$output" | grep -q "DRAExtendedResource=false"; then
+        skip "DRAExtendedResource=false found in API server pod spec"
+      fi
+    elif ! echo "$output" | grep -q "DRAExtendedResource=true"; then
+      skip "DRAExtendedResource=true not found in API server pod spec"
+    fi
   fi
 
   # 2) Spot-check that GPUs are not announced via device plugin.

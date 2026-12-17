@@ -30,8 +30,8 @@ helm show values oci://registry.k8s.io/dra-driver-nvidia/charts/dra-driver-nvidi
 
 | Value | Default | Description |
 |---|---|---|
-| `gpuResourcesEnabledOverride` | `false` | Must be `true` to enable GPU allocation when `resources.gpus.enabled=true`. Required because the driver cannot run alongside the standard GPU device plugin until [KEP 5004](https://github.com/kubernetes/enhancements/issues/5004) reaches GA. |
-| `resources.gpus.enabled` | `true` | Deploy the GPU kubelet plugin and register `gpu.nvidia.com`, `mig.nvidia.com`, `vfio.gpu.nvidia.com`, and `admin.gpu.nvidia.com` DeviceClasses. Requires `gpuResourcesEnabledOverride=true`. |
+| `gpuResourcesEnabledOverride` | `false` | Must be `true` to enable GPU allocation when `resources.gpus.enabled=true`. Chart releases after 0.5.1 require it only on Kubernetes older than v1.36. There, [KEP 5004](https://github.com/kubernetes/enhancements/issues/5004) is off by default, so pods requesting `nvidia.com/gpu` are not served by the driver. Setting it confirms that your GPU workloads use ResourceClaims and that the standard GPU device plugin does not run on the same nodes. Ignored on v1.36 and later, where KEP 5004 is enabled by default. |
+| `resources.gpus.enabled` | `true` | Deploy the GPU kubelet plugin and register `gpu.nvidia.com`, `mig.nvidia.com`, `vfio.gpu.nvidia.com`, and `admin.gpu.nvidia.com` DeviceClasses. Requires `gpuResourcesEnabledOverride=true` (chart releases after 0.5.1: only on Kubernetes older than v1.36). |
 | `resources.computeDomains.enabled` | `true` | Deploy the ComputeDomain controller and kubelet plugin; register ComputeDomain DeviceClasses. When `false`, the controller Deployment and compute-domain kubelet plugin container are not deployed. |
 
 Disable a plugin you do not need with no impact on the other:
