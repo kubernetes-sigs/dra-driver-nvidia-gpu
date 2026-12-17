@@ -473,90 +473,208 @@ func TestGetDevNodesForMigDeviceReadsAltProcDriverPath(t *testing.T) {
 }
 
 func TestCDICacheReturnsIsolatedDeepCopies(t *testing.T) {
-	fake := &fakeNVCDI{
-		getCommonEdits: func() (*cdiapi.ContainerEdits, error) {
-			return &cdiapi.ContainerEdits{
-				ContainerEdits: &cdispec.ContainerEdits{
-					Env: []string{"NVIDIA_VISIBLE_DEVICES=void"},
-					DeviceNodes: []*cdispec.DeviceNode{
-						{Path: "/dev/nvidiactl", HostPath: "/driver-root/dev/nvidiactl"},
-						{Path: "/dev/nvidia-uvm", HostPath: "/driver-root/dev/nvidia-uvm"},
-						{Path: "/dev/nvidia-uvm-tools", HostPath: "/driver-root/dev/nvidia-uvm-tools"},
+	newTestHandler := func(t *testing.T) (*CDIHandler, *fakeNVCDI) {
+		t.Helper()
+		fake := &fakeNVCDI{
+			getCommonEdits: func() (*cdiapi.ContainerEdits, error) {
+				return &cdiapi.ContainerEdits{
+					ContainerEdits: &cdispec.ContainerEdits{
+						Env: []string{"NVIDIA_VISIBLE_DEVICES=void"},
+						DeviceNodes: []*cdispec.DeviceNode{
+							{Path: "/dev/nvidiactl", HostPath: "/driver-root/dev/nvidiactl", FileMode: ptr.To(os.FileMode(0o666))},
+							{Path: "/dev/nvidia-uvm", HostPath: "/driver-root/dev/nvidia-uvm"},
+							{Path: "/dev/nvidia-uvm-tools", HostPath: "/driver-root/dev/nvidia-uvm-tools"},
+						},
+						Hooks: []*cdispec.Hook{
+							{
+								HookName: "createContainer",
+								Path:     "/usr/bin/nvidia-cdi-hook",
+								Args:     []string{"nvidia-cdi-hook", "create-symlinks"},
+								Env:      []string{"HOOK_ENV=orig"},
+								Timeout:  ptr.To(30),
+							},
+						},
+						Mounts: []*cdispec.Mount{
+							{HostPath: "/driver-root/usr/lib/libcuda.so.1", ContainerPath: "/usr/lib/libcuda.so.1", Options: []string{"ro", "bind"}},
+						},
 					},
-					Mounts: []*cdispec.Mount{
-						{HostPath: "/driver-root/usr/lib/libcuda.so.1", ContainerPath: "/usr/lib/libcuda.so.1", Options: []string{"ro", "bind"}},
-					},
-				},
-			}, nil
-		},
-		getDeviceSpecs: func(...string) ([]cdispec.Device, error) {
-			return []cdispec.Device{{
-				Name:        "gpu",
-				Annotations: map[string]string{"owner": "cache"},
-				ContainerEdits: cdispec.ContainerEdits{
-					DeviceNodes: []*cdispec.DeviceNode{
-						{Path: "/dev/nvidia0", HostPath: "/driver-root/dev/nvidia0"},
-					},
-					Mounts: []*cdispec.Mount{
-						{HostPath: "/driver-root/dev/nvidia0-meta", ContainerPath: "/meta", Options: []string{"ro"}},
-					},
-				},
-			}}, nil
-		},
-	}
-
-	cdiRoot := t.TempDir()
-	handler := &CDIHandler{
-		nvcdiClaim:       fake,
-		specCache:        utilcache.NewExpiring(),
-		cdiRoot:          cdiRoot,
-		driverRoot:       "/driver-root",
-		targetDriverRoot: "/run/nvidia/driver",
-	}
-
-	// Mutate returned edits/specs directly and via writeSpec/transformroot.
-	common1, err := handler.GetCommonEditsCached()
-	require.NoError(t, err)
-	common1.Mounts[0].HostPath = "/mutated/by/caller"
-	common1.DeviceNodes[0].HostPath = "/mutated/dev"
-
-	common2, err := handler.GetCommonEditsCached()
-	require.NoError(t, err)
-	require.Equal(t, "/driver-root/usr/lib/libcuda.so.1", common2.Mounts[0].HostPath,
-		"mutating GetCommonEditsCached() result must not corrupt cached Mount.HostPath")
-	require.Equal(t, "/driver-root/dev/nvidiactl", common2.DeviceNodes[0].HostPath,
-		"mutating GetCommonEditsCached() result must not corrupt cached DeviceNode.HostPath")
-
-	devs1, err := handler.GetDeviceSpecsByUUIDCached("GPU-0")
-	require.NoError(t, err)
-	devs1[0].Annotations["owner"] = "mutated"
-	devs1[0].ContainerEdits.DeviceNodes[0].HostPath = "/mutated/nvidia0"
-	devs1[0].ContainerEdits.Mounts[0].HostPath = "/mutated/meta"
-
-	devs2, err := handler.GetDeviceSpecsByUUIDCached("GPU-0")
-	require.NoError(t, err)
-	require.Equal(t, "cache", devs2[0].Annotations["owner"],
-		"mutating GetDeviceSpecsByUUIDCached() result must not corrupt cached Annotations")
-	require.Equal(t, "/driver-root/dev/nvidia0", devs2[0].ContainerEdits.DeviceNodes[0].HostPath,
-		"mutating GetDeviceSpecsByUUIDCached() result must not corrupt cached DeviceNode.HostPath")
-	require.Equal(t, "/driver-root/dev/nvidia0-meta", devs2[0].ContainerEdits.Mounts[0].HostPath,
-		"mutating GetDeviceSpecsByUUIDCached() result must not corrupt cached Mount.HostPath")
-
-	// Realistic end-to-end check: CreateClaimSpecFile runs transformroot in-place on the spec;
-	// cached entries must still retain original /driver-root paths afterwards.
-	prepared := PreparedDevices{{
-		Devices: PreparedDeviceList{{
-			Gpu: &PreparedGpu{
-				Info:   &GpuLiveTuple{UUID: "GPU-0", Minor: ptr.To(0)},
-				Device: &CheckpointedDevice{DeviceName: "gpu-0"},
+				}, nil
 			},
-		}},
-	}}
-	require.NoError(t, handler.CreateClaimSpecFile("claim-a", prepared, nil, nil))
-	commonAfterWrite, err := handler.GetCommonEditsCached()
-	require.NoError(t, err)
-	require.Equal(t, "/driver-root/usr/lib/libcuda.so.1", commonAfterWrite.Mounts[0].HostPath,
-		"CreateClaimSpecFile/transformroot must not mutate cached commonEdits in place")
-	require.Equal(t, 1, fake.commonEditCalls)
-	require.Equal(t, 1, fake.deviceSpecCalls)
+			getDeviceSpecs: func(...string) ([]cdispec.Device, error) {
+				return []cdispec.Device{{
+					Name:        "gpu",
+					Annotations: map[string]string{"owner": "cache"},
+					ContainerEdits: cdispec.ContainerEdits{
+						DeviceNodes: []*cdispec.DeviceNode{
+							{Path: "/dev/nvidia0", HostPath: "/driver-root/dev/nvidia0", FileMode: ptr.To(os.FileMode(0o666))},
+						},
+						Hooks: []*cdispec.Hook{
+							{
+								HookName: "createContainer",
+								Path:     "/usr/bin/nvidia-cdi-hook",
+								Args:     []string{"nvidia-cdi-hook", "chmod"},
+								Env:      []string{"DEV_HOOK=orig"},
+								Timeout:  ptr.To(15),
+							},
+						},
+						Mounts: []*cdispec.Mount{
+							{HostPath: "/driver-root/dev/nvidia0-meta", ContainerPath: "/meta", Options: []string{"ro"}},
+						},
+					},
+				}}, nil
+			},
+		}
+		return &CDIHandler{
+			nvcdiClaim:       fake,
+			specCache:        utilcache.NewExpiring(),
+			cdiRoot:          t.TempDir(),
+			driverRoot:       "/driver-root",
+			targetDriverRoot: "/run/nvidia/driver",
+		}, fake
+	}
+
+	commonCases := []struct {
+		name   string
+		mutate func(*cdiapi.ContainerEdits)
+		assert func(*testing.T, *cdiapi.ContainerEdits)
+	}{
+		{
+			name:   "mount_host_path",
+			mutate: func(e *cdiapi.ContainerEdits) { e.Mounts[0].HostPath = "/mutated/by/caller" },
+			assert: func(t *testing.T, e *cdiapi.ContainerEdits) {
+				require.Equal(t, "/driver-root/usr/lib/libcuda.so.1", e.Mounts[0].HostPath)
+			},
+		},
+		{
+			name:   "mount_options_slice",
+			mutate: func(e *cdiapi.ContainerEdits) { e.Mounts[0].Options[0] = "rw" },
+			assert: func(t *testing.T, e *cdiapi.ContainerEdits) {
+				require.Equal(t, []string{"ro", "bind"}, e.Mounts[0].Options)
+			},
+		},
+		{
+			name: "device_node_fields_and_file_mode_ptr",
+			mutate: func(e *cdiapi.ContainerEdits) {
+				e.DeviceNodes[0].HostPath = "/mutated/dev"
+				*e.DeviceNodes[0].FileMode = 0o600
+			},
+			assert: func(t *testing.T, e *cdiapi.ContainerEdits) {
+				require.Equal(t, "/driver-root/dev/nvidiactl", e.DeviceNodes[0].HostPath)
+				require.NotNil(t, e.DeviceNodes[0].FileMode)
+				require.Equal(t, os.FileMode(0o666), *e.DeviceNodes[0].FileMode)
+			},
+		},
+		{
+			name: "hook_timeout_ptr_and_nested_slices",
+			mutate: func(e *cdiapi.ContainerEdits) {
+				*e.Hooks[0].Timeout = 999
+				e.Hooks[0].Args[1] = "mutated-arg"
+				e.Hooks[0].Env[0] = "HOOK_ENV=mutated"
+			},
+			assert: func(t *testing.T, e *cdiapi.ContainerEdits) {
+				require.NotNil(t, e.Hooks[0].Timeout)
+				require.Equal(t, 30, *e.Hooks[0].Timeout)
+				require.Equal(t, []string{"nvidia-cdi-hook", "create-symlinks"}, e.Hooks[0].Args)
+				require.Equal(t, []string{"HOOK_ENV=orig"}, e.Hooks[0].Env)
+			},
+		},
+	}
+
+	for _, tc := range commonCases {
+		t.Run("common_edits/"+tc.name, func(t *testing.T) {
+			handler, fake := newTestHandler(t)
+			first, err := handler.GetCommonEditsCached()
+			require.NoError(t, err)
+			tc.mutate(first)
+
+			second, err := handler.GetCommonEditsCached()
+			require.NoError(t, err)
+			tc.assert(t, second)
+			require.Equal(t, 1, fake.commonEditCalls)
+		})
+	}
+
+	deviceCases := []struct {
+		name   string
+		mutate func([]cdispec.Device)
+		assert func(*testing.T, []cdispec.Device)
+	}{
+		{
+			name:   "annotations_map",
+			mutate: func(d []cdispec.Device) { d[0].Annotations["owner"] = "mutated" },
+			assert: func(t *testing.T, d []cdispec.Device) {
+				require.Equal(t, "cache", d[0].Annotations["owner"])
+			},
+		},
+		{
+			name: "mount_host_path_and_options",
+			mutate: func(d []cdispec.Device) {
+				d[0].ContainerEdits.Mounts[0].HostPath = "/mutated/meta"
+				d[0].ContainerEdits.Mounts[0].Options[0] = "rw"
+			},
+			assert: func(t *testing.T, d []cdispec.Device) {
+				require.Equal(t, "/driver-root/dev/nvidia0-meta", d[0].ContainerEdits.Mounts[0].HostPath)
+				require.Equal(t, []string{"ro"}, d[0].ContainerEdits.Mounts[0].Options)
+			},
+		},
+		{
+			name: "device_node_host_path_and_file_mode_ptr",
+			mutate: func(d []cdispec.Device) {
+				d[0].ContainerEdits.DeviceNodes[0].HostPath = "/mutated/nvidia0"
+				*d[0].ContainerEdits.DeviceNodes[0].FileMode = 0o600
+			},
+			assert: func(t *testing.T, d []cdispec.Device) {
+				require.Equal(t, "/driver-root/dev/nvidia0", d[0].ContainerEdits.DeviceNodes[0].HostPath)
+				require.NotNil(t, d[0].ContainerEdits.DeviceNodes[0].FileMode)
+				require.Equal(t, os.FileMode(0o666), *d[0].ContainerEdits.DeviceNodes[0].FileMode)
+			},
+		},
+		{
+			name: "hook_timeout_ptr_and_nested_slices",
+			mutate: func(d []cdispec.Device) {
+				*d[0].ContainerEdits.Hooks[0].Timeout = 999
+				d[0].ContainerEdits.Hooks[0].Args[1] = "mutated-arg"
+				d[0].ContainerEdits.Hooks[0].Env[0] = "DEV_HOOK=mutated"
+			},
+			assert: func(t *testing.T, d []cdispec.Device) {
+				require.NotNil(t, d[0].ContainerEdits.Hooks[0].Timeout)
+				require.Equal(t, 15, *d[0].ContainerEdits.Hooks[0].Timeout)
+				require.Equal(t, []string{"nvidia-cdi-hook", "chmod"}, d[0].ContainerEdits.Hooks[0].Args)
+				require.Equal(t, []string{"DEV_HOOK=orig"}, d[0].ContainerEdits.Hooks[0].Env)
+			},
+		},
+	}
+
+	for _, tc := range deviceCases {
+		t.Run("device_specs/"+tc.name, func(t *testing.T) {
+			handler, fake := newTestHandler(t)
+			first, err := handler.GetDeviceSpecsByUUIDCached("GPU-0")
+			require.NoError(t, err)
+			tc.mutate(first)
+
+			second, err := handler.GetDeviceSpecsByUUIDCached("GPU-0")
+			require.NoError(t, err)
+			tc.assert(t, second)
+			require.Equal(t, 1, fake.deviceSpecCalls)
+		})
+	}
+
+	t.Run("create_claim_spec_file_transformroot_isolation", func(t *testing.T) {
+		handler, fake := newTestHandler(t)
+		prepared := PreparedDevices{{
+			Devices: PreparedDeviceList{{
+				Gpu: &PreparedGpu{
+					Info:   &GpuLiveTuple{UUID: "GPU-0", Minor: ptr.To(0)},
+					Device: &CheckpointedDevice{DeviceName: "gpu-0"},
+				},
+			}},
+		}}
+		require.NoError(t, handler.CreateClaimSpecFile("claim-a", prepared, nil, nil))
+		commonAfterWrite, err := handler.GetCommonEditsCached()
+		require.NoError(t, err)
+		require.Equal(t, "/driver-root/usr/lib/libcuda.so.1", commonAfterWrite.Mounts[0].HostPath,
+			"CreateClaimSpecFile/transformroot must not mutate cached commonEdits in place")
+		require.Equal(t, 1, fake.commonEditCalls)
+		require.Equal(t, 1, fake.deviceSpecCalls)
+	})
 }
