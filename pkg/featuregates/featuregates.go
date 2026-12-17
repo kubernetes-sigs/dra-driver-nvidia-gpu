@@ -146,8 +146,9 @@ const (
 type featureSpec struct {
 	// minKubernetesVersion is the oldest Kubernetes minor release in which
 	// every upstream API and feature gate this gate relies on is at least
-	// Beta. Kubelet plugins disable the gate at startup
-	// when the API server is older, unless the user set it explicitly. A
+	// Beta. The kubelet plugins and the ComputeDomain controller disable the
+	// gate at startup when the API server is older, unless the user set it
+	// explicitly. A
 	// gate must not have a lower minimum than the gates it depends on (see
 	// defaultFeatureGateDependencies), otherwise disabling those leaves an
 	// invalid default combination behind.

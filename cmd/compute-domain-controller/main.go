@@ -245,6 +245,18 @@ func newApp() *cli.App {
 		Action: func(c *cli.Context) error {
 			common.StartDebugSignalHandlers()
 
+			clientsets, err := flags.kubeClientConfig.NewClientSets()
+			if err != nil {
+				return fmt.Errorf("create client: %w", err)
+			}
+
+			// Gates disabled here can leave a dependent gate or IMEX setting
+			// unsatisfied, so this must run before the validation below. The
+			// per-ComputeDomain IMEX daemons inherit the resulting gates.
+			if err := pkgflags.DisableFeatureGatesUnsupportedByServer(clientsets.Core.Discovery()); err != nil {
+				return fmt.Errorf("feature gate Kubernetes version check failed: %w", err)
+			}
+
 			// Validate feature gate dependencies
 			if err := featuregates.ValidateFeatureGates(); err != nil {
 				return fmt.Errorf("feature gate validation failed: %w", err)
@@ -283,11 +295,6 @@ func newApp() *cli.App {
 			}
 
 			mux := http.NewServeMux()
-
-			clientsets, err := flags.kubeClientConfig.NewClientSets()
-			if err != nil {
-				return fmt.Errorf("create client: %w", err)
-			}
 
 			config := &Config{
 				mux:                       mux,

@@ -36,7 +36,8 @@ Refer to [Constraints](#constraints).
 The Kubernetes column lists the oldest Kubernetes version that supports each gate beyond the baseline versions in [Prerequisites](../prerequisites.md).
 That is the first release in which every Kubernetes feature gate the driver gate depends on is at least Beta.
 
-At startup, the GPU and ComputeDomain kubelet plugins read the Kubernetes version of the API server and disable each gate that is enabled by default and requires a newer Kubernetes version, logging a warning for each one.
+At startup, the GPU and ComputeDomain kubelet plugins and the ComputeDomain controller read the Kubernetes version of the API server and disable each gate that is enabled by default and requires a newer Kubernetes version, logging a warning for each one.
+Per-ComputeDomain IMEX daemons inherit the gates from the controller when it creates them.
 They leave gates that you set explicitly unchanged, even when your Kubernetes version is older than the gate requires.
 Setting `AllAlpha` or `AllBeta` counts as setting every Alpha or Beta gate explicitly.
 They do not check whether the Kubernetes feature gates listed in the table are enabled.
