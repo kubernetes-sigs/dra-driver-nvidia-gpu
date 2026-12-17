@@ -365,6 +365,10 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 		}
 	}
 
+	if err := s.validateVfioClaim(claim); err != nil {
+		return nil, fmt.Errorf("unable to prepare claim %v: %w", claimUID, err)
+	}
+
 	tucp0 := time.Now()
 	err = s.updateDeviceCheckpoint(ctx, func(cp *Checkpoint) {
 		cp.V3.PreparedClaims[claimUID] = PreparedClaim{
@@ -1162,6 +1166,39 @@ func (s *DeviceState) validateAdminAccessRequest(claim *resourceapi.ResourceClai
 	return nil
 }
 
+func (s *DeviceState) validateVfioClaim(claim *resourceapi.ResourceClaim) error {
+	if !featuregates.Enabled(featuregates.PassthroughSupport) || !s.nvdevlib.IsVfioEnabled() {
+		return nil
+	}
+	if claim.Status.Allocation == nil {
+		return fmt.Errorf("claim not yet allocated")
+	}
+	configResultsMap, err := s.getConfigResultsMap(claim.Status.Allocation)
+	if err != nil {
+		return err
+	}
+	return s.validateVfioConfigResults(claim, configResultsMap)
+}
+
+func (s *DeviceState) validateVfioConfigResults(claim *resourceapi.ResourceClaim, configResultsMap map[runtime.Object][]*resourceapi.DeviceRequestAllocationResult) error {
+	if !featuregates.Enabled(featuregates.PassthroughSupport) || !s.nvdevlib.IsVfioEnabled() {
+		return nil
+	}
+	vfioGroups := 0
+	for c := range configResultsMap {
+		if _, ok := c.(*configapi.VfioDeviceConfig); ok {
+			vfioGroups++
+		}
+	}
+	if vfioGroups > 1 {
+		return fmt.Errorf("claim %s contains %d VFIO device groups, but at most one is supported per claim", ResourceClaimToString(claim), vfioGroups)
+	}
+	if vfioGroups == 1 && (len(configResultsMap) > 1 || len(getAdminDevices(string(claim.UID), claim.Status.Allocation)) > 0) {
+		return fmt.Errorf("claim %s mixes VFIO devices with non-VFIO devices, which is not supported", ResourceClaimToString(claim))
+	}
+	return nil
+}
+
 func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.ResourceClaim, cp *Checkpoint) (PreparedDevices, error) {
 	if claim.Status.Allocation == nil {
 		return nil, fmt.Errorf("claim not yet allocated")
@@ -1174,19 +1211,8 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 		return nil, err
 	}
 
-	if featuregates.Enabled(featuregates.PassthroughSupport) && s.nvdevlib.IsVfioEnabled() {
-		vfioGroups := 0
-		for c := range configResultsMap {
-			if _, ok := c.(*configapi.VfioDeviceConfig); ok {
-				vfioGroups++
-			}
-		}
-		if vfioGroups > 1 {
-			return nil, fmt.Errorf("claim %s contains %d VFIO device groups, but at most one is supported per claim", ResourceClaimToString(claim), vfioGroups)
-		}
-		if vfioGroups == 1 && (len(configResultsMap) > 1 || len(getAdminDevices(string(claim.UID), claim.Status.Allocation)) > 0) {
-			return nil, fmt.Errorf("claim %s mixes VFIO devices with non-VFIO devices, which is not supported", ResourceClaimToString(claim))
-		}
+	if err := s.validateVfioConfigResults(claim, configResultsMap); err != nil {
+		return nil, err
 	}
 
 	if s.fabricManagerPartitioningEnabled() {
