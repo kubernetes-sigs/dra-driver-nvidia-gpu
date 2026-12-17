@@ -31,6 +31,7 @@ import (
 
 type mockNVMLLibrary struct {
 	nvml.Interface
+	initFlags                      []uint32
 	devices                        map[string]nvml.Device
 	deviceGetHandleByPciBusIdFunc  func(string) (nvml.Device, nvml.Return)
 	deviceGetHandleByPciBusIdCalls int
@@ -39,7 +40,8 @@ type mockNVMLLibrary struct {
 	deviceGetHandleByUUIDArgs      []string
 }
 
-func (*mockNVMLLibrary) InitWithFlags(uint32) nvml.Return {
+func (l *mockNVMLLibrary) InitWithFlags(flags uint32) nvml.Return {
+	l.initFlags = append(l.initFlags, flags)
 	return nvml.SUCCESS
 }
 
@@ -72,6 +74,98 @@ type fakeNVMLDeviceLib struct {
 	nvdev.Interface
 	device  nvdev.Device
 	visited *int
+}
+
+type persistenceTestGPU struct {
+	nvml.Device
+	mode nvml.EnableState
+}
+
+func (g *persistenceTestGPU) GetPersistenceMode() (nvml.EnableState, nvml.Return) {
+	return g.mode, nvml.SUCCESS
+}
+
+func (g *persistenceTestGPU) SetPersistenceMode(mode nvml.EnableState) nvml.Return {
+	g.mode = mode
+	return nvml.SUCCESS
+}
+
+func TestRestorePersistenceOnReboundGPU(t *testing.T) {
+	const busID = "0000:3b:00.0"
+	gpu := &persistenceTestGPU{mode: nvml.FEATURE_DISABLED}
+	nvmllib := &mockNVMLLibrary{}
+	nvmllib.deviceGetHandleByPciBusIdFunc = func(address string) (nvml.Device, nvml.Return) {
+		require.Equal(t, busID, address)
+		require.Len(t, nvmllib.initFlags, 1)
+		// Model the A30 teardown failure: the NVIDIA-bound GPU is not
+		// visible through a no-attach session.
+		if nvmllib.initFlags[0]&nvml.INIT_FLAG_NO_ATTACH != 0 {
+			return nil, nvml.ERROR_NOT_FOUND
+		}
+		return gpu, nvml.SUCCESS
+	}
+
+	lib := deviceLib{nvmllib: nvmllib}
+	require.NoError(t, lib.EnableGPUPersistenceMode(busID))
+	require.Equal(t, nvml.FEATURE_ENABLED, gpu.mode)
+	require.Equal(t, 1, nvmllib.deviceGetHandleByPciBusIdCalls)
+	require.Equal(t, []uint32{nvml.INIT_FLAG_NO_GPUS}, nvmllib.initFlags)
+}
+
+func TestRediscoverGPUDoesNotEnumeratePeers(t *testing.T) {
+	setVfioTestFeatureGate(t, featuregates.DynamicMIG, false)
+	const busID = "0000:01:00.0"
+	gpu := fakeNVDevice{uuid: "GPU-returned"}
+	visits := 0
+	nvmllib := &mockNVMLLibrary{
+		deviceGetHandleByPciBusIdFunc: func(address string) (nvml.Device, nvml.Return) {
+			require.Equal(t, busID, address)
+			return gpu, nvml.SUCCESS
+		},
+	}
+	lib := &deviceLib{
+		Interface:         fakeNVMLDeviceLib{device: gpu, visited: &visits},
+		nvmllib:           nvmllib,
+		gpuInfosByUUID:    make(map[string]*GpuInfo),
+		gpuUUIDbyPCIBusID: make(map[PCIBusID]string),
+	}
+	parent, siblings, err := lib.DiscoverGPUByPCIBusID(7, busID)
+	require.NoError(t, err)
+	require.Len(t, siblings, 1)
+	device := siblings[0]
+	require.Equal(t, "gpu-7", device.CanonicalName())
+	require.Equal(t, busID, device.GetGPUPCIBusID())
+	require.Equal(t, gpu.uuid, parent.UUID)
+	require.Same(t, parent, device.Gpu)
+	require.Equal(t, 1, nvmllib.deviceGetHandleByPciBusIdCalls)
+	require.Equal(t, []uint32{nvml.INIT_FLAG_NO_GPUS}, nvmllib.initFlags)
+	require.Zero(t, visits)
+}
+
+type emptyStaticMIGGPU struct{ fakeNVDevice }
+
+func (emptyStaticMIGGPU) GetMaxMigDeviceCount() (int, nvml.Return) { return 0, nvml.SUCCESS }
+
+func TestRediscoverStaticMIGDoesNotAdvertiseFullGPU(t *testing.T) {
+	setVfioTestFeatureGate(t, featuregates.DynamicMIG, false)
+	const busID = "0000:01:00.0"
+	gpu := emptyStaticMIGGPU{fakeNVDevice{uuid: "GPU-static-mig", migEnabled: true}}
+	nvmllib := &mockNVMLLibrary{
+		devices: map[string]nvml.Device{gpu.uuid: gpu},
+		deviceGetHandleByPciBusIdFunc: func(string) (nvml.Device, nvml.Return) {
+			return gpu, nvml.SUCCESS
+		},
+	}
+	lib := &deviceLib{
+		Interface:         fakeNVMLDeviceLib{device: gpu},
+		nvmllib:           nvmllib,
+		gpuInfosByUUID:    make(map[string]*GpuInfo),
+		gpuUUIDbyPCIBusID: make(map[PCIBusID]string),
+	}
+	parent, siblings, err := lib.DiscoverGPUByPCIBusID(7, busID)
+	require.NoError(t, err)
+	require.Equal(t, gpu.uuid, parent.UUID)
+	require.Empty(t, siblings)
 }
 
 func (l fakeNVMLDeviceLib) NewDevice(nvml.Device) (nvdev.Device, error) {

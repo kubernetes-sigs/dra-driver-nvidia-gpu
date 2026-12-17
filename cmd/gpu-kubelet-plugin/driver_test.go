@@ -18,7 +18,9 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -28,6 +30,9 @@ import (
 	coreclientset "k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
+	"k8s.io/dynamic-resource-allocation/resourceslice"
+
+	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 )
 
 // fakeClientWithVersion returns a fake core clientset whose discovery endpoint
@@ -169,6 +174,94 @@ func TestGenerateDriverResources(t *testing.T) {
 		assert.Empty(t, dev.Capacity)
 		assert.Empty(t, dev.Taints)
 	})
+}
+
+func TestResourceSlicePublicationPreservesPeerTaint(t *testing.T) {
+	setVfioTestFeatureGate(t, featuregates.PassthroughSupport, true)
+	setVfioTestFeatureGate(t, featuregates.NVMLDeviceHealthCheck, true)
+	const nodeName = "node-a"
+	gpuA, gpuB := newTestGpuInfo(nil), newTestGpuInfo(nil)
+	gpuB.index, gpuB.minor, gpuB.UUID, gpuB.pciBusID = 1, 1, "GPU-peer", "0000:02:00.0"
+	gpuB.pciBusIDAttr.Value.StringValue = &gpuB.pciBusID
+	d := newTestDriverWithGPUs(true, map[PCIBusID]*GpuInfo{gpuA.pciBusID: gpuA, gpuB.pciBusID: gpuB})
+	state := newSliceCheckpointTestState(t)
+	state.config.flags.nodeName = nodeName
+	state.perGPUAllocatable = d.state.perGPUAllocatable
+	d.state = state
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, state.createSliceCheckpoint(ctx, &SliceCheckpoint{V1: &SliceCheckpointV1{
+		SliceByPCIBusID: make(ResourceSliceByPCIBusIDV1),
+	}}))
+
+	published := make(chan []resourceapi.DeviceTaint, 2)
+	submit := func(_ context.Context, snapshot resourceslice.DriverResources) error {
+		for _, slice := range snapshot.Pools[nodeName].Slices {
+			for _, device := range slice.Devices {
+				if device.Name == gpuB.CanonicalName() {
+					published <- device.Taints
+					return nil
+				}
+			}
+		}
+		return fmt.Errorf("peer GPU %s missing from snapshot", gpuB.CanonicalName())
+	}
+
+	// Simulate Unprepare reaching submission before GPU B's fault.
+	unprepareReady, releaseUnprepare := make(chan struct{}), make(chan struct{})
+	finished := make(chan error, 2)
+	go func() {
+		finished <- d.publishResourceSnapshot(ctx, state.config, func(ctx context.Context, snapshot resourceslice.DriverResources) error {
+			close(unprepareReady)
+			select {
+			case <-releaseUnprepare:
+				return submit(ctx, snapshot)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+	select {
+	case <-unprepareReady:
+	case <-ctx.Done():
+		t.Fatal("Unprepare did not reach submission")
+	}
+	// Check the critical section directly so this can't pass by chance if
+	// the health publisher is not scheduled until after Unprepare.
+	if d.publishMu.TryLock() {
+		d.publishMu.Unlock()
+		t.Error("publication must stay locked while a snapshot is being submitted")
+	}
+
+	fault := resourceapi.DeviceTaint{Key: TaintKeyXID, Value: "79", Effect: resourceapi.DeviceTaintEffectNoSchedule}
+	peer := state.perGPUAllocatable.GetAllocatableDevice(gpuB.CanonicalName())
+	faultRecorded := make(chan bool, 1)
+	go func() {
+		faultRecorded <- state.AddDeviceTaint(peer, &fault)
+	}()
+	select {
+	case recorded := <-faultRecorded:
+		require.True(t, recorded)
+	case <-ctx.Done():
+		t.Fatal("pending publication prevented recording the peer fault")
+	}
+	go func() {
+		finished <- d.publishResourceSnapshot(ctx, state.config, submit)
+	}()
+	close(releaseUnprepare)
+
+	for range 2 {
+		select {
+		case err := <-finished:
+			require.NoError(t, err)
+		case <-ctx.Done():
+			t.Fatal("publication did not finish")
+		}
+	}
+	require.Len(t, published, 2)
+	require.Empty(t, <-published, "the older Unprepare snapshot must be submitted first")
+	require.Equal(t, []resourceapi.DeviceTaint{fault}, <-published, "the last snapshot must retain the peer's XID taint")
 }
 
 func TestShutdownNilReceiver(t *testing.T) {

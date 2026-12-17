@@ -48,11 +48,10 @@ A future release will enable it by default. If your cluster relies on static
 MIG, set `DynamicMIG=false` explicitly so that an upgrade does not delete your
 MIG devices.
 
-`DynamicMIG` is mutually exclusive with the following feature gates. The driver
-returns a validation error at startup if any of these are enabled together:
+You can enable `DynamicMIG` and `PassthroughSupport` together to run MIG and [VFIO passthrough](kubevirt-vfio-gpu-passthrough.md) workloads on the same node.
+Kubernetes uses partitionable device counters to prevent the two allocation types from sharing the same physical GPU.
 
-- `PassthroughSupport`
-- `NVMLDeviceHealthCheck`
+Enable `NVMLDeviceHealthCheck` to [monitor the health of dynamic MIG devices](../gpu-health-checking.md).
 
 Refer to the [feature gates reference](../../reference/feature-gates.md) for all
 available gates.

@@ -33,20 +33,18 @@ import (
 // WatchHealthStatus and surfaces the health of the devices allocated to a pod
 // in pod.status.containerStatuses[].allocatedResourcesStatus.
 //
-// There is no separate health state. The NVML health monitor puts DRA device
-// taints (KEP-5055) on each AllocatableDevice and those taints are published
-// in the ResourceSlice; the health reported to the kubelet is derived from the
-// very same in-memory taints at report time. Whatever adds, keeps or removes
-// a taint (a fatal XID, a sticky NoSchedule taint, a destroyed Dynamic MIG
-// device) therefore shows up identically in the scheduler-facing and the
-// pod-facing view. DeviceState.onTaintsChanged wakes the watchers after every
-// taint modification.
+// Device faults are recorded as DRA taints (KEP-5055) on each AllocatableDevice
+// for both ResourceSlice publication and kubelet reports. Monitoring coverage
+// can also make a device's kubelet health Unknown without mutating its taints.
+// Taint changes wake watchers; coverage-only changes use periodic reports.
+// For example, a VFIO pause between reports can leave a peer showing Healthy
+// throughout the pause.
+// TODO: Notify watchers of coverage changes if this reporting delay matters.
 //
 // Reports read the taints under DeviceState's taintsMu and never wait for the
 // DeviceState lock, which Prepare and Unprepare hold for their whole
-// duration. A slow or stuck operation on one GPU therefore does not affect the
-// health reported for any device, and since the health monitor records faults
-// under taintsMu as well, a fault that happens meanwhile is still reported.
+// duration. A slow or stuck operation on one GPU therefore does not block health
+// reports or fault recording for other monitored GPUs.
 
 // defaultDeviceHealthReportInterval is how often the current health of all
 // devices is re-sent to the kubelet while nothing changes. The kubelet treats
@@ -131,9 +129,16 @@ func (d *driver) deviceHealthReport() kubeletplugin.DeviceHealthReport {
 	}
 	// Sorted for a stable order in logs and tests.
 	for _, name := range slices.Sorted(maps.Keys(devices)) {
-		health, message := deviceHealthFromTaints(devices[name].Taints())
-		if monitorStaleMessage != "" && health == kubeletplugin.HealthStatusHealthy {
-			health, message = kubeletplugin.HealthStatusUnknown, monitorStaleMessage
+		device := devices[name]
+		health, message := deviceHealthFromTaints(device.Taints())
+		// A gap in monitoring doesn't invalidate a fault already recorded.
+		if health == kubeletplugin.HealthStatusHealthy {
+			if d.state.nvmlHealthMonitor != nil &&
+				(device.Vfio != nil || !d.deviceHealthMonitor.IsMonitored(device.GetGPUPCIBusID())) {
+				health, message = kubeletplugin.HealthStatusUnknown, "device health is not monitored by NVML"
+			} else if monitorStaleMessage != "" {
+				health, message = kubeletplugin.HealthStatusUnknown, monitorStaleMessage
+			}
 		}
 		report.Devices = append(report.Devices, kubeletplugin.DeviceHealth{
 			PoolName:    d.state.config.flags.nodeName,

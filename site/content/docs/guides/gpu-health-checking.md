@@ -29,9 +29,7 @@ surfaces it in the pod status.
 |---|---|---|---|
 | `NVMLDeviceHealthCheck` | `false` | Alpha | v0.4.0 |
 
-`NVMLDeviceHealthCheck` is mutually exclusive with the `PassthroughSupport`
-feature gate.
-Refer to the [feature gate constraints](../reference/feature-gates/#constraints) documentation for more details.
+You can enable `NVMLDeviceHealthCheck` and `PassthroughSupport` together to monitor GPUs on the NVIDIA driver while other GPUs are in passthrough mode.
 
 ## Prerequisites
 
@@ -161,6 +159,36 @@ health monitor has not heard from NVML for 30 seconds, devices without a
 recorded fault are reported as `Unknown` rather than `Healthy`; devices that
 are already `Unhealthy` stay `Unhealthy`.
 
+### Health checking with VFIO passthrough
+
+The driver pauses NVML monitoring on the node before switching the VFIO GPUs in a claim.
+When releasing a prepared claim, the pause starts at the VFIO group and lasts through the remaining device cleanup and rediscovery.
+For example, if the driver returns GPU A to NVIDIA and then tears down a MIG instance on GPU B, it requests a reopen after both steps and rediscovery.
+After a successful pause, the driver requests a reopen on exit, even if the operation fails.
+
+If NVML shutdown fails, the driver returns the error without starting a driver switch.
+The event set is already gone, so the monitor reads no new XIDs until monitoring reopens or the plugin restarts.
+During the pause, and while individual GPUs are bound to a VFIO driver or still switching drivers, the kubelet reports those devices as `Unknown` unless they already have a recorded fault.
+Coverage changes alone do not trigger an immediate report, so a short pause that starts and ends between reports may not appear in pod status.
+This monitoring state does not add taints or change ResourceSlice publication.
+NVML does not replay XIDs emitted while monitoring is paused.
+If a timed-out switch finishes after the monitor has reopened NVML for other GPUs, the returning GPU remains unmonitored until the next session opens, for example after an Unprepare retry.
+If NVML initialization or event-set creation fails on resume, the monitor logs the error and stays unmonitored until a later reopen.
+The monitor makes one attempt per resume request, and a reopen failure does not fail Prepare or Unprepare.
+Registration is best effort: if a GPU fails to register, the monitor tries it again when the next session opens.
+After a VFIO GPU returns to the NVIDIA driver and is rediscovered, it starts with a fresh health record.
+Other GPUs keep their recorded faults.
+
+If the GPU returns to NVIDIA but restoring persistence mode fails, Unprepare returns an error for retry.
+Monitoring may reopen before the driver refreshes that GPU's inventory.
+An XID in that gap can be missed or recorded on the old device entry and cleared when the retry replaces it.
+
+Before switching a GPU to VFIO, the driver saves the device entries, shared counters, and taints from that moment.
+The driver publishes this saved slice until it removes the checkpoint entry, even across a plugin restart or when health checking is disabled.
+For example, if Prepare fails before switching drivers and the GPU then reports an XID, the live health report can reflect the fault while the ResourceSlice still shows the saved taints.
+Once a no-op rollback removes the saved entry, publication uses the live taints again.
+The saved slice does not restore faults to the monitor's live records.
+
 To view the health of the GPUs allocated to a pod:
 
 ```bash
@@ -248,8 +276,8 @@ The response includes the following details:
 
 ## Recovering from an unhealthy device
 
-Device taints persist until the GPU kubelet plugin restarts. There is no
-automated taint removal in the current release.
+The driver does not automatically clear taints when hardware recovers.
+Taints also clear when the driver replaces a device's health record, such as after a VFIO GPU returns to the NVIDIA driver and is rediscovered.
 
 To clear taints after a hardware issue is resolved:
 
@@ -260,15 +288,14 @@ To clear taints after a hardware issue is resolved:
 kubectl rollout restart daemonset/dra-driver-nvidia-gpu-kubelet-plugin -n dra-driver-nvidia-gpu
 ```
 
-On restart, the GPU kubelet plugin starts without taints, and the pod status
-reports the devices as `Healthy` again.
+After restart, the pod status reports monitored devices without a recorded fault as `Healthy`.
 
 > [!NOTE]
 >
-> The driver does not persist taints or re-check the hardware on restart, and
-> NVML does not replay XID events that occurred before the restart. A device
-> that is still faulty is tainted again only when it reports a new XID event,
-> so confirm the hardware is healthy before you restart.
+> The monitor does not restore live faults or re-check the hardware on restart.
+> NVML does not replay XID events that occurred before the restart.
+> A device that is still faulty is tainted again only when it reports a new XID event, so confirm the hardware is healthy before you restart.
+> Saved VFIO slices can still publish their checkpointed taints until Unprepare removes the saved entry.
 
 Kubernetes administrators can use
 [`DeviceTaintRule`](https://kubernetes.io/docs/concepts/scheduling-eviction/dynamic-resource-allocation/#taints-set-by-an-admin)
@@ -284,21 +311,15 @@ driver set, and it does not change the health that the driver reports.
 
 ## Limitations and considerations
 
-- **No automated recovery**: Taint removal requires a driver restart. The
-  driver does not clear taints when hardware recovers.
+- **No automated recovery**: A recovery action reported by NVML guides scheduling but does not trigger an automatic reset or clear the taint.
 - **One taint per key per device**: Each device holds at most one taint per taint
   key. Once a device carries a `NoSchedule` taint for a key, later events on that
   key do not change it; the taint remains until recovery removes it, so a
   subsequent non-fatal XID cannot downgrade it to `None`. For a key that holds a
   `None` taint, a later event replaces the value and effect.
-- **Mutually exclusive feature gates**: Cannot be used with
-  `PassthroughSupport`.
-- **GPU-wide faults with MIG**: An XID that NVML reports for a whole GPU, rather
-  than for one MIG instance, taints only the full-GPU device (for example,
-  `gpu-0`). MIG devices on that GPU are not tainted, so they stay schedulable
-  and pods using them report `Healthy`. If the full GPU is not advertised as a
-  device, as with static MIG or a GPU with MIG mode enabled that cannot toggle
-  it, such an XID is ignored.
+- **GPU-wide faults with MIG**: A fatal whole-GPU XID taints the full GPU and all its advertised MIG devices with `NoSchedule`, even when only MIG devices are advertised.
+  Destroying a dynamic MIG instance clears an instance-local XID but leaves the parent fault in place.
+  An informational whole-GPU XID affects only the full-GPU entry, if advertised, and a MIG-scoped XID affects only its matching MIG device.
 - **Publish failure handling**: If the driver fails to update the `ResourceSlice`
   after a health event (for example, due to a transient API server error), the
   failure is logged but not retried. The `ResourceSlice` may remain stale until

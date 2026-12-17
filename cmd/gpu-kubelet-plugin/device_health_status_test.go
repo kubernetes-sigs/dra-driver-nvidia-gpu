@@ -301,26 +301,30 @@ func TestWatchHealthStatus_PeriodicResend(t *testing.T) {
 	assert.False(t, second.Devices[0].LastUpdated.Before(first.Devices[0].LastUpdated))
 }
 
-// TestDeviceHealthReport_WholeGPUFaultDoesNotMarkMIGDevices pins down how a
-// fault that NVML reports for a whole GPU shows up for a MIG device carved
-// from it: the monitor taints only the full-GPU device, so the MIG device
-// stays schedulable and, health being derived from each device's own taints,
-// reports Healthy. The GPU health checking guide documents this.
-func TestDeviceHealthReport_WholeGPUFaultDoesNotMarkMIGDevices(t *testing.T) {
-	parent := &GpuInfo{UUID: "GPU-parent", pciBusID: "0000:01:00.0"}
+func TestDeviceHealthReport_ParentXIDSurvivesMIGTeardown(t *testing.T) {
+	parent := newPartTestGpu(nil, 8)
 	gpu := &AllocatableDevice{Gpu: parent}
-	mig := &AllocatableDevice{MigDynamic: &MigSpec{Parent: parent}}
+	mig := &AllocatableDevice{MigDynamic: newPartTestMigSpec(parent, 0, 1)}
 	d, _ := newTestHealthDriver(t)
 	d.state.perGPUAllocatable.allocatablesMap = map[PCIBusID]AllocatableDevices{
-		"0000:01:00.0": {"gpu-0": gpu, "gpu-0-mig-1g.5gb-0": mig},
+		parent.pciBusID: {gpu.CanonicalName(): gpu, mig.CanonicalName(): mig},
 	}
-	d.state.AddDeviceTaint(gpu, &resourceapi.DeviceTaint{
+	instanceFault := &resourceapi.DeviceTaint{
+		Key: TaintKeyXID, Value: "48", Effect: resourceapi.DeviceTaintEffectNoSchedule,
+	}
+	parentFault := &resourceapi.DeviceTaint{
 		Key: TaintKeyXID, Value: "79", Effect: resourceapi.DeviceTaintEffectNoSchedule,
-	})
+	}
+	require.True(t, d.state.AddDeviceTaint(mig, instanceFault))
+	require.True(t, d.state.addDeviceTaints([]*AllocatableDevice{gpu, mig}, parentFault, true))
+	require.Equal(t, []resourceapi.DeviceTaint{*instanceFault}, mig.Taints())
+
+	require.True(t, d.state.clearDynamicMIGXIDTaint(mig.CanonicalName()))
+	assert.Equal(t, []resourceapi.DeviceTaint{*parentFault}, mig.PartGetDevice(nil).Taints)
 
 	health := healthByDevice(d.deviceHealthReport())
-	assert.Equal(t, kubeletplugin.HealthStatusUnhealthy, health["gpu-0"])
-	assert.Equal(t, kubeletplugin.HealthStatusHealthy, health["gpu-0-mig-1g.5gb-0"])
+	assert.Equal(t, kubeletplugin.HealthStatusUnhealthy, health[gpu.CanonicalName()])
+	assert.Equal(t, kubeletplugin.HealthStatusUnhealthy, health[mig.CanonicalName()])
 }
 
 // TestWatchHealthStatus_DeviceStateLockHeld checks that a Prepare or

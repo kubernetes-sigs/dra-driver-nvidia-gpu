@@ -100,21 +100,21 @@ func TestCanonicalName(t *testing.T) {
 
 func TestUUID(t *testing.T) {
 	t.Run("gpu", func(t *testing.T) {
-		assert.Equal(t, "GPU-abc", AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-abc"}}.UUID())
+		assert.Equal(t, "GPU-abc", (&AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-abc"}}).UUID())
 	})
 	t.Run("mig-static", func(t *testing.T) {
-		assert.Equal(t, "MIG-def", AllocatableDevice{MigStatic: &MigDeviceInfo{UUID: "MIG-def"}}.UUID())
+		assert.Equal(t, "MIG-def", (&AllocatableDevice{MigStatic: &MigDeviceInfo{UUID: "MIG-def"}}).UUID())
 	})
 	t.Run("vfio", func(t *testing.T) {
-		assert.Equal(t, "GPU-vfio", AllocatableDevice{Vfio: &VfioDeviceInfo{UUID: "GPU-vfio"}}.UUID())
+		assert.Equal(t, "GPU-vfio", (&AllocatableDevice{Vfio: &VfioDeviceInfo{UUID: "GPU-vfio"}}).UUID())
 	})
 
 	// MigDynamic has no UUID yet; unknown has no device.
 	t.Run("mig-dynamic panics", func(t *testing.T) {
-		require.Panics(t, func() { _ = AllocatableDevice{MigDynamic: &MigSpec{}}.UUID() })
+		require.Panics(t, func() { _ = (&AllocatableDevice{MigDynamic: &MigSpec{}}).UUID() })
 	})
 	t.Run("unknown panics", func(t *testing.T) {
-		require.Panics(t, func() { _ = AllocatableDevice{}.UUID() })
+		require.Panics(t, func() { _ = (&AllocatableDevice{}).UUID() })
 	})
 }
 
@@ -136,6 +136,28 @@ func TestGetGPUPCIBusID(t *testing.T) {
 	t.Run("unknown panics", func(t *testing.T) {
 		require.Panics(t, func() { _ = (&AllocatableDevice{}).GetGPUPCIBusID() })
 	})
+}
+
+func TestGPUPCIBusIDByUUIDUsesNativeInventory(t *testing.T) {
+	inventory := &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{
+		"0000:01:00.0": {"gpu": {Gpu: &GpuInfo{UUID: "GPU-full"}}},
+		"0000:02:00.0": {"static-mig": {MigStatic: &MigDeviceInfo{ParentUUID: "GPU-static"}}},
+		"0000:03:00.0": {"dynamic-mig": {MigDynamic: &MigSpec{Parent: &GpuInfo{UUID: "GPU-dynamic"}}}},
+		"0000:04:00.0": {"vfio": {Vfio: &VfioDeviceInfo{parent: &GpuInfo{UUID: "GPU-vfio-only"}}}},
+	}}
+	for uuid, want := range map[string]PCIBusID{
+		"GPU-full":    "0000:01:00.0",
+		"GPU-static":  "0000:02:00.0",
+		"GPU-dynamic": "0000:03:00.0",
+	} {
+		got, found := inventory.gpuPCIBusIDByUUID(uuid)
+		require.True(t, found, uuid)
+		require.Equal(t, want, got, uuid)
+	}
+	for _, uuid := range []string{"", "GPU-unknown", "GPU-vfio-only"} {
+		_, found := inventory.gpuPCIBusIDByUUID(uuid)
+		require.False(t, found, uuid)
+	}
 }
 
 func TestGetDevice(t *testing.T) {

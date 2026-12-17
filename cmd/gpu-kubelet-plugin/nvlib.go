@@ -18,6 +18,7 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -422,101 +423,93 @@ func (l deviceLib) discoverMigDevicesByGPU(gpuInfo *GpuInfo) ([]*AllocatableDevi
 	return devices, nil
 }
 
+// DiscoverGPUByPCIBusID returns the physical GPU and its native allocatables,
+// which may include only MIG partitions or no devices, as at startup.
+//
 // TODO: Need go-nvlib util for this.
-func (l deviceLib) DiscoverGPUByPCIBusID(index int, pciBusID string) (*AllocatableDevice, []*AllocatableDevice, error) {
+func (l deviceLib) DiscoverGPUByPCIBusID(index int, pciBusID string) (*GpuInfo, []*AllocatableDevice, error) {
 	shutdown, ret := l.ensureNVML()
 	if ret != nvml.SUCCESS {
 		return nil, nil, fmt.Errorf("ensureNVML failed: %w", ret)
 	}
 	defer shutdown()
 
-	var gpu *AllocatableDevice
-	var migs []*AllocatableDevice
-	err := l.VisitDevices(func(i int, d nvdev.Device) error {
-		gpuPCIBusID, err := d.GetPCIBusID()
-		if err != nil {
-			return fmt.Errorf("error getting PCI bus ID for nvml device %d: %w", i, err)
-		}
-		if gpuPCIBusID != pciBusID {
-			return nil
-		}
-		gpuInfo, err := l.getGpuInfo(index, d)
-		if err != nil {
-			return fmt.Errorf("error getting info for GPU %d: %w", index, err)
-		}
-		// Store gpuInfo object for later re-use (lookup by UUID).
-		l.gpuInfosByUUID[gpuInfo.UUID] = gpuInfo
-		l.gpuUUIDbyPCIBusID[gpuInfo.pciBusID] = gpuInfo.UUID
-
-		// Enable VFIO if node has the capability.
-		if featuregates.Enabled(featuregates.PassthroughSupport) && l.IsVfioEnabled() {
-			gpuInfo.vfioEnabled = true
-		}
-		if featuregates.Enabled(featuregates.DynamicMIG) {
-			dynamicMIGCapable, err := isDynamicMIGCapable(gpuInfo, d)
-			if err != nil {
-				return fmt.Errorf("error determining DynamicMIG support for GPU %v: %w", index, err)
-			}
-
-			// gpuInfo.migEnabled is captured once during enumeration and is
-			// never re-read. The branches below rely on this snapshot:
-			// toggling MIG mode on Ampere requires a GPU reset that this
-			// plugin does not initiate, so within a single plugin lifetime
-			// the value cannot change underneath us. A future refactor that
-			// moves the migEnabled read past enumeration (or starts
-			// re-reading it) must reconsider these branches.
-			if dynamicMIGCapable {
-				// For this full device, inspect all MIG profiles and their possible
-				// placements. Side effect: this enriches `gpuInfo` with additional
-				// properties (such as the memory slice count, and the maximum
-				// capacities as reported by individual MIG profiles).
-				migspecs, err := l.inspectMigProfilesAndPlacements(gpuInfo, d)
-				if err != nil {
-					return fmt.Errorf("error getting MIG info for GPU %v: %w", index, err)
-				}
-
-				// When migEnabled is true, parentdev is intentionally NOT added
-				// to thisGPUAllocatable — the full GPU is not allocatable on
-				// Ampere when MIG cannot be toggled without a GPU reset. The
-				// per-GPU shared CounterSet that MIG partitions reference by
-				// name is still emitted by the ResourceSlice generators in
-				// driver.go, which derive the parent GpuInfo from
-				// MigDynamic.Parent when no full-GPU entry exists.
-
-				// We're inside the dynamicMIGCapable=true branch, which already excludes
-				// vGPUs masquerading as full GPUs, so supportsMIGModeToggle(d) here precisely means
-				// "non-vGPU Hopper+".
-				if !gpuInfo.migEnabled || supportsMIGModeToggle(d) {
-					gpu = &AllocatableDevice{
-						Gpu: gpuInfo,
-					}
-				}
-				for _, migspec := range migspecs {
-					dev := &AllocatableDevice{
-						MigDynamic: migspec,
-					}
-					migs = append(migs, dev)
-				}
-
-				// Terminate this function -- this is mutually exclusive with static MIG and vfio/passthrough.
-				return nil
-			}
-		}
-		migs, err = l.discoverMigDevicesByGPU(gpuInfo)
-		if err != nil {
-			return fmt.Errorf("error discovering MIG devices for GPU %q: %w", gpuInfo.CanonicalName(), err)
-		}
-		// If no MIG devices are found, allow VFIO devices.
-		gpuInfo.vfioEnabled = len(migs) == 0
-		gpu = &AllocatableDevice{
-			Gpu: gpuInfo,
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, nil, fmt.Errorf("error visiting devices: %w", err)
+	// ensureNVML initializes the library lazily. Look up the returned GPU
+	// directly so an unrelated handle lookup in VisitDevices can't fail
+	// this rediscovery.
+	handle, ret := l.nvmllib.DeviceGetHandleByPciBusId(pciBusID)
+	if ret != nvml.SUCCESS {
+		return nil, nil, fmt.Errorf("error getting GPU handle for PCI bus ID %q: %w", pciBusID, ret)
 	}
-	return gpu, migs, nil
+	d, err := l.NewDevice(handle)
+	if err != nil {
+		return nil, nil, fmt.Errorf("error wrapping NVML device for PCI bus ID %q: %w", pciBusID, err)
+	}
+	gpuInfo, err := l.getGpuInfo(index, d)
+	if err != nil {
+		return nil, nil, fmt.Errorf("error getting info for GPU %d: %w", index, err)
+	}
+	// Store gpuInfo object for later re-use (lookup by UUID).
+	l.gpuInfosByUUID[gpuInfo.UUID] = gpuInfo
+	l.gpuUUIDbyPCIBusID[gpuInfo.pciBusID] = gpuInfo.UUID
+
+	// Enable VFIO if node has the capability.
+	if featuregates.Enabled(featuregates.PassthroughSupport) && l.IsVfioEnabled() {
+		gpuInfo.vfioEnabled = true
+	}
+	if featuregates.Enabled(featuregates.DynamicMIG) {
+		dynamicMIGCapable, err := isDynamicMIGCapable(gpuInfo, d)
+		if err != nil {
+			return nil, nil, fmt.Errorf("error determining DynamicMIG support for GPU %v: %w", index, err)
+		}
+
+		// gpuInfo.migEnabled is captured once during discovery. The branches
+		// below rely on this snapshot: toggling MIG mode on Ampere requires a
+		// GPU reset that this plugin does not initiate. A future refactor that
+		// moves the migEnabled read past discovery (or starts re-reading it)
+		// must reconsider these branches.
+		if dynamicMIGCapable {
+			// For this full device, inspect all MIG profiles and their possible
+			// placements. Side effect: this enriches `gpuInfo` with additional
+			// properties (such as the memory slice count, and the maximum
+			// capacities as reported by individual MIG profiles).
+			migspecs, err := l.inspectMigProfilesAndPlacements(gpuInfo, d)
+			if err != nil {
+				return nil, nil, fmt.Errorf("error getting MIG info for GPU %v: %w", index, err)
+			}
+
+			siblings := make([]*AllocatableDevice, 0, len(migspecs)+1)
+			// When migEnabled is true on Ampere, the full GPU is not allocatable
+			// because MIG cannot be toggled without a GPU reset. The
+			// per-GPU shared CounterSet that MIG partitions reference by
+			// name is still emitted by the ResourceSlice generators in
+			// driver.go, which derive the parent GpuInfo from
+			// MigDynamic.Parent when no full-GPU entry exists.
+			//
+			// We're inside the dynamicMIGCapable=true branch, which already excludes
+			// vGPUs masquerading as full GPUs, so supportsMIGModeToggle(d) here precisely means
+			// "non-vGPU Hopper+".
+			if !gpuInfo.migEnabled || supportsMIGModeToggle(d) {
+				siblings = append(siblings, &AllocatableDevice{Gpu: gpuInfo})
+			}
+			for _, migspec := range migspecs {
+				siblings = append(siblings, &AllocatableDevice{MigDynamic: migspec})
+			}
+			// Dynamic and static MIG discovery are mutually exclusive. The
+			// caller handles the VFIO sibling separately.
+			return gpuInfo, siblings, nil
+		}
+	}
+	migs, err := l.discoverMigDevicesByGPU(gpuInfo)
+	if err != nil {
+		return nil, nil, fmt.Errorf("error discovering MIG devices for GPU %q: %w", gpuInfo.CanonicalName(), err)
+	}
+	// If no MIG devices are found, allow VFIO devices.
+	gpuInfo.vfioEnabled = len(migs) == 0
+	if !gpuInfo.migEnabled {
+		return gpuInfo, []*AllocatableDevice{{Gpu: gpuInfo}}, nil
+	}
+	return gpuInfo, migs, nil
 }
 
 func (l deviceLib) DiscoverGpuDeviceByUUID(index int, uuid string) (*AllocatableDevice, error) {
@@ -1867,18 +1860,9 @@ func setMax(m map[resourceapi.QualifiedName]resourceapi.DeviceCapacity, k resour
 // is successful.
 //
 // Note: we `chroot` into the device root to properly run nvidia-smi.
-func (l deviceLib) DisableGPUPersistenceMode(pciAddress string) error {
-	cmd := exec.Command(
-		"chroot",
-		l.devRoot,
-		"nvidia-smi",
-		"-i",
-		pciAddress,
-		"-pm",
-		"0")
-
-	output, err := cmd.CombinedOutput()
-	klog.V(4).Infof("DisableGPUPersistenceMode command: %s, output: \n%s", cmd.String(), string(output))
+func (l deviceLib) DisableGPUPersistenceMode(ctx context.Context, pciAddress string) error {
+	output, err := execCommandWithChroot(ctx, l.devRoot, "nvidia-smi", []string{"-i", pciAddress, "-pm", "0"})
+	klog.V(4).Infof("Disabling persistence for GPU %s: %s", pciAddress, output)
 	if err != nil {
 		return fmt.Errorf("error running nvidia-smi: %w", err)
 	}
@@ -1898,6 +1882,8 @@ func (l deviceLib) DisableGPUPersistenceMode(pciAddress string) error {
 // `PassthroughSupport` feature gate is enabled and we're switching between the
 // nvidia driver and the vfio-pci driver to manage the GPU.
 func (l deviceLib) EnableGPUPersistenceMode(pciAddress string) error {
+	// Lazy initialization lets the PCI lookup attach to the rebound GPU
+	// without enumerating peers that might still be on VFIO.
 	shutdown, ret := l.ensureNVML()
 	defer shutdown()
 	if ret != nvml.SUCCESS {
