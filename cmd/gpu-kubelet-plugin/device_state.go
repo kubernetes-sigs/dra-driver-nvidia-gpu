@@ -37,7 +37,10 @@ import (
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"github.com/pmezard/go-difflib/difflib"
 	resourceapi "k8s.io/api/resource/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/dynamic-resource-allocation/resourceslice"
 	"k8s.io/klog/v2"
@@ -865,6 +868,12 @@ func (s *DeviceState) reconcileDeviceCheckpoint(ctx context.Context, checkpoints
 		}
 	}
 
+	if needsRecreate {
+		if err := s.cleanupNodeMpsStateOnReboot(ctx); err != nil {
+			return nil, fmt.Errorf("unable to clean up stale MPS state on reboot: %w", err)
+		}
+	}
+
 	if !found || needsRecreate {
 		klog.Infof("Create empty device checkpoint")
 		cp = &Checkpoint{V3: &CheckpointV3{NodeBootID: currentBootID}}
@@ -876,6 +885,60 @@ func (s *DeviceState) reconcileDeviceCheckpoint(ctx context.Context, checkpoints
 		}
 	}
 	return cp, nil
+}
+
+// cleanupNodeMpsStateOnReboot removes stale node-scoped MPS control daemon Deployments
+// and local MPS directories left behind from a previous boot before creating a fresh checkpoint.
+func (s *DeviceState) cleanupNodeMpsStateOnReboot(ctx context.Context) error {
+	if s.config == nil {
+		return nil
+	}
+
+	if s.config.clientsets.Core != nil && s.config.flags != nil && s.config.flags.nodeName != "" {
+		deploymentsClient := s.config.clientsets.Core.AppsV1().Deployments(s.config.flags.namespace)
+		deployments, err := deploymentsClient.List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return fmt.Errorf("list deployments in namespace %q: %w", s.config.flags.namespace, err)
+		}
+
+		deletePolicy := metav1.DeletePropagationForeground
+		deleteOptions := metav1.DeleteOptions{
+			PropagationPolicy: &deletePolicy,
+		}
+		var deletedNames []string
+		for _, dep := range deployments.Items {
+			if !strings.HasPrefix(dep.Name, MpsControlDaemonNamePrefix) || dep.Spec.Template.Spec.NodeName != s.config.flags.nodeName {
+				continue
+			}
+			klog.Infof("Deleting stale MPS control daemon deployment %s/%s for node %s after reboot", s.config.flags.namespace, dep.Name, s.config.flags.nodeName)
+			if err := deploymentsClient.Delete(ctx, dep.Name, deleteOptions); err != nil && !apierrors.IsNotFound(err) {
+				return fmt.Errorf("delete deployment %s/%s: %w", s.config.flags.namespace, dep.Name, err)
+			}
+			deletedNames = append(deletedNames, dep.Name)
+		}
+
+		if len(deletedNames) > 0 {
+			err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 30*time.Second, true, func(ctx context.Context) (bool, error) {
+				for _, name := range deletedNames {
+					if _, err := deploymentsClient.Get(ctx, name, metav1.GetOptions{}); err == nil {
+						return false, nil
+					} else if !apierrors.IsNotFound(err) {
+						return false, err
+					}
+				}
+				return true, nil
+			})
+			if err != nil {
+				return fmt.Errorf("wait for stale MPS deployments to be deleted: %w", err)
+			}
+		}
+	}
+
+	mpsDir := filepath.Join(s.config.DriverPluginPath(), MpsControlFilesDirName)
+	if err := os.RemoveAll(mpsDir); err != nil {
+		return fmt.Errorf("remove stale MPS directory %s: %w", mpsDir, err)
+	}
+	return nil
 }
 
 func (s *DeviceState) reconcileDeviceCheckpointState(cp *Checkpoint) error {
