@@ -47,19 +47,29 @@ Confirm that every driver pod reports `Running` and `Ready`, and that the expect
 
 For the full release summary, see the [v0.5.0 release notes](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/releases/tag/v0.5.0).
 
-Upgrade the Helm release and reuse the values from the existing installation:
+Avoid `--reuse-values` for this upgrade because it carries forward the v0.4.1 chart defaults.
+Use your existing release name and namespace in the Helm commands below.
+
+Use an existing values file if it includes all overrides from the deployed release, including values passed with `--set` and any existing `nameOverride`.
+To export those overrides, run `helm history nvidia-dra-driver-gpu --namespace nvidia-dra-driver-gpu` and replace `DEPLOYED_REVISION` with the revision marked `deployed`:
+
+```bash
+helm get values nvidia-dra-driver-gpu \
+    --namespace nvidia-dra-driver-gpu \
+    --revision DEPLOYED_REVISION \
+    --output yaml > values-v0.4.1.yaml
+```
+
+Pass your values file with `--values` to apply your overrides on top of the v0.5.0 chart defaults:
 
 ```bash
 helm upgrade -i nvidia-dra-driver-gpu oci://registry.k8s.io/dra-driver-nvidia/charts/dra-driver-nvidia-gpu \
     --version 0.5.0 \
     --namespace nvidia-dra-driver-gpu \
-    --reuse-values
+    --values values-v0.4.1.yaml
 ```
 
-Add any value changes that you want to make to the command.
-If you manage values in a file, pass that file with `--values` instead of using `--reuse-values`.
 The default configuration in v0.5.0 does not require a data or API migration.
-If you already used `nameOverride` or upgraded the release to v0.4.0 or later, you do not need to add `nameOverride` for this upgrade.
 The per-claim MPS daemon inherits the existing `image.pullPolicy` and `imagePullSecrets` values, so existing MPS installations do not require an image configuration change.
 
 {{% alert color="warning" title="Warning" %}}
