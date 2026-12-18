@@ -47,6 +47,36 @@ gpuResourcesEnabledOverride: false
 # Configure consumable shares support ("disabled", "memory", "unlimited", or a positive integer)
 consumableShares: ""
 
+# NVIDIA vGPU support (alpha). vGPU partition devices are advertised through
+# the partitionable-devices ResourceSlice model; this requires
+# featureGates.VGPUSupport=true, cluster-side DRAPartitionableDevices and
+# DRADeviceCompatibilityGroups, and a host running the NVIDIA vGPU Manager.
+vgpu:
+  # policy selects which vGPU profiles the driver advertises. It is rendered
+  # into a ConfigMap and projected into the GPU kubelet plugin. Profiles not
+  # selected by the policy are never advertised, even if the host supports
+  # them; the empty policy (default) advertises no vGPU partitions.
+  #
+  # The policy is read only at plugin startup. Updating its contents through
+  # Helm restarts the kubelet-plugin pods (the pod template carries a checksum
+  # of the policy), which refreshes the ResourceSlices. If you change the
+  # ConfigMap by other means, restart the DaemonSet manually:
+  # kubectl -n <release-namespace> rollout restart daemonset/<release-name>-kubelet-plugin
+  # Substitute the actual DaemonSet name if name overrides are configured.
+  # The policy is rendered only when resources.gpus.enabled=true.
+  #
+  # The selection applies across GPUs on the node, limited to profiles each
+  # GPU supports.
+  #
+  #   policy:
+  #     apiVersion: config.resource.nvidia.com/v1alpha1
+  #     kind: VgpuProfilePolicy
+  #     rules:
+  #       profiles:
+  #       - name: "NVIDIA L40S-12Q"
+  #       - name: "NVIDIA L40S-24Q"
+  policy: {}
+
 allowDefaultNamespace: false
 
 # resourceApiVersion sets the resource.k8s.io API version used for DRA resources (DeviceClass,
@@ -160,6 +190,7 @@ resources:
 #   ConsumableShares: false            # Publish consumable capacity and multi-allocation support for devices
 #   ComputeDomainChannelReservations: false # Assign IMEX channels per ComputeDomain ResourceClaimTemplate
 #   ComputeDomainDaemonSet: false      # Static IMEX daemons with imex.daemonLifecycle=static
+#   VGPUSupport: false                 # Advertise NVIDIA vGPU partition devices in ResourceSlices
 featureGates: {}
 
 # Log verbosity for all components. Zero or greater, higher number means higher

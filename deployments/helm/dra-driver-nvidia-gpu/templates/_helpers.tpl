@@ -282,3 +282,15 @@ ignored. Produces no output on success.
   {{- fail (printf "unknown resources.computeDomains.imex.daemonLifecycle %q: must be \"perComputeDomain\", \"static\" or \"hostManaged\"" $lifecycle) -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Render "true" when the vGPU profile policy ConfigMap is rendered and mounted,
+and nothing otherwise. The policy is consumed only by the GPU kubelet plugin,
+so it needs resources.gpus.enabled. .Values.vgpu may be absent, for example
+with `helm upgrade --reuse-values` from a release that predates it.
+*/}}
+{{- define "dra-driver-nvidia-gpu.vgpuPolicyEnabled" -}}
+{{- if and .Values.resources.gpus.enabled .Values.vgpu .Values.vgpu.policy -}}
+true
+{{- end -}}
+{{- end -}}

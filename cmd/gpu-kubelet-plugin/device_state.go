@@ -155,7 +155,7 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 	devRoot := driver.DevRoot
 	klog.Infof("Using devRoot=%v", devRoot)
 
-	nvdevlib, err := newDeviceLib(driver, config.flags.hostRoot)
+	nvdevlib, err := newDeviceLib(driver, config.flags.hostRoot, config.flags.vgpuPolicy)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create device library: %w", err)
 	}
@@ -243,6 +243,9 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 		cdiOptions = append(cdiOptions, WithVfioCDIHandler(vfioCDIHandler))
 	}
 
+	if featuregates.Enabled(featuregates.VGPUSupport) {
+		cdiOptions = append(cdiOptions, WithVgpuCDIHandler(NewVgpuCDIHandler(nvdevlib)))
+	}
 	cdi, err := NewCDIHandler(cdiOptions...)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create CDI handler: %w", err)
@@ -341,6 +344,12 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 		return nil, fmt.Errorf("unable to prepare claim %v: %w", claimUID, err)
 	}
 
+	if featuregates.Enabled(featuregates.VGPUSupport) {
+		if err := s.cleanupUnreferencedVgpuDevices(cp); err != nil {
+			return nil, fmt.Errorf("cleaning up vGPUs before Prepare: %w", err)
+		}
+	}
+
 	// Relevant for DynamicMIG: a previous preparation attempt for the same
 	// claim might have resulted in complete or partial GI/CI creation. Roll
 	// that back, and retry creation from scratch (that maybe can later be
@@ -397,7 +406,7 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 	}
 
 	// TODO: Remove this once partitionable device support is introduced for vfio devices.
-	if featuregates.Enabled(featuregates.PassthroughSupport) && s.nvdevlib.IsVfioEnabled() {
+	if (featuregates.Enabled(featuregates.PassthroughSupport) && s.nvdevlib.IsVfioEnabled()) && !featuregates.Enabled(featuregates.VGPUSupport) {
 		for _, device := range preparedDevices.GetDevices() {
 			allocatableDevice := s.perGPUAllocatable.GetAllocatableDevice(device.DeviceName)
 			if allocatableDevice == nil {
@@ -658,6 +667,12 @@ func (s *DeviceState) unpreparePartiallyPreparedClaim(ctx context.Context, cuid 
 			if err != nil {
 				return fmt.Errorf("failed to roll back partially prepared VFIO devices: %w", err)
 			}
+		}
+	}
+
+	if featuregates.Enabled(featuregates.VGPUSupport) {
+		if err := s.cleanupUnreferencedVgpuDevices(checkpoint); err != nil {
+			return fmt.Errorf("cleaning up vGPUs for partially prepared claim: %w", err)
 		}
 	}
 
@@ -1197,27 +1212,13 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 	// config to the set of device allocation results.
 	preparedDeviceGroupConfigState := make(map[runtime.Object]*DeviceConfigState)
 	for c, results := range configResultsMap {
-		// Cast the opaque config to a configapi.Interface type
-		var config configapi.Interface
-		switch castConfig := c.(type) {
-		case *configapi.GpuConfig:
-			config = castConfig
-		case *configapi.MigDeviceConfig:
-			config = castConfig
-		case *configapi.VfioDeviceConfig:
-			config = castConfig
-		default:
-			return nil, fmt.Errorf("runtime object is not a recognized configuration")
-		}
-
-		// Normalize the config to set any implied defaults.
-		if err := config.Normalize(); err != nil {
-			return nil, fmt.Errorf("error normalizing GPU config: %w", err)
-		}
-
-		// Validate the config to ensure its integrity.
-		if err := config.Validate(); err != nil {
-			return nil, fmt.Errorf("error validating GPU config: %w", err)
+		// Cast the opaque config to a configapi.Interface type, normalize it
+		// (implied defaults), and validate it. Shared with the other paths
+		// resolving per-device configs — keep the two from drifting on new
+		// config kinds.
+		config, err := normalizeAndValidateConfig(c)
+		if err != nil {
+			return nil, err
 		}
 
 		// Apply the config to the list of results associated with it. If this
@@ -1232,15 +1233,45 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 		preparedDeviceGroupConfigState[c] = configState
 	}
 
-	// Walk through each config and its associated device allocation results
+	// Assemble the groups to prepare: one per opaque config, plus — since
+	// vGPU partitions accept no config — one covering all allocated vGPU
+	// partitions of this claim.
+	type deviceGroup struct {
+		configState *DeviceConfigState
+		results     []*resourceapi.DeviceRequestAllocationResult
+	}
+	var groups []deviceGroup
+	for c, results := range configResultsMap {
+		groups = append(groups, deviceGroup{preparedDeviceGroupConfigState[c], results})
+	}
+
+	vgpuResults, err := s.getVgpuResults(claim.Status.Allocation)
+	if err != nil {
+		return nil, err
+	}
+	if len(vgpuResults) > 0 {
+		if !featuregates.Enabled(featuregates.VGPUSupport) {
+			return nil, fmt.Errorf("claim %s allocates vGPU devices but feature gate %s is disabled", ResourceClaimToString(claim), featuregates.VGPUSupport)
+		}
+		// The group exists only to carry the base container edits for
+		// VM-consumed vGPU devices. CreateClaimSpecFile applies these edits
+		// to each vGPU device while preserving common NVIDIA edits needed
+		// by any full-GPU or MIG devices in the same claim.
+		groups = append(groups, deviceGroup{
+			configState: &DeviceConfigState{containerEdits: vgpuCommonEdits()},
+			results:     vgpuResults,
+		})
+	}
+
+	// Walk through each group and its associated device allocation results
 	// and construct the list of prepared devices to return.
 	var preparedDevices PreparedDevices
-	for c, results := range configResultsMap {
+	for _, group := range groups {
 		preparedDeviceGroup := PreparedDeviceGroup{
-			ConfigState: *preparedDeviceGroupConfigState[c],
+			ConfigState: *group.configState,
 		}
 
-		for _, result := range results {
+		for _, result := range group.results {
 			cdiDevices := []string{}
 			allocatableDevice := s.perGPUAllocatable.GetAllocatableDevice(result.Device)
 			if allocatableDevice == nil {
@@ -1249,7 +1280,7 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 			// The claim-specific CDI spec (of kind `k8s.gpu.nvidia.com/claim`)
 			// has not yet been generated. But we already know the name of a
 			// ClaimDevice entry that it will enumerate (by convention).
-			if d := s.cdi.GetClaimDeviceName(string(claim.UID), allocatableDevice, preparedDeviceGroupConfigState[c].containerEdits); d != "" {
+			if d := s.cdi.GetClaimDeviceName(string(claim.UID), allocatableDevice, group.configState.containerEdits); d != "" {
 				cdiDevices = append(cdiDevices, d)
 			}
 
@@ -1313,6 +1344,22 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 					Info:   allocatableDevice.Vfio.LiveTuple(),
 					Device: device,
 				}
+			case VgpuDeviceType:
+				concrete, err := s.prepareVgpuDevice(allocatableDevice.Vgpu)
+				if err != nil {
+					return nil, fmt.Errorf("error creating vGPU device for %q: %w", device.DeviceName, err)
+				}
+				if featuregates.Enabled(featuregates.DeviceMetadata) {
+					device.Metadata = &kubeletplugin.DeviceMetadata{
+						Attributes: vgpuMetadataAttributes(allocatableDevice.Vgpu, concrete),
+					}
+				}
+				preparedDevice.Vgpu = &PreparedVgpuDevice{
+					Concrete: concrete,
+					Device:   device,
+				}
+			default:
+				return nil, fmt.Errorf("device %q has unexpected type %q", device.DeviceName, allocatableDevice.Type())
 			}
 
 			klog.V(6).Infof("Prepared device for claim '%s': %s", ResourceClaimToString(claim), device.DeviceName)
@@ -1390,6 +1437,12 @@ func (s *DeviceState) unprepareDeviceGroups(ctx context.Context, claimUID string
 				return false, fmt.Errorf("error unpreparing VFIO devices: %w", err)
 			}
 			returnedVfioDevices = append(returnedVfioDevices, vfioDevices...)
+		}
+
+		// Clean up checkpointed vGPUs even if new allocations have been
+		// disabled since this claim was prepared.
+		if err := s.unprepareVgpuDevices(group.Devices.VgpuDevices()); err != nil {
+			return false, fmt.Errorf("error unpreparing vGPU devices: %w", err)
 		}
 
 		// TODOMIG: do this after MPS/TimeSlicing primitive teardown?
@@ -2423,6 +2476,12 @@ func (s *DeviceState) getConfigResultsMap(allocation *resourceapi.AllocationResu
 		if device == nil {
 			return nil, fmt.Errorf("allocatable not found for device %q", result.Device)
 		}
+		// vGPU partitions accept no opaque config; they are grouped on
+		// their own in prepareDevices. Leaving them out here keeps them
+		// from matching a config of another device type.
+		if device.Type() == VgpuDeviceType {
+			continue
+		}
 		for _, c := range slices.Backward(configs) {
 			if slices.Contains(c.Requests, result.Request) {
 				if err := validateDeviceConfigType(c.Config, device, &result); err != nil {
@@ -2442,6 +2501,31 @@ func (s *DeviceState) getConfigResultsMap(allocation *resourceapi.AllocationResu
 	}
 
 	return configResultsMap, nil
+}
+
+// getVgpuResults returns the allocated vGPU partition results of a claim.
+// vGPU partitions take no opaque config, so they are not part of the
+// config-keyed map above and are prepared as their own group.
+func (s *DeviceState) getVgpuResults(allocation *resourceapi.AllocationResult) ([]*resourceapi.DeviceRequestAllocationResult, error) {
+	if allocation == nil {
+		return nil, nil
+	}
+
+	var results []*resourceapi.DeviceRequestAllocationResult
+	for _, result := range allocation.Devices.Results {
+		if result.Driver != DriverName || result.Device == AdminDeviceName {
+			continue
+		}
+		device := s.perGPUAllocatable.GetAllocatableDevice(result.Device)
+		if device == nil {
+			return nil, fmt.Errorf("allocatable not found for device %q", result.Device)
+		}
+		if device.Type() == VgpuDeviceType {
+			results = append(results, &result)
+		}
+	}
+
+	return results, nil
 }
 
 func getDeviceConfigsWithDefaults(rawConfigs []resourceapi.DeviceAllocationConfiguration) ([]*OpaqueDeviceConfig, error) {

@@ -93,6 +93,16 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 		}
 	}
 
+	if featuregates.Enabled(featuregates.VGPUSupport) {
+		// vGPU partitions are advertised as partitionable devices,
+		// so the cluster must support that ResourceSlice model.
+		klog.V(1).Infof("VGPUSupport enabled: advertising vGPU partitions as partitionable devices")
+		useSplitSlices, err = shouldUseSplitResourceSlices(config.clientsets.Core)
+		if err != nil {
+			return nil, fmt.Errorf("failed to determine ResourceSlice model: %w", err)
+		}
+	}
+
 	if featuregates.Enabled(featuregates.DynamicMIG) {
 		if !state.IsMigCapable() {
 			klog.Warningf("DynamicMIG enabled but no MIG capable GPU found on this node; falling back to legacy Full GPU support")
@@ -140,6 +150,12 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 	}
 	// Any taint change, wherever it originates, wakes the health watchers.
 	state.onTaintsChanged = driver.notifyHealthWatchers
+	if featuregates.Enabled(featuregates.VGPUSupport) {
+		err = state.destroyUnknownVgpuDevices(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("cleaning up vGPUs at startup: %w", err)
+		}
+	}
 
 	// Register NVML events before kubeletplugin.Start exposes Prepare/Unprepare.
 	// On plugin restart, previously prepared devices and their workloads can remain
@@ -470,7 +486,7 @@ func (d *driver) publishResourceSnapshot(ctx context.Context, config *Config, su
 	d.publishMu.Lock()
 	defer d.publishMu.Unlock()
 
-	if featuregates.Enabled(featuregates.DynamicMIG) || featuregates.Enabled(featuregates.PassthroughSupport) {
+	if featuregates.Enabled(featuregates.DynamicMIG) || featuregates.Enabled(featuregates.PassthroughSupport) || featuregates.Enabled(featuregates.VGPUSupport) {
 		// From KEP 4815: "we will add client-side validation in the
 		// ResourceSlice controller helper, so that any errors in the
 		// ResourceSlices will be caught before they even are applied to the

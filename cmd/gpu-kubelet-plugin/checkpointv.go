@@ -196,6 +196,13 @@ func validCheckpointDevice(device PreparedDevice) bool {
 		}
 		prepared = device.Vfio.Device
 	}
+	if device.Vgpu != nil {
+		kinds++
+		if device.Vgpu.Concrete == nil {
+			return false
+		}
+		prepared = device.Vgpu.Device
+	}
 	return kinds == 1 && prepared != nil && prepared.DeviceName != ""
 }
 

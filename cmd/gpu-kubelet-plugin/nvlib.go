@@ -37,9 +37,11 @@ import (
 	"github.com/NVIDIA/go-nvlib/pkg/nvpci"
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"k8s.io/dynamic-resource-allocation/deviceattribute"
+	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/lookup/root"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/vgpuprofiles"
 )
 
 type GPUMinor = int
@@ -59,9 +61,17 @@ type deviceLib struct {
 	vfioEnabled       bool
 	gpuInfosByUUID    map[string]*GpuInfo
 	gpuUUIDbyPCIBusID map[PCIBusID]string
+
+	// vgpuPolicy selects profiles across GPUs on the node, limited to
+	// profiles each GPU supports. An empty policy advertises no partitions.
+	vgpuPolicy *vgpuprofiles.Policy
+
+	// vgpuMdev is the mediated-device backend used by the vGPU lifecycle
+	// against the configured sysfs root.
+	vgpuMdev vgpuMdevStore
 }
 
-func newDeviceLib(driver *root.Driver, hostRoot string) (*deviceLib, error) {
+func newDeviceLib(driver *root.Driver, hostRoot string, policy *vgpuprofiles.Policy) (*deviceLib, error) {
 	vfioEnabled := false
 	if featuregates.Enabled(featuregates.PassthroughSupport) {
 		var err error
@@ -90,7 +100,7 @@ func newDeviceLib(driver *root.Driver, hostRoot string) (*deviceLib, error) {
 	if sysfsRoot != "" {
 		klog.Infof("Using alternate sysfs root: %s", sysfsRoot)
 	}
-	nvpci := nvpci.New()
+	nvpci := nvpci.New(nvpci.WithPCIDevicesRoot(sysfsPciDeviceDir(sysfsRoot, "")))
 	nvpassthrough := nvpassthrough.New(
 		nvpassthrough.WithNvpciLib(nvpci),
 		nvpassthrough.WithHostRoot(hostRoot),
@@ -110,6 +120,8 @@ func newDeviceLib(driver *root.Driver, hostRoot string) (*deviceLib, error) {
 		nvpasst:           nvpassthrough,
 		gpuInfosByUUID:    make(map[string]*GpuInfo),
 		gpuUUIDbyPCIBusID: make(map[PCIBusID]string),
+		vgpuPolicy:        policy,
+		vgpuMdev:          newSysfsMdevStore(sysfsRoot),
 	}
 
 	return &d, nil
@@ -301,6 +313,29 @@ func (l deviceLib) GetPerGpuAllocatableDevices(knownPerGPUAllocatable *PerGPUAll
 		l.gpuInfosByUUID[gpuInfo.UUID] = gpuInfo
 		l.gpuUUIDbyPCIBusID[gpuInfo.pciBusID] = gpuInfo.UUID
 
+		if featuregates.Enabled(featuregates.VGPUSupport) {
+			mode, ret := d.GetVirtualizationMode()
+			if ret != nvml.SUCCESS && ret != nvml.ERROR_NOT_SUPPORTED {
+				return fmt.Errorf("error getting virtualization mode for GPU %q: %w", gpuInfo.CanonicalName(), ret)
+			}
+			if ret == nvml.SUCCESS && mode == nvml.GPU_VIRTUALIZATION_MODE_HOST_VGPU {
+				// Host vGPU GPUs belong exclusively to vGPU workloads, even
+				// when no policy-selected profiles can be advertised. Do not
+				// fall back to GPU, MIG, or whole-GPU VFIO allocations.
+				gpuInfo.vfioEnabled = false
+				if !gpuInfo.migEnabled {
+					thisGPUAllocatable, err = l.enumerateVgpuPartitions(gpuInfo, d)
+					if err != nil {
+						return fmt.Errorf("error enumerating vGPU partitions for GPU %q: %w", gpuInfo.CanonicalName(), err)
+					}
+				}
+				if thisGPUAllocatable == nil {
+					thisGPUAllocatable = make(AllocatableDevices)
+				}
+				return perGPUAllocatable.AddGPUAllocatables(gpuInfo.pciBusID, thisGPUAllocatable)
+			}
+		}
+
 		if featuregates.Enabled(featuregates.DynamicMIG) {
 			dynamicMIGCapable, err := isDynamicMIGCapable(gpuInfo, d)
 			if err != nil {
@@ -421,6 +456,141 @@ func (l deviceLib) discoverMigDevicesByGPU(gpuInfo *GpuInfo) ([]*AllocatableDevi
 		devices = append(devices, mig)
 	}
 	return devices, nil
+}
+
+// enumerateVgpuPartitions inspects the vGPU types the NVIDIA vGPU Manager on
+// this host supports for the given physical GPU, intersects them with the
+// node-wide profiles selected by the administrator's policy, and returns
+// one abstract partition device per (profile, slot). It records the accepted
+// profile specs on gpuInfo so the ResourceSlice builder can derive the per-GPU
+// CounterSet for the vGPU partitioning scheme.
+//
+// An empty policy or a host without vGPU support yields no partitions, not an error.
+func (l deviceLib) enumerateVgpuPartitions(gpuInfo *GpuInfo, d nvdev.Device) (AllocatableDevices, error) {
+	if l.vgpuPolicy == nil || l.vgpuPolicy.Empty() {
+		return nil, nil
+	}
+
+	selected := l.vgpuPolicy.SelectedProfiles()
+	if len(selected) == 0 {
+		klog.V(4).Infof("vGPU profile policy selects no profiles for GPU %s (model %q)", gpuInfo.CanonicalName(), gpuInfo.productName)
+		return nil, nil
+	}
+
+	// The framebuffer budget is the only counter of the CounterSet; without
+	// a known GPU memory size it cannot be published, and partitions
+	// referencing a missing CounterSet would be rejected by the API.
+	if gpuInfo.memoryBytes == nil {
+		klog.Warningf("GPU %s memory size unknown; skipping vGPU partition enumeration", gpuInfo.CanonicalName())
+		return nil, nil
+	}
+
+	// Supported (as opposed to creatable) types describe what this GPU model
+	// can host at all, independent of how much of it is currently occupied.
+	// Partitions are advertised as abstract slots, so enumeration must not
+	// depend on the instantaneous free capacity of the parent GPU.
+	types, ret := d.GetSupportedVgpus()
+	switch {
+	case ret == nvml.ERROR_NOT_SUPPORTED:
+		klog.V(4).Infof("GPU %s does not support vGPU; skipping vGPU partition enumeration", gpuInfo.CanonicalName())
+		return nil, nil
+	case ret != nvml.SUCCESS:
+		return nil, fmt.Errorf("error getting supported vGPU types for GPU %q: %w", gpuInfo.CanonicalName(), ret)
+	}
+	klog.V(4).Infof("Supported vGPU types: %v", types)
+	sysfsRoot := vgpuSysfsRoot(l.sysfsRoot)
+	framework := detectVgpuFramework(d.GetHostVgpuMode, sysfsRoot, gpuInfo.pciBusID)
+	sriovSupported := detectSriovSupported(sysfsRoot, gpuInfo.pciBusID)
+
+	// Parent-GPU ECC state; omitted from advertised attributes entirely when
+	// NVML cannot report it (never published as a misleading false).
+	var eccMode *bool
+	current, _, ret := d.GetEccMode()
+	switch ret {
+	case nvml.SUCCESS:
+		eccMode = ptr.To(current == nvml.FEATURE_ENABLED)
+	default:
+		klog.V(4).Infof("GPU %s does not report ECC mode (%v); omitting eccMode attributes from vGPU partitions", gpuInfo.CanonicalName(), ret)
+	}
+
+	var profiles []*VgpuProfileSpec
+	matched := make(map[string]bool, len(selected))
+	for _, profileID := range types {
+		name, ret := profileID.GetName()
+		if ret != nvml.SUCCESS {
+			return nil, fmt.Errorf("error getting name of vGPU type %d: %w", profileID.GetID(), ret)
+		}
+		klog.V(4).Infof("Creatable vGPU Types and Names: %v %v", types, name)
+		if _, ok := selected[name]; !ok {
+			continue
+		}
+		matched[name] = true
+
+		framebufferBytes, ret := profileID.GetFramebufferSize()
+		if ret != nvml.SUCCESS {
+			return nil, fmt.Errorf("error getting framebuffer size of vGPU type %q: %w", name, ret)
+		}
+		maxInstances, ret := profileID.GetMaxInstances(d)
+		if ret != nvml.SUCCESS {
+			return nil, fmt.Errorf("error getting max instances of vGPU type %q: %w", name, ret)
+		}
+		if maxInstances < 1 {
+			klog.V(4).Infof("Skipping vGPU type %q on GPU %s: cannot create instances", name, gpuInfo.CanonicalName())
+			continue
+		}
+
+		profiles = append(profiles, &VgpuProfileSpec{
+			Name:             name,
+			ProfileID:        profileID.GetID(),
+			FramebufferBytes: framebufferBytes,
+			MaxInstances:     maxInstances,
+		})
+	}
+
+	// Report profiles the policy asks for that this host does not support.
+	// Previously these were dropped silently, leaving a typo or a
+	// wrong-model policy indistinguishable from "vGPU just isn't working".
+	var unmatched []string
+	for name := range selected {
+		if !matched[name] {
+			unmatched = append(unmatched, name)
+		}
+	}
+	if len(unmatched) > 0 {
+		slices.Sort(unmatched)
+		klog.Warningf("GPU %s (model %q): vGPU profiles in the policy are not supported on this host and will not be advertised: %v",
+			gpuInfo.CanonicalName(), gpuInfo.productName, unmatched)
+	}
+
+	if len(profiles) == 0 {
+		klog.Warningf("No policy-selected vGPU profiles are supported on GPU %s (supported types: %d)", gpuInfo.CanonicalName(), len(types))
+		return nil, nil
+	}
+
+	// Sort by profile name for stable device enumeration across restarts.
+	slices.SortFunc(profiles, func(a, b *VgpuProfileSpec) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	gpuInfo.vgpuProfiles = profiles
+
+	allocatable := make(AllocatableDevices)
+	for _, spec := range profiles {
+		for slot := 0; slot < spec.MaxInstances; slot++ {
+			dev := &AllocatableDevice{
+				Vgpu: &VgpuPartitionInfo{
+					Parent:         gpuInfo,
+					Profile:        spec,
+					Slot:           slot,
+					Framework:      framework,
+					SriovSupported: sriovSupported,
+					EccMode:        eccMode,
+				},
+			}
+			allocatable[dev.Vgpu.CanonicalName()] = dev
+		}
+	}
+
+	return allocatable, nil
 }
 
 // DiscoverGPUByPCIBusID returns the physical GPU and its native allocatables,
