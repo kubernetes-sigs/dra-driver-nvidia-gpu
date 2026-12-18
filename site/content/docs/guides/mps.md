@@ -52,6 +52,16 @@ The GPU kubelet plugin and webhook must both restart for the change to take
 effect. The rolling update happens automatically when you upgrade the Helm
 release.
 
+Turning `MPSSupport` off while pods use MPS claims is not supported.
+Before you set it to `false`, cordon the GPU nodes, then drain the nodes that run pods with MPS claims.
+Cordoning first keeps evicted pods from starting on another GPU node while the gate is still on.
+`kubectl drain` does not evict DaemonSet pods, so also delete any DaemonSet whose pods use MPS claims.
+To check that no MPS control daemon is left, run `kubectl get deployments -n dra-driver-nvidia-gpu`: it must not list a Deployment whose name starts with `mps-control-daemon-`.
+
+With the gate off, the GPU kubelet plugin does not stop the MPS control daemons of claims that it prepared while the gate was on.
+Their Deployments keep running, the tmpfs that holds each daemon's shared memory stays mounted on the node, and the GPUs are left in `EXCLUSIVE_PROCESS` compute mode.
+Turning the gate back on does not remove them.
+
 ## How MPS works
 
 When a pod that references an MPS-configured claim is scheduled, the GPU kubelet
