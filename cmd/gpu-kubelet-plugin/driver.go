@@ -53,6 +53,9 @@ type deviceHealthMonitor interface {
 	// LastHeartbeat returns when the monitor last heard from NVML, so that
 	// health is not reported as Healthy by a monitor that has stopped working.
 	LastHeartbeat() time.Time
+	// RecoveredDevices returns the devices, out of those with a fatal XID,
+	// whose GPU NVML reports as recovered.
+	RecoveredDevices([]*AllocatableDevice) []*AllocatableDevice
 }
 
 type driver struct {
@@ -71,6 +74,9 @@ type driver struct {
 	healthWatchersMu     sync.Mutex
 	healthWatchers       map[chan struct{}]struct{}
 	healthReportInterval time.Duration
+	// gpuRecoveryCheckInterval is how often GPUs with a fatal XID are
+	// re-checked for recovery. Zero disables automatic recovery.
+	gpuRecoveryCheckInterval time.Duration
 	// Idicates whether to use separate ResourceSlices for SharedCounters and
 	// Devices (required for k8s 1.35+) or combined SharedCounters and Devices
 	// in the same slice (required for k8s 1.34).
@@ -137,6 +143,8 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 		pulock:                 flock.NewFlock(puLockPath),
 		useSplitResourceSlices: useSplitSlices,
 		healthReportInterval:   defaultDeviceHealthReportInterval,
+		// Automatic recovery, see device_health_recovery.go.
+		gpuRecoveryCheckInterval: defaultGPURecoveryCheckInterval,
 	}
 	// Any taint change, wherever it originates, wakes the health watchers.
 	state.onTaintsChanged = driver.notifyHealthWatchers
@@ -507,11 +515,21 @@ func (d *driver) publishResourceSnapshot(ctx context.Context, config *Config, su
 
 func (d *driver) deviceHealthEvents(ctx context.Context) {
 	klog.V(4).Info("Starting to watch for device health notifications")
+	// Check recovery here, not in a separate goroutine, so that clearing a
+	// taint is serialized with applying new health events.
+	var recoveryCheck <-chan time.Time
+	if d.gpuRecoveryCheckInterval > 0 {
+		ticker := time.NewTicker(d.gpuRecoveryCheckInterval)
+		defer ticker.Stop()
+		recoveryCheck = ticker.C
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			klog.V(6).Info("Stop processing device health notifications")
 			return
+		case <-recoveryCheck:
+			d.recoverDeviceTaints(ctx)
 		case event, ok := <-d.deviceHealthMonitor.Unhealthy():
 			if !ok {
 				// NVML based deviceHealthMonitor is expected to close only during driver Shutdown.

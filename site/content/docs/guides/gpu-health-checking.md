@@ -276,10 +276,21 @@ The response includes the following details:
 
 ## Recovering from an unhealthy device
 
-The driver does not automatically clear taints when hardware recovers.
+The driver does not reset GPUs, reboot nodes, or drain workloads those recovery operations remain external.
+It does observe their outcome for fatal XID errors.
+Every 30 seconds, the driver re-queries the recovery action that NVML reports for each GPU that has a `NoSchedule` `gpu.nvidia.com/xid` taint.
+When the recovery action is `NONE` and the device still validates, the driver removes the XID taint and republishes the `ResourceSlice`:
+
+* For a full GPU and a dynamic MIG device, the GPU at the same PCI address must report the same UUID.
+* For a static MIG device, its GPU instance and compute instance must also still exist, which is not the case if a GPU reset destroyed them.
+
+If the query fails, the device does not validate, or NVML reports any other recovery action (including `RECOVER IMEX DOMAIN`), the taint stays in place and the driver checks again later.
+The driver checks only GPUs that the NVML health monitor currently monitors, so a GPU bound to VFIO keeps its taint until it returns to the NVIDIA driver.
+The `gpu.nvidia.com/gpu-lost` and `gpu.nvidia.com/unmonitored` taints are not cleared automatically.
+
 Taints also clear when the driver replaces a device's health record, such as after a VFIO GPU returns to the NVIDIA driver and is rediscovered.
 
-To clear taints after a hardware issue is resolved:
+To clear other taints after a hardware issue is resolved:
 
 1. Confirm the hardware error is resolved. Use dmesg to check the kernal logs.
 2. Restart the GPU kubelet plugin by rolling its `kubelet-plugin` DaemonSet:
@@ -311,7 +322,7 @@ driver set, and it does not change the health that the driver reports.
 
 ## Limitations and considerations
 
-- **No automated recovery**: A recovery action reported by NVML guides scheduling but does not trigger an automatic reset or clear the taint.
+- **No automated recovery operations**: A recovery action reported by NVML guides scheduling but does not trigger an automatic reset, reboot, or drain. The driver clears a fatal XID taint only after NVML reports a recovery action of `NONE` again.
 - **One taint per key per device**: Each device holds at most one taint per taint
   key. Once a device carries a `NoSchedule` taint for a key, later events on that
   key do not change it; the taint remains until recovery removes it, so a

@@ -2706,6 +2706,40 @@ func (s *DeviceState) addDeviceTaints(devices []*AllocatableDevice, taint *resou
 	return modified
 }
 
+// fatalXIDDevices returns the devices that carry a NoSchedule XID taint.
+// They are the candidates for automatic recovery.
+func (s *DeviceState) fatalXIDDevices() []*AllocatableDevice {
+	s.taintsMu.RLock()
+	defer s.taintsMu.RUnlock()
+	var devices []*AllocatableDevice
+	for _, device := range s.perGPUAllocatable.GetAllDevices() {
+		if device.hasFatalXID() {
+			devices = append(devices, device)
+		}
+	}
+	return devices
+}
+
+// clearRecoveredXIDTaints removes the XID health state of devices whose
+// parent GPU has recovered. Returns true if any published taint changed.
+func (s *DeviceState) clearRecoveredXIDTaints(devices []*AllocatableDevice) bool {
+	s.taintsMu.Lock()
+	var modified bool
+	for _, device := range devices {
+		if taint, removed := device.clearXID(); removed {
+			klog.Infof("Cleared health taint for recovered device %s: key=%q, value=%q, effect=%s",
+				device.CanonicalName(), taint.Key, taint.Value, taint.Effect)
+			modified = true
+		}
+	}
+	if modified {
+		s.taintsChanged.Store(true)
+	}
+	s.taintsMu.Unlock()
+	s.notifyTaintsChanged()
+	return modified
+}
+
 // RLockTaints and RUnlockTaints bracket reads of device taints, such as
 // building ResourceSlices or a device health report.
 func (s *DeviceState) RLockTaints()   { s.taintsMu.RLock() }

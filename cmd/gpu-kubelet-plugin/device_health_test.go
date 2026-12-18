@@ -56,6 +56,9 @@ func (m *mockHealthMonitor) Start(context.Context) error          { return nil }
 func (m *mockHealthMonitor) Stop()                                {}
 func (m *mockHealthMonitor) Unhealthy() <-chan *DeviceHealthEvent { return nil }
 func (m *mockHealthMonitor) IsMonitored(PCIBusID) bool            { return true }
+func (m *mockHealthMonitor) RecoveredDevices([]*AllocatableDevice) []*AllocatableDevice {
+	return nil
+}
 func (m *mockHealthMonitor) LastHeartbeat() time.Time {
 	if ns := m.heartbeat.Load(); ns != 0 {
 		return time.Unix(0, ns)
