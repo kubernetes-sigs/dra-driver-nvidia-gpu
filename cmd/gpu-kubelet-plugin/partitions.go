@@ -18,6 +18,7 @@ package main
 
 import (
 	"fmt"
+	"maps"
 
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -54,7 +55,8 @@ func (d *GpuInfo) fullGpuCapacity() PartCapacityMap {
 // announced with quantitative capacity in both paths.
 func (d *GpuInfo) PartCapacities() PartCapacityMap {
 	if len(d.maxCapacities) > 0 {
-		return d.maxCapacities
+		// Callers modify the result, see applyConsumableShares.
+		return maps.Clone(d.maxCapacities)
 	}
 	return d.fullGpuCapacity()
 }

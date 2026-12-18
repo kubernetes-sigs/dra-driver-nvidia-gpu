@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"maps"
 	"testing"
 
 	nvdev "github.com/NVIDIA/go-nvlib/pkg/nvlib/device"
@@ -25,6 +26,8 @@ import (
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/dynamic-resource-allocation/deviceattribute"
 	"k8s.io/utils/ptr"
+
+	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 )
 
 // newPartTestGpu adds the fields the partition paths read to the shared
@@ -220,6 +223,25 @@ func TestPartAllocatableDeviceGetDevice(t *testing.T) {
 
 		vfio := &AllocatableDevice{Vfio: newPartTestVfio(newPartTestGpu(nil, 0))}
 		require.Equal(t, "gpu-vfio-0", vfio.PartGetDevice(nil).Name)
+	})
+
+	t.Run("leaves the GPU's capacities unchanged", func(t *testing.T) {
+		original := featuregates.Enabled(featuregates.ConsumableShares)
+		t.Cleanup(func() {
+			require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{
+				string(featuregates.ConsumableShares): original,
+			}))
+		})
+		require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{
+			string(featuregates.ConsumableShares): true,
+		}))
+		gpu := newPartTestGpu(PartCapacityMap{"multiprocessors": intcap(132), "memory": intcap(80 << 30)}, 2)
+		want := maps.Clone(gpu.maxCapacities)
+
+		dev := (&AllocatableDevice{Gpu: gpu}).PartGetDevice(&Config{flags: &Flags{consumableShares: "12"}})
+
+		require.Contains(t, dev.Capacity, resourceapi.QualifiedName("shares"))
+		require.Equal(t, want, gpu.maxCapacities)
 	})
 
 	for _, tc := range []struct {
