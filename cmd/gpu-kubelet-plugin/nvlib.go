@@ -1646,8 +1646,7 @@ func (l deviceLib) FindMigDevBySpec(ms *MigSpecTuple) (*MigLiveTuple, error) {
 
 	var parentUUID string
 	parentPCIBusID := ms.ParentPCIBusID
-	// This may be unset if the mig spec was constructed from the
-	// allocated device name.
+	// Unset in tuples parsed from a name; rollback passes allocatable ones.
 	if ms.ParentPCIBusID == "" {
 		gpuInfo, err := l.getGpuInfoByIndex(ms.ParentIndex)
 		if err != nil {
