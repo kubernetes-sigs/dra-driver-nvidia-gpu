@@ -32,6 +32,9 @@ type DaemonInfoManager interface {
 	Start(ctx context.Context) error
 	Stop() error
 	GetDaemonInfoUpdateChan() chan []*nvapi.ComputeDomainDaemonInfo
+	// UpdatePeerStatus sets the IMEX peer status (and message) of the
+	// current node's daemon info.
+	UpdatePeerStatus(ctx context.Context, status, message string) error
 }
 
 // ManagerConfig holds the configuration for the compute domain manager.
@@ -141,4 +144,10 @@ func (c *Controller) Run(ctx context.Context) error {
 // daemons (size `numNodes`) if IMEXDaemonsWithDNSNames=false.
 func (c *Controller) GetDaemonInfoUpdateChan() chan []*nvapi.ComputeDomainDaemonInfo {
 	return c.daemonInfoManager.GetDaemonInfoUpdateChan()
+}
+
+// UpdatePeerStatus records whether the local IMEX daemon can talk to all of
+// its peers in the current node's daemon info.
+func (c *Controller) UpdatePeerStatus(ctx context.Context, status, message string) error {
+	return c.daemonInfoManager.UpdatePeerStatus(ctx, status, message)
 }

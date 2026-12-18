@@ -57,6 +57,7 @@ If you plan to use ComputeDomains, you also need:
 
 - NVIDIA Driver v570.158.01 or later. The `IMEXDaemonsWithDNSNames` feature gate is enabled by default and requires this driver version. The ComputeDomain plugin will fail to start on older drivers unless `IMEXDaemonsWithDNSNames` is explicitly disabled.
 - Multi-Node NVLink (MNNVL) hardware, unless you enable the alpha `NodeLocalFabricIPC` mode described below. MNNVL nodes must be connected via NVLink fabric, such as GB200 NVL72 and similar systems.
+- The same NVIDIA driver version on every node of an NVLink domain. IMEX daemons on nodes with different driver versions refuse to talk to each other, while every daemon still reports `Ready`, so workloads spanning those nodes hang. Each affected daemon then reports `peerStatus: PeersDisabled`, with the disabled peers in `peerStatusMessage`, in its `ComputeDomain` status node entry (or `ComputeDomainClique` daemon entry).
 - For MNNVL, a component that manages the `nvidia.com/gpu.clique` node label. Use GPU Feature Discovery (GFD), or set `kubeletPlugin.containers.computeDomains.gpuCliqueLabelEnabled=true` so the ComputeDomain kubelet plugin manages the label.
 
 ### Node-local fabric IPC
