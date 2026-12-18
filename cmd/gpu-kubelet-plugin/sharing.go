@@ -55,6 +55,8 @@ const (
 	MpsControlDaemonTemplatePath = "/templates/mps-control-daemon.tmpl.yaml"
 	MpsControlDaemonNameFmt      = "mps-control-daemon-%v" // Fill with ClaimUID
 	MpsDefaultShmMountPath       = "/dev/shm"
+	MpsDefaultPipeMountPath      = "/tmp/nvidia-mps"
+	MpsDefaultLogMountPath       = "/var/log/nvidia-mps"
 
 	// driverRootMountDir is the directory where the driver root is mounted inside the kubelet plugin container.
 	driverRootMountDir = "/driver-root"
@@ -118,18 +120,35 @@ type MpsControlDaemonTemplateData struct {
 	MpsImagePullSecretNames         []string
 	ServiceAccountName              string
 	FeatureGates                    map[string]bool
+	MpsUseChroot                    bool
 	MpsShmMountPath                 string
+	MpsPipeMountPath                string
+	MpsLogMountPath                 string
 }
 
-// setMpsShmMountPath returns the container path at which the MPS shm should be mounted in the MPS control daemon pod.
-// If <driverRootMountDir>/dev/shm exists, the MPS daemon runs inside a chroot and shm must be mounted there.
-// Otherwise (e.g. GKE COS) the daemon runs directly in the container namespace and expects /dev/shm.
-func setMpsShmMountPath(checker fileChecker) string {
-	chrootShmPath := filepath.Join(driverRootMountDir, "dev", "shm")
-	if checker.Stat(chrootShmPath) == nil {
-		return chrootShmPath
+// mpsUsesChroot reports whether the MPS control daemon runs nvidia-cuda-mps-control in a chroot of the
+// driver root, which needs a shell there. Without one (e.g. GKE COS, Talos Linux) the daemon runs it
+// directly in its own container, with PATH and LD_LIBRARY_PATH pointing into the driver root.
+func mpsUsesChroot(checker fileChecker) bool {
+	for _, sh := range []string{"bin/sh", "usr/bin/sh"} {
+		if checker.Stat(filepath.Join(driverRootMountDir, sh)) == nil {
+			return true
+		}
 	}
-	return MpsDefaultShmMountPath
+	return false
+}
+
+// mpsMountPaths returns the container paths at which the MPS shm, pipe and log directories are mounted
+// in the MPS control daemon pod. With a chroot they must be inside the driver root. Without one they are
+// mounted outside of it: the driver root may be read-only and lack tmp/ and var/ (e.g. Talos Linux, where
+// the driver root is /usr/local), so runc could not create the mountpoints.
+func mpsMountPaths(chroot bool) (shm, pipe, log string) {
+	if chroot {
+		return filepath.Join(driverRootMountDir, MpsDefaultShmMountPath),
+			filepath.Join(driverRootMountDir, MpsDefaultPipeMountPath),
+			filepath.Join(driverRootMountDir, MpsDefaultLogMountPath)
+	}
+	return MpsDefaultShmMountPath, MpsDefaultPipeMountPath, MpsDefaultLogMountPath
 }
 
 func NewTimeSlicingManager(deviceLib *deviceLib) *TimeSlicingManager {
@@ -249,8 +268,9 @@ func (m *MpsControlDaemon) Start(ctx context.Context, config *configapi.MpsConfi
 		MpsImagePullSecretNames:         m.manager.config.imagePullSecretNames,
 		ServiceAccountName:              m.manager.config.flags.serviceAccountName,
 		FeatureGates:                    featuregates.ToMap(),
-		MpsShmMountPath:                 setMpsShmMountPath(osFileChecker{}),
+		MpsUseChroot:                    mpsUsesChroot(osFileChecker{}),
 	}
+	templateData.MpsShmMountPath, templateData.MpsPipeMountPath, templateData.MpsLogMountPath = mpsMountPaths(templateData.MpsUseChroot)
 
 	if config != nil && config.DefaultActiveThreadPercentage != nil {
 		templateData.DefaultActiveThreadPercentage = fmt.Sprintf("%d", *config.DefaultActiveThreadPercentage)
