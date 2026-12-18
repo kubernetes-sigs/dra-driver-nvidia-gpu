@@ -446,6 +446,16 @@ func (m *MpsControlDaemon) Stop(ctx context.Context) error {
 		return fmt.Errorf("failed to delete deployment: %w", err)
 	}
 
+	// Foreground deletion removes the Deployment only after its pod, whose MPS
+	// server can hold the GPUs until then. Keep the local state so the caller retries.
+	stopped, err := m.manager.IsControlDaemonStopped(ctx, m.id)
+	if err != nil {
+		return fmt.Errorf("error checking MPS control daemon deployment: %w", err)
+	}
+	if !stopped {
+		return fmt.Errorf("waiting for deployment %s to be deleted", m.name)
+	}
+
 	// Start() sets the compute mode of these GPUs to EXCLUSIVE_PROCESS as
 	// required by MPS. Reset it back to DEFAULT here so the GPUs are not left
 	// stuck in EXCLUSIVE_PROCESS after teardown.

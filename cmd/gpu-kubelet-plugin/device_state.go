@@ -1381,6 +1381,7 @@ func (s *DeviceState) unprepareDevices(ctx context.Context, claimRef kubeletplug
 func (s *DeviceState) unprepareDeviceGroups(ctx context.Context, claimUID string, pc *PreparedClaim, devices PreparedDevices, checkpoint *Checkpoint) (bool, error) {
 	var taintRemoved bool
 	var returnedVfioDevices PreparedDeviceList
+	var stopErrs []error
 	for _, group := range devices {
 		// Unconfigure the vfio-pci devices.
 		if featuregates.Enabled(featuregates.PassthroughSupport) && s.nvdevlib.IsVfioEnabled() {
@@ -1430,7 +1431,9 @@ func (s *DeviceState) unprepareDeviceGroups(ctx context.Context, claimUID string
 		if featuregates.Enabled(featuregates.MPSSupport) {
 			mpsControlDaemon := s.mpsManager.NewMpsControlDaemon(claimUID, group)
 			if err := mpsControlDaemon.Stop(ctx); err != nil {
-				return false, fmt.Errorf("error stopping MPS control daemon: %w", err)
+				// Go on, so that the daemons of the other groups get their delete now.
+				stopErrs = append(stopErrs, fmt.Errorf("error stopping MPS control daemon: %w", err))
+				continue
 			}
 		}
 		// Reset when time-slicing was applied at prepare (true), or when the
@@ -1472,6 +1475,9 @@ func (s *DeviceState) unprepareDeviceGroups(ctx context.Context, claimUID string
 			}
 		}
 
+	}
+	if err := errors.Join(stopErrs...); err != nil {
+		return false, err
 	}
 
 	for _, device := range returnedVfioDevices {
