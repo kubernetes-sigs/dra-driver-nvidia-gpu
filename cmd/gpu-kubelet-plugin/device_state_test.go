@@ -2466,3 +2466,131 @@ func TestCompletedUnprepareRediscoversVfioAfterNativeCleanup(t *testing.T) {
 		})
 	}
 }
+
+func TestPrepareDevicesRejectsMixedVfioAndNonVfioClaims(t *testing.T) {
+	previous := featuregates.ToMap()
+	require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{
+		string(featuregates.PassthroughSupport): true,
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, featuregates.FeatureGates().SetFromMap(previous))
+	})
+
+	gpu := &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000", index: 0, minor: 0, pciBusID: "0000:00:00.0"}}
+	vfio := &AllocatableDevice{Vfio: &VfioDeviceInfo{UUID: "GPU-0001", index: 1, PciBusID: "0000:00:01.0"}}
+	perGPU := &PerGPUAllocatableDevices{
+		allocatablesMap: map[PCIBusID]AllocatableDevices{
+			"0000:00:00.0": {"gpu-0": gpu},
+			"0000:00:01.0": {"vfio-1": vfio},
+		},
+	}
+
+	state := &DeviceState{
+		nvdevlib:          &deviceLib{vfioEnabled: true},
+		perGPUAllocatable: perGPU,
+	}
+
+	tests := []struct {
+		name    string
+		results []resourceapi.DeviceRequestAllocationResult
+	}{
+		{
+			name: "vfio_and_native_gpu",
+			results: []resourceapi.DeviceRequestAllocationResult{
+				{Driver: DriverName, Pool: "node-a", Device: "gpu-0", Request: "req-gpu"},
+				{Driver: DriverName, Pool: "node-a", Device: "vfio-1", Request: "req-vfio"},
+			},
+		},
+		{
+			name: "vfio_and_admin_device",
+			results: []resourceapi.DeviceRequestAllocationResult{
+				{Driver: DriverName, Pool: "node-a", Device: AdminDeviceName, Request: "req-admin", AdminAccess: ptr.To(true)},
+				{Driver: DriverName, Pool: "node-a", Device: "vfio-1", Request: "req-vfio"},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			claim := &resourceapi.ResourceClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "mixed-claim", Namespace: "default", UID: "mixed-uid"},
+				Status: resourceapi.ResourceClaimStatus{
+					Allocation: &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{Results: tc.results},
+					},
+				},
+			}
+			_, err := state.prepareDevices(context.Background(), claim, &Checkpoint{})
+			require.ErrorContains(t, err, "mixes VFIO devices with non-VFIO devices")
+		})
+	}
+}
+
+func TestPrepareRejectsMixedVfioClaimsWithoutLeavingCheckpoint(t *testing.T) {
+	previous := featuregates.ToMap()
+	require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{
+		string(featuregates.PassthroughSupport): true,
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, featuregates.FeatureGates().SetFromMap(previous))
+	})
+
+	gpu := &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000", index: 0, minor: 0, pciBusID: "0000:00:00.0"}}
+	vfio := &AllocatableDevice{Vfio: &VfioDeviceInfo{UUID: "GPU-0001", index: 1, PciBusID: "0000:00:01.0"}}
+
+	tests := []struct {
+		name    string
+		results []resourceapi.DeviceRequestAllocationResult
+	}{
+		{
+			name: "vfio_and_native_gpu",
+			results: []resourceapi.DeviceRequestAllocationResult{
+				{Driver: DriverName, Pool: "node-a", Device: "gpu-0", Request: "req-gpu"},
+				{Driver: DriverName, Pool: "node-a", Device: "vfio-1", Request: "req-vfio"},
+			},
+		},
+		{
+			name: "vfio_and_admin_device",
+			results: []resourceapi.DeviceRequestAllocationResult{
+				{Driver: DriverName, Pool: "node-a", Device: AdminDeviceName, Request: "req-admin", AdminAccess: ptr.To(true)},
+				{Driver: DriverName, Pool: "node-a", Device: "vfio-1", Request: "req-vfio"},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			state := newCleanupTestDeviceState(t, &Checkpoint{V3: &CheckpointV3{}})
+			state.config = &Config{flags: &Flags{nodeName: "node-a"}}
+			state.nvdevlib = &deviceLib{vfioEnabled: true}
+			state.localIPCManager = NewLocalIPCManager(t.TempDir(), mount.NewFakeMounter(nil))
+			state.perGPUAllocatable = &PerGPUAllocatableDevices{
+				allocatablesMap: map[PCIBusID]AllocatableDevices{
+					"0000:00:00.0": {"gpu-0": gpu},
+					"0000:00:01.0": {"vfio-1": vfio},
+				},
+			}
+			cache := utilcache.NewExpiring()
+			cache.Set("commonEdits", containerEdits(), time.Minute)
+			cache.Set("GPU-0000", deviceSpecs("/dev/nvidia0"), time.Minute)
+			state.cdi = &CDIHandler{cdiRoot: t.TempDir(), driverRoot: "/", targetDriverRoot: "/", specCache: cache}
+
+			claim := &resourceapi.ResourceClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "mixed-claim", Namespace: "default", UID: "mixed-uid"},
+				Status: resourceapi.ResourceClaimStatus{
+					Allocation: &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{Results: tc.results},
+					},
+				},
+			}
+
+			_, err := state.Prepare(t.Context(), claim)
+			require.ErrorContains(t, err, "mixes VFIO devices with non-VFIO devices")
+
+			cp, cpErr := state.getDeviceCheckpoint(t.Context())
+			require.NoError(t, cpErr)
+			require.NotContains(t, cp.V3.PreparedClaims, string(claim.UID),
+				"rejected mixed VFIO claim must not leave a PrepareStarted checkpoint")
+		})
+	}
+}
