@@ -4,7 +4,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 
 	"k8s.io/component-base/metrics/legacyregistry"
@@ -12,13 +11,13 @@ import (
 
 func resetDRARequestMetricsForTest() {
 	legacyregistry.Reset()
-	registerOnce = sync.Once{}
 	draRequestsTotal.Reset()
 	draRequestDurationSeconds.Reset()
 	draRequestsInFlight.Reset()
 	draPreparedDevices.Reset()
 	nodePrepareErrorsTotal.Reset()
 	nodeUnprepareErrorsTotal.Reset()
+	taintedDevices.Reset()
 }
 
 func TestInitializeDRARequestMetricsExposesZeroValuedSeries(t *testing.T) {

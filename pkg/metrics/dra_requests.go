@@ -93,6 +93,7 @@ func Register() {
 			draPreparedDevices,
 			nodePrepareErrorsTotal,
 			nodeUnprepareErrorsTotal,
+			taintedDevices,
 		)
 	})
 }
