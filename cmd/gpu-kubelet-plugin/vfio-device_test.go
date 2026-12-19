@@ -21,14 +21,256 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/NVIDIA/go-nvlib/pkg/nvpassthrough"
+	"github.com/NVIDIA/go-nvlib/pkg/nvpci"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
+
+func TestVfioDriverSwitchInflight(t *testing.T) {
+	vm := NewVfioPciManager("", "", nil, true)
+	const first = "0000:01:00.0"
+	const second = "0000:02:00.0"
+
+	require.False(t, vm.isDriverSwitchInflight(first))
+	require.NoError(t, vm.markDriverSwitchInflight(first))
+	require.True(t, vm.isDriverSwitchInflight(first))
+	require.ErrorContains(t, vm.markDriverSwitchInflight(first), first)
+	require.True(t, vm.isDriverSwitchInflight(first))
+	require.False(t, vm.isDriverSwitchInflight(second))
+	require.NoError(t, vm.markDriverSwitchInflight(second))
+	require.True(t, vm.isDriverSwitchInflight(second))
+
+	vm.unmarkDriverSwitchInflight("0000:03:00.0")
+	require.True(t, vm.isDriverSwitchInflight(first))
+	require.True(t, vm.isDriverSwitchInflight(second))
+
+	vm.unmarkDriverSwitchInflight(first)
+	require.False(t, vm.isDriverSwitchInflight(first))
+	require.True(t, vm.isDriverSwitchInflight(second))
+	require.NoError(t, vm.markDriverSwitchInflight(first))
+	require.True(t, vm.isDriverSwitchInflight(first))
+}
+
+func TestVfioDriverSwitchInflightConcurrent(t *testing.T) {
+	vm := NewVfioPciManager("", "", nil, true)
+	const address = "0000:01:00.0"
+	const workers = 16
+	start := make(chan struct{})
+	results := make(chan error, workers)
+	for range workers {
+		go func() {
+			<-start
+			results <- vm.markDriverSwitchInflight(address)
+		}()
+	}
+	close(start)
+
+	successes := 0
+	for range workers {
+		if err := <-results; err == nil {
+			successes++
+		} else {
+			require.ErrorContains(t, err, address)
+		}
+	}
+	require.Equal(t, 1, successes)
+	require.True(t, vm.isDriverSwitchInflight(address))
+	vm.unmarkDriverSwitchInflight(address)
+	require.False(t, vm.isDriverSwitchInflight(address))
+}
+
+func TestVerifyDisabledVFs(t *testing.T) {
+	lookupErr := errors.New("PCI lookup failed")
+	tests := map[string]struct {
+		gpu     *nvpci.NvidiaPCIDevice
+		err     error
+		wantErr string
+	}{
+		"PCI lookup error": {err: lookupErr},
+		"missing GPU":      {wantErr: "no GPU found at PCI bus ID"},
+		"no SR-IOV support": {
+			gpu: &nvpci.NvidiaPCIDevice{},
+		},
+		"disabled VFs": {
+			gpu: &nvpci.NvidiaPCIDevice{SriovInfo: nvpci.SriovInfo{
+				PhysicalFunction: &nvpci.SriovPhysicalFunction{NumVFs: 0},
+			}},
+		},
+		"enabled VFs": {
+			gpu: &nvpci.NvidiaPCIDevice{SriovInfo: nvpci.SriovInfo{
+				PhysicalFunction: &nvpci.SriovPhysicalFunction{NumVFs: 2},
+			}},
+			wantErr: "gpu has 2 VFs, cannot unbind",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			const address = "0000:01:00.0"
+			pci := &nvpci.InterfaceMock{
+				GetGPUByPciBusIDFunc: func(string) (*nvpci.NvidiaPCIDevice, error) {
+					return tc.gpu, tc.err
+				},
+			}
+			vm := NewVfioPciManager("", "", &deviceLib{nvpci: pci}, true)
+
+			err := vm.verifyDisabledVFs(address)
+			switch {
+			case tc.err != nil:
+				require.ErrorIs(t, err, tc.err)
+			case tc.wantErr != "":
+				require.ErrorContains(t, err, tc.wantErr)
+			default:
+				require.NoError(t, err)
+			}
+			calls := pci.GetGPUByPciBusIDCalls()
+			require.Len(t, calls, 1)
+			require.Equal(t, address, calls[0].S)
+		})
+	}
+}
+
+func TestCheckKernelModuleLoaded(t *testing.T) {
+	tests := map[string]struct {
+		setup      func(t *testing.T, path string)
+		wantLoaded bool
+		wantErr    bool
+	}{
+		"missing module": {},
+		"regular file": {
+			setup: func(t *testing.T, path string) {
+				require.NoError(t, os.WriteFile(path, nil, 0o644))
+			},
+		},
+		"module directory": {
+			setup: func(t *testing.T, path string) {
+				require.NoError(t, os.Mkdir(path, 0o755))
+			},
+			wantLoaded: true,
+		},
+		"stat error": {
+			setup: func(t *testing.T, path string) {
+				require.NoError(t, os.Symlink(filepath.Base(path), path))
+			},
+			wantErr: true,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			const module = "vfio_pci"
+			hostRoot := t.TempDir()
+			path := filepath.Join(hostRoot, sysModulePath, module)
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+			if tc.setup != nil {
+				tc.setup(t, path)
+			}
+			vm := NewVfioPciManager("", "", &deviceLib{hostRoot: hostRoot}, true)
+
+			loaded, err := vm.checkKernelModuleLoaded(module)
+			if tc.wantErr {
+				require.ErrorIs(t, err, syscall.ELOOP)
+				require.ErrorContains(t, err, "failed to check if module")
+				var pathErr *os.PathError
+				require.ErrorAs(t, err, &pathErr)
+				require.Equal(t, path, pathErr.Path)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.wantLoaded, loaded)
+		})
+	}
+}
+
+func TestCheckIommuFDEnabled(t *testing.T) {
+	tests := map[string]struct {
+		setup       func(t *testing.T, path string)
+		wantEnabled bool
+		wantErr     bool
+	}{
+		"missing iommu device": {},
+		"present iommu device": {
+			setup: func(t *testing.T, path string) {
+				require.NoError(t, os.WriteFile(path, nil, 0o644))
+			},
+			wantEnabled: true,
+		},
+		"stat error": {
+			setup: func(t *testing.T, path string) {
+				require.NoError(t, os.Symlink(filepath.Base(path), path))
+			},
+			wantErr: true,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			hostRoot := t.TempDir()
+			path := filepath.Join(hostRoot, iommuDevicePath)
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+			if tc.setup != nil {
+				tc.setup(t, path)
+			}
+
+			enabled, err := checkIommuFDEnabled(hostRoot)
+			if tc.wantErr {
+				require.ErrorIs(t, err, syscall.ELOOP)
+				require.ErrorContains(t, err, "error checking if iommu device node exists")
+				var pathErr *os.PathError
+				require.ErrorAs(t, err, &pathErr)
+				require.Equal(t, path, pathErr.Path)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.wantEnabled, enabled)
+		})
+	}
+}
+
+func TestUnconfigureNvidiaDisabled(t *testing.T) {
+	vm := NewVfioPciManager("", "", nil, false)
+	err := vm.Unconfigure(t.Context(), &VfioDeviceInfo{PciBusID: "0000:01:00.0"})
+	require.NoError(t, err)
+}
+
+func TestUnconfigureRejectsInflightSwitch(t *testing.T) {
+	vm := NewVfioPciManager("", "", nil, true)
+	const address = "0000:01:00.0"
+	require.NoError(t, vm.markDriverSwitchInflight(address))
+
+	err := vm.Unconfigure(t.Context(), &VfioDeviceInfo{PciBusID: address})
+	require.ErrorContains(t, err, "inflight")
+	// A rejected switch must not clear the mark owned by the in-progress one.
+	require.True(t, vm.isDriverSwitchInflight(address))
+}
+
+func TestDisableGPUPersistenceModeWithoutDaemon(t *testing.T) {
+	for name, statError := range map[string]bool{"missing socket": false, "stat error": true} {
+		t.Run(name, func(t *testing.T) {
+			containerRoot := t.TempDir()
+			path := filepath.Join(containerRoot, nvidiaPersistencedSocketPath)
+			if statError {
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+				require.NoError(t, os.Symlink(filepath.Base(path), path))
+			}
+			vm := NewVfioPciManager(containerRoot, "", nil, true)
+
+			err := vm.disableGPUPersistenceMode(t.Context(), "0000:01:00.0")
+			if statError {
+				require.ErrorIs(t, err, syscall.ELOOP)
+				require.ErrorContains(t, err, "error checking if nvidia-persistenced is running")
+				var pathErr *os.PathError
+				require.ErrorAs(t, err, &pathErr)
+				require.Equal(t, path, pathErr.Path)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
 
 func TestCheckIommuEnabled(t *testing.T) {
 	tests := map[string]struct {
@@ -134,6 +376,21 @@ func TestGetDriver(t *testing.T) {
 		driver, err := getDriver(pciDevicesPath, pciAddress)
 		require.NoError(t, err)
 		require.Equal(t, "nvidia", driver)
+	})
+
+	t.Run("returns readlink error", func(t *testing.T) {
+		pciDevicesPath := t.TempDir()
+		pciAddress := "0000:00:01.0"
+		devicePath := filepath.Join(pciDevicesPath, pciAddress)
+		require.NoError(t, os.MkdirAll(devicePath, 0o755))
+		path := filepath.Join(devicePath, "driver")
+		require.NoError(t, os.WriteFile(path, nil, 0o644))
+
+		driver, err := getDriver(pciDevicesPath, pciAddress)
+		require.Empty(t, driver)
+		var pathErr *os.PathError
+		require.ErrorAs(t, err, &pathErr)
+		require.Equal(t, path, pathErr.Path)
 	})
 }
 
@@ -255,6 +512,10 @@ func TestWaitForGPUFree(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(binDir, "chroot"), []byte(script), 0o700))
 		t.Setenv("PATH", binDir)
 	}
+
+	t.Run("returns early without parent", func(t *testing.T) {
+		require.NoError(t, vm.WaitForGPUFree(t.Context(), &VfioDeviceInfo{PciBusID: info.PciBusID}))
+	})
 
 	t.Run("exit code one means no open clients", func(t *testing.T) {
 		mockFuser(t, "exit 1\n")
