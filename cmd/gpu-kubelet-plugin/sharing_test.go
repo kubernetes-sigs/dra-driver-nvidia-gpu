@@ -65,7 +65,7 @@ func TestSetMpsShmMountPath(t *testing.T) {
 	}
 }
 
-func TestRenderMpsControlDaemonDeploymentImagePullSettings(t *testing.T) {
+func TestRenderMpsControlDaemonDeployment(t *testing.T) {
 	deployment, err := renderMpsControlDaemonDeployment(
 		filepath.Join("..", "..", "templates", "mps-control-daemon.tmpl.yaml"),
 		MpsControlDaemonTemplateData{
@@ -85,12 +85,23 @@ func TestRenderMpsControlDaemonDeploymentImagePullSettings(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	require.Equal(t, []corev1.LocalObjectReference{
-		{Name: "regcred"},
-		{Name: "mirrorcred"},
-	}, deployment.Spec.Template.Spec.ImagePullSecrets)
 	require.Len(t, deployment.Spec.Template.Spec.Containers, 1)
-	require.Equal(t, corev1.PullAlways, deployment.Spec.Template.Spec.Containers[0].ImagePullPolicy)
+	container := deployment.Spec.Template.Spec.Containers[0]
+	t.Run("image pull settings", func(t *testing.T) {
+		require.Equal(t, []corev1.LocalObjectReference{
+			{Name: "regcred"},
+			{Name: "mirrorcred"},
+		}, deployment.Spec.Template.Spec.ImagePullSecrets)
+		require.Equal(t, corev1.PullAlways, container.ImagePullPolicy)
+	})
+	t.Run("startup probe", func(t *testing.T) {
+		probe := container.StartupProbe
+		require.NotNil(t, probe)
+		require.NotNil(t, probe.Exec)
+		require.Equal(t, []string{"cat", "/driver-root/var/log/nvidia-mps/startup.log"}, probe.Exec.Command)
+		require.Equal(t, int32(1), probe.PeriodSeconds)
+		require.Equal(t, int32(60), probe.FailureThreshold)
+	})
 }
 
 func TestGetDefaultShmSize(t *testing.T) {

@@ -74,6 +74,8 @@ spec:
             - /driver-root/var/log/nvidia-mps/startup.log
           initialDelaySeconds: 1
           periodSeconds: 1
+          # MPS initialization can take more than 10 seconds before startup.log is written.
+          failureThreshold: 60
         env:
         - name: CUDA_VISIBLE_DEVICES
           value: "{{ .CUDA_VISIBLE_DEVICES }}"
