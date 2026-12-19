@@ -428,6 +428,37 @@ func (d *AllocatableDevice) AddOrUpdateTaint(taint *resourceapi.DeviceTaint) boo
 	return true
 }
 
+// hasFatalXID reports whether the device carries a NoSchedule XID taint,
+// either from a fatal whole-GPU XID or from its own fatal XID.
+func (d *AllocatableDevice) hasFatalXID() bool {
+	if d.parentXID != nil {
+		return true
+	}
+	return slices.ContainsFunc(d.taints, func(taint resourceapi.DeviceTaint) bool {
+		return taint.Key == TaintKeyXID && taint.Effect == resourceapi.DeviceTaintEffectNoSchedule
+	})
+}
+
+// clearXID removes the device's XID health state, including a parent fault,
+// after the GPU has recovered. Taints for other keys, such as GPU lost or
+// unmonitored, remain. It returns the XID taint that was published before
+// the removal and whether anything was removed.
+func (d *AllocatableDevice) clearXID() (resourceapi.DeviceTaint, bool) {
+	var published resourceapi.DeviceTaint
+	for _, taint := range d.Taints() {
+		if taint.Key == TaintKeyXID {
+			published = taint
+			break
+		}
+	}
+	removed := d.parentXID != nil
+	d.parentXID = nil
+	if _, ok := d.RemoveTaint(TaintKeyXID); ok {
+		removed = true
+	}
+	return published, removed
+}
+
 // RemoveTaint removes the taint with the specified key. It returns true when a
 // taint was removed.
 func (d *AllocatableDevice) RemoveTaint(key string) (resourceapi.DeviceTaint, bool) {
