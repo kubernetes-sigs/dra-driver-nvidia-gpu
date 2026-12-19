@@ -724,8 +724,17 @@ func (s *DeviceState) stopMpsControlDaemonsForPartiallyPreparedClaim(ctx context
 		}
 
 		devices := make(AllocatableDevices)
+		skip := false
 		for _, r := range results {
-			devices[r.Device] = s.perGPUAllocatable.GetAllocatableDevice(r.Device)
+			device := s.perGPUAllocatable.GetAllocatableDevice(r.Device)
+			if device.Type() == MigDynamicDeviceType {
+				skip = true
+				break
+			}
+			devices[r.Device] = device
+		}
+		if skip {
+			continue
 		}
 
 		klog.V(2).Infof("unprepare: MPS rollback for partially prepared claim %s (devices: %d)", PreparedClaimToString(&pc, cuid), len(devices))
