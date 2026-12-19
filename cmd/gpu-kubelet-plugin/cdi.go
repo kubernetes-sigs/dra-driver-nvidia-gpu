@@ -19,9 +19,11 @@ package main
 import (
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -125,10 +127,7 @@ func (cdi *CDIHandler) GetCommonEditsCached() (*cdiapi.ContainerEdits, error) {
 		if !ok {
 			return nil, fmt.Errorf("expected *cdiapi.ContainerEdits, got %T", v)
 		}
-		// Return a shallow copy so that cache entry consumer is less likely to
-		// mutate the cache entry.
-		clone := *edits
-		return &clone, nil
+		return cloneContainerEdits(edits), nil
 	}
 
 	t0 := time.Now()
@@ -141,9 +140,7 @@ func (cdi *CDIHandler) GetCommonEditsCached() (*cdiapi.ContainerEdits, error) {
 		return nil, err
 	}
 	cdi.specCache.Set(key, v, time.Duration(5*time.Minute))
-	// Return a shallow copy, see above.
-	clone := *v
-	return &clone, nil
+	return cloneContainerEdits(v), nil
 }
 
 func (cdi *CDIHandler) WarmupDevSpecCache(uuids []string) {
@@ -162,9 +159,7 @@ func (cdi *CDIHandler) GetDeviceSpecsByUUIDCached(uuid string) ([]cdispec.Device
 		if !ok {
 			return nil, fmt.Errorf("expected []cdispec.Device, got %T", v)
 		}
-		clone := make([]cdispec.Device, len(devs))
-		copy(clone, devs)
-		return clone, nil
+		return cloneDeviceSpecs(devs), nil
 	}
 
 	t0 := time.Now()
@@ -177,9 +172,105 @@ func (cdi *CDIHandler) GetDeviceSpecsByUUIDCached(uuid string) ([]cdispec.Device
 		return nil, err
 	}
 	cdi.specCache.Set(key, devs, time.Duration(5*time.Minute))
-	clone := make([]cdispec.Device, len(devs))
-	copy(clone, devs)
-	return clone, nil
+	return cloneDeviceSpecs(devs), nil
+}
+
+func cloneContainerEdits(in *cdiapi.ContainerEdits) *cdiapi.ContainerEdits {
+	if in == nil {
+		return nil
+	}
+	if in.ContainerEdits == nil {
+		return &cdiapi.ContainerEdits{}
+	}
+	copied := cloneSpecContainerEdits(*in.ContainerEdits)
+	return &cdiapi.ContainerEdits{ContainerEdits: &copied}
+}
+
+func cloneDeviceSpecs(in []cdispec.Device) []cdispec.Device {
+	if in == nil {
+		return nil
+	}
+	out := make([]cdispec.Device, len(in))
+	for i, dev := range in {
+		out[i] = cdispec.Device{
+			Name:           dev.Name,
+			Annotations:    maps.Clone(dev.Annotations),
+			ContainerEdits: cloneSpecContainerEdits(dev.ContainerEdits),
+		}
+	}
+	return out
+}
+
+func cloneSpecContainerEdits(in cdispec.ContainerEdits) cdispec.ContainerEdits {
+	out := cdispec.ContainerEdits{
+		Env:            slices.Clone(in.Env),
+		AdditionalGIDs: slices.Clone(in.AdditionalGIDs),
+	}
+	if in.DeviceNodes != nil {
+		out.DeviceNodes = make([]*cdispec.DeviceNode, len(in.DeviceNodes))
+		for i, dn := range in.DeviceNodes {
+			if dn == nil {
+				continue
+			}
+			cp := *dn
+			if dn.FileMode != nil {
+				fm := *dn.FileMode
+				cp.FileMode = &fm
+			}
+			if dn.UID != nil {
+				u := *dn.UID
+				cp.UID = &u
+			}
+			if dn.GID != nil {
+				g := *dn.GID
+				cp.GID = &g
+			}
+			out.DeviceNodes[i] = &cp
+		}
+	}
+	if in.NetDevices != nil {
+		out.NetDevices = make([]*cdispec.LinuxNetDevice, len(in.NetDevices))
+		for i, nd := range in.NetDevices {
+			if nd == nil {
+				continue
+			}
+			cp := *nd
+			out.NetDevices[i] = &cp
+		}
+	}
+	if in.Hooks != nil {
+		out.Hooks = make([]*cdispec.Hook, len(in.Hooks))
+		for i, h := range in.Hooks {
+			if h == nil {
+				continue
+			}
+			cp := *h
+			cp.Args = slices.Clone(h.Args)
+			cp.Env = slices.Clone(h.Env)
+			if h.Timeout != nil {
+				to := *h.Timeout
+				cp.Timeout = &to
+			}
+			out.Hooks[i] = &cp
+		}
+	}
+	if in.Mounts != nil {
+		out.Mounts = make([]*cdispec.Mount, len(in.Mounts))
+		for i, m := range in.Mounts {
+			if m == nil {
+				continue
+			}
+			cp := *m
+			cp.Options = slices.Clone(m.Options)
+			out.Mounts[i] = &cp
+		}
+	}
+	if in.IntelRdt != nil {
+		cp := *in.IntelRdt
+		cp.Schemata = slices.Clone(in.IntelRdt.Schemata)
+		out.IntelRdt = &cp
+	}
+	return out
 }
 
 // InvalidateDeviceSpec removes cached CDI data for a GPU whose device minor
