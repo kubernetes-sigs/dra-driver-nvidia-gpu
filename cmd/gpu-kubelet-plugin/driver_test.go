@@ -19,18 +19,26 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	resourceapi "k8s.io/api/resource/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/version"
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	coreclientset "k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/dynamic-resource-allocation/resourceslice"
+	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1"
+	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 )
@@ -289,4 +297,121 @@ func TestWatchHealthStatusUnsupported(t *testing.T) {
 	d := &driver{}
 	err := d.WatchHealthStatus(context.Background(), make(chan kubeletplugin.DeviceHealthReport))
 	assert.ErrorIs(t, err, kubeletplugin.ErrHealthNotSupported)
+}
+
+func TestBuildKubeletPluginOptionsPropagatesCDIRootForDeviceMetadata(t *testing.T) {
+	previous := featuregates.ToMap()
+	require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{
+		string(featuregates.DeviceMetadata): true,
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, featuregates.FeatureGates().SetFromMap(previous))
+	})
+
+	customCDIRoot := filepath.Join(t.TempDir(), "custom-cdi")
+	regDir := t.TempDir()
+	pluginDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(pluginDir, DriverName), 0o750))
+
+	claim := &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "default", UID: types.UID("claim-uid-1")},
+		Status: resourceapi.ResourceClaimStatus{
+			Allocation: &resourceapi.AllocationResult{
+				Devices: resourceapi.DeviceAllocationResult{
+					Results: []resourceapi.DeviceRequestAllocationResult{
+						{Request: "gpu", Driver: DriverName, Pool: "test-node", Device: "gpu-0"},
+					},
+				},
+			},
+		},
+	}
+
+	cfg := &Config{
+		flags: &Flags{
+			nodeName:                      "test-node",
+			kubeletRegistrarDirectoryPath: regDir,
+			kubeletPluginsDirectoryPath:   pluginDir,
+			cdiRoot:                       customCDIRoot,
+		},
+	}
+	d := &driver{client: k8sfake.NewSimpleClientset(claim)}
+
+	var writtenFiles []string
+	opts := append(
+		buildKubeletPluginOptions(d, cfg),
+		kubeletplugin.MetadataFileOps(kubeletplugin.MetadataFileOperations{
+			MkdirAll: func(string, os.FileMode) error { return nil },
+			WriteFile: func(name string, _ []byte, _ os.FileMode) error {
+				writtenFiles = append(writtenFiles, name)
+				return nil
+			},
+		}),
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	helper, err := kubeletplugin.Start(ctx, &stubMetadataPlugin{}, opts...)
+	require.NoError(t, err)
+	defer helper.Stop()
+
+	conn, err := grpc.NewClient(
+		"unix://"+filepath.Join(pluginDir, DriverName, "dra.sock"),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+
+	_, err = drapbv1.NewDRAPluginClient(conn).NodePrepareResources(ctx, &drapbv1.NodePrepareResourcesRequest{
+		Claims: []*drapbv1.Claim{{
+			Namespace: claim.Namespace,
+			Uid:       string(claim.UID),
+			Name:      claim.Name,
+		}},
+	})
+	require.NoError(t, err)
+
+	var foundInCustomCDI bool
+	for _, p := range writtenFiles {
+		if filepath.Dir(p) == customCDIRoot {
+			foundInCustomCDI = true
+		}
+	}
+	require.True(t, foundInCustomCDI, "expected DeviceMetadata CDI spec to be written under custom --cdi-root %q, got writes: %v", customCDIRoot, writtenFiles)
+}
+
+type stubMetadataPlugin struct{}
+
+func (*stubMetadataPlugin) PrepareResourceClaims(_ context.Context, claims []*resourceapi.ResourceClaim) (map[types.UID]kubeletplugin.PrepareResult, error) {
+	res := make(map[types.UID]kubeletplugin.PrepareResult, len(claims))
+	for _, c := range claims {
+		res[c.UID] = kubeletplugin.PrepareResult{
+			Devices: []kubeletplugin.Device{{
+				Requests:     []string{"gpu"},
+				PoolName:     "test-node",
+				DeviceName:   "gpu-0",
+				CDIDeviceIDs: []string{"k8s.gpu.nvidia.com/claim=claim-uid-1-gpu-0"},
+				Metadata: &kubeletplugin.DeviceMetadata{
+					Attributes: map[string]resourceapi.DeviceAttribute{
+						"uuid": {StringValue: ptr.To("GPU-0000")},
+					},
+				},
+			}},
+		}
+	}
+	return res, nil
+}
+
+func (*stubMetadataPlugin) UnprepareResourceClaims(_ context.Context, claims []kubeletplugin.NamespacedObject) (map[types.UID]error, error) {
+	res := make(map[types.UID]error, len(claims))
+	for _, c := range claims {
+		res[c.UID] = nil
+	}
+	return res, nil
+}
+
+func (*stubMetadataPlugin) HandleError(context.Context, error, string) {}
+
+func (*stubMetadataPlugin) WatchHealthStatus(context.Context, chan<- kubeletplugin.DeviceHealthReport) error {
+	return kubeletplugin.ErrHealthNotSupported
 }
