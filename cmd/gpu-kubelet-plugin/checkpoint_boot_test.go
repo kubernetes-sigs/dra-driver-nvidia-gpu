@@ -24,9 +24,19 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/checksum"
+	"k8s.io/mount-utils"
 
+	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flags"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flock"
 )
 
@@ -138,4 +148,115 @@ func TestStartupCheckpointLegacy(t *testing.T) {
 			require.Equal(t, expected, actual)
 		})
 	}
+}
+
+func TestReconcileDeviceCheckpointCleansUpNodeMpsDeploymentsOnReboot(t *testing.T) {
+	const (
+		namespace     = "nvidia-dra-driver-gpu"
+		nodeName      = "node-1"
+		otherNodeName = "node-2"
+		currentBootID = "current-boot"
+	)
+
+	makeDeployment := func(name, targetNode string) *appsv1.Deployment {
+		return &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: namespace,
+			},
+			Spec: appsv1.DeploymentSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						NodeName: targetNode,
+					},
+				},
+			},
+		}
+	}
+
+	setup := func(t *testing.T, storedBootID string) (*DeviceState, *fake.Clientset, string) {
+		t.Helper()
+		root := t.TempDir()
+		clientset := fake.NewSimpleClientset(
+			makeDeployment("mps-control-daemon-claim-a", nodeName),
+			makeDeployment("mps-control-daemon-claim-b", otherNodeName),
+			makeDeployment("unrelated-deployment", nodeName),
+		)
+		config := &Config{
+			flags: &Flags{
+				namespace:                   namespace,
+				nodeName:                    nodeName,
+				kubeletPluginsDirectoryPath: root,
+			},
+			clientsets: flags.ClientSets{
+				Core: clientset,
+			},
+		}
+		dir := config.DriverPluginPath()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, MpsControlFilesDirName, "claim-a", "shm"), 0755))
+		manager, err := checkpointmanager.NewCheckpointManager(dir)
+		require.NoError(t, err)
+		state := &DeviceState{
+			config:            config,
+			checkpointManager: manager,
+			localIPCManager:   NewLocalIPCManager(dir, mount.NewFakeMounter(nil)),
+			deviceCpLock:      flock.NewFlock(filepath.Join(dir, "cp.lock")),
+		}
+		require.NoError(t, state.createDeviceCheckpoint(context.Background(), &Checkpoint{
+			V3: &CheckpointV3{NodeBootID: storedBootID},
+		}))
+		return state, clientset, dir
+	}
+
+	t.Run("cleans up node MPS deployments and mps directory on reboot", func(t *testing.T) {
+		setVfioTestFeatureGate(t, featuregates.MPSSupport, true)
+		ctx := context.Background()
+		state, clientset, dir := setup(t, "previous-boot")
+
+		cp, err := state.reconcileDeviceCheckpoint(ctx, []string{DriverPluginCheckpointFileBasename}, currentBootID)
+		require.NoError(t, err)
+		require.Equal(t, currentBootID, cp.GetNodeBootID())
+
+		_, err = clientset.AppsV1().Deployments(namespace).Get(ctx, "mps-control-daemon-claim-a", metav1.GetOptions{})
+		require.True(t, apierrors.IsNotFound(err), "expected node MPS deployment to be deleted, got err=%v", err)
+
+		_, err = clientset.AppsV1().Deployments(namespace).Get(ctx, "mps-control-daemon-claim-b", metav1.GetOptions{})
+		require.NoError(t, err, "expected other-node MPS deployment to remain")
+
+		_, err = clientset.AppsV1().Deployments(namespace).Get(ctx, "unrelated-deployment", metav1.GetOptions{})
+		require.NoError(t, err, "expected unrelated deployment on same node to remain")
+
+		_, err = os.Stat(filepath.Join(dir, MpsControlFilesDirName))
+		require.True(t, os.IsNotExist(err), "expected stale mps directory to be removed, got err=%v", err)
+	})
+
+	t.Run("preserves node MPS deployments when boot ID is unchanged", func(t *testing.T) {
+		ctx := context.Background()
+		state, clientset, dir := setup(t, currentBootID)
+
+		cp, err := state.reconcileDeviceCheckpoint(ctx, []string{DriverPluginCheckpointFileBasename}, currentBootID)
+		require.NoError(t, err)
+		require.Equal(t, currentBootID, cp.GetNodeBootID())
+
+		_, err = clientset.AppsV1().Deployments(namespace).Get(ctx, "mps-control-daemon-claim-a", metav1.GetOptions{})
+		require.NoError(t, err, "expected same-boot MPS deployment to remain")
+
+		_, err = os.Stat(filepath.Join(dir, MpsControlFilesDirName, "claim-a", "shm"))
+		require.NoError(t, err, "expected same-boot mps directory to remain")
+	})
+
+	t.Run("starts after reboot when MPSSupport is off", func(t *testing.T) {
+		setVfioTestFeatureGate(t, featuregates.MPSSupport, false)
+		state, clientset, _ := setup(t, "previous-boot")
+		// Without MPSSupport the chart grants no access to Deployments.
+		clientset.PrependReactor("list", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(appsv1.Resource("deployments"), "", nil)
+		})
+
+		for range 2 {
+			cp, err := state.reconcileDeviceCheckpoint(context.Background(), []string{DriverPluginCheckpointFileBasename}, currentBootID)
+			require.NoError(t, err)
+			require.Equal(t, currentBootID, cp.GetNodeBootID())
+		}
+	})
 }

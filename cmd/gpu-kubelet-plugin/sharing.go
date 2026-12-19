@@ -53,7 +53,8 @@ import (
 const (
 	MpsControlFilesDirName       = "mps"
 	MpsControlDaemonTemplatePath = "/templates/mps-control-daemon.tmpl.yaml"
-	MpsControlDaemonNameFmt      = "mps-control-daemon-%v" // Fill with ClaimUID
+	MpsControlDaemonNamePrefix   = "mps-control-daemon-"
+	MpsControlDaemonNameFmt      = MpsControlDaemonNamePrefix + "%v" // Fill with ClaimUID
 	MpsDefaultShmMountPath       = "/dev/shm"
 
 	// driverRootMountDir is the directory where the driver root is mounted inside the kubelet plugin container.
