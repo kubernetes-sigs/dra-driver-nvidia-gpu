@@ -31,6 +31,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -44,6 +45,7 @@ import (
 	configapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/fabricmanager"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
+	pkgflags "sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flags"
 )
 
 func TestPreparePreservesClaimIdentity(t *testing.T) {
@@ -2462,6 +2464,172 @@ func TestCompletedUnprepareRediscoversVfioAfterNativeCleanup(t *testing.T) {
 				checkpoint, err := state.getSliceCheckpoint(ctx)
 				require.NoError(t, err)
 				require.Contains(t, checkpoint.V1.SliceByPCIBusID, pci)
+			}
+		})
+	}
+}
+
+// A claim whose MPS control daemon never became ready stays in PrepareStarted.
+// Unpreparing it must still stop the daemon that Prepare() started.
+func TestUnpreparePartiallyPreparedClaimStopsMpsControlDaemon(t *testing.T) {
+	gates := map[string]bool{
+		string(featuregates.MPSSupport):         true,
+		string(featuregates.PassthroughSupport): false,
+		string(featuregates.DynamicMIG):         false,
+	}
+	original := map[string]bool{}
+	for gate := range gates {
+		original[gate] = featuregates.Enabled(featuregate.Feature(gate))
+	}
+	require.NoError(t, featuregates.FeatureGates().SetFromMap(gates))
+	t.Cleanup(func() {
+		require.NoError(t, featuregates.FeatureGates().SetFromMap(original))
+	})
+
+	cases := map[string]struct {
+		started      bool
+		dynamicMIG   bool
+		failFirstSMI bool
+		// otherClaim adds a completed claim on the same GPU, with an MPS
+		// daemon if otherMps.
+		otherClaim   bool
+		otherMps     bool
+		wantSMICalls int
+	}{
+		"stops started daemon": {
+			started:      true,
+			wantSMICalls: 1,
+		},
+		"noop when daemon was never started": {
+			started:      false,
+			wantSMICalls: 0,
+		},
+		"skips dynamic MIG group without panicking": {
+			dynamicMIG:   true,
+			wantSMICalls: 0,
+		},
+		"retries cleanup after compute mode reset failure": {
+			started:      true,
+			failFirstSMI: true,
+			wantSMICalls: 1,
+		},
+		"keeps compute mode of GPU used by another MPS claim": {
+			started:      true,
+			otherClaim:   true,
+			otherMps:     true,
+			wantSMICalls: 0,
+		},
+		"resets compute mode of GPU used by another non-MPS claim": {
+			started:      true,
+			otherClaim:   true,
+			wantSMICalls: 1,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			const claimUID = "claim-uid"
+			deviceName := "gpu-0"
+			dev := &AllocatableDevice{Gpu: &GpuInfo{UUID: "GPU-0000"}}
+			rawConfig := `{"apiVersion":"resource.nvidia.com/v1beta1","kind":"GpuConfig","sharing":{"strategy":"MPS"}}`
+			if tc.dynamicMIG {
+				deviceName = "gpu-0-mig-1g5gb-0-0"
+				dev = &AllocatableDevice{MigDynamic: &MigSpec{}}
+				rawConfig = `{"apiVersion":"resource.nvidia.com/v1beta1","kind":"MigDeviceConfig","sharing":{"strategy":"MPS"}}`
+			}
+
+			clientset := k8sfake.NewSimpleClientset()
+			smiExit := 0
+			if tc.failFirstSMI {
+				smiExit = 1
+			}
+			smi := newFakeSMI(t, smiExit)
+			cfg := &Config{
+				flags: &Flags{
+					nodeName:                    "node-a",
+					namespace:                   "dra-driver",
+					kubeletPluginsDirectoryPath: t.TempDir(),
+				},
+				clientsets: pkgflags.ClientSets{Core: clientset},
+			}
+			nvdevlib := &deviceLib{nvidiaSMIPath: smi.path, driverLibraryPath: smi.libPath}
+			state := &DeviceState{
+				config:     cfg,
+				nvdevlib:   nvdevlib,
+				mpsManager: NewMpsManager(cfg, nvdevlib, "/", MpsControlDaemonTemplatePath),
+				perGPUAllocatable: &PerGPUAllocatableDevices{
+					allocatablesMap: map[PCIBusID]AllocatableDevices{"0000:01:00.0": {deviceName: dev}},
+				},
+			}
+
+			var daemon *MpsControlDaemon
+			if tc.started {
+				daemon = state.mpsManager.NewMpsControlDaemon(claimUID, AllocatableDevices{deviceName: dev})
+				require.NoError(t, os.MkdirAll(daemon.shmDir, 0o755))
+				_, err := clientset.AppsV1().Deployments(daemon.namespace).Create(
+					context.Background(),
+					&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: daemon.name, Namespace: daemon.namespace}},
+					metav1.CreateOptions{},
+				)
+				require.NoError(t, err)
+			}
+
+			pc := PreparedClaim{
+				CheckpointState: ClaimCheckpointStatePrepareStarted,
+				Status: resourceapi.ResourceClaimStatus{
+					Allocation: &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{
+							Results: []resourceapi.DeviceRequestAllocationResult{
+								{Request: "mps-dev", Driver: DriverName, Device: deviceName},
+							},
+							Config: []resourceapi.DeviceAllocationConfiguration{{
+								Source:   resourceapi.AllocationConfigSourceClaim,
+								Requests: []string{"mps-dev"},
+								DeviceConfiguration: resourceapi.DeviceConfiguration{
+									Opaque: &resourceapi.OpaqueDeviceConfiguration{
+										Driver:     DriverName,
+										Parameters: runtime.RawExtension{Raw: []byte(rawConfig)},
+									},
+								},
+							}},
+						},
+					},
+				},
+			}
+
+			var checkpoint *Checkpoint
+			if tc.otherClaim {
+				otherGroup := &PreparedDeviceGroup{
+					Devices: PreparedDeviceList{{Gpu: &PreparedGpu{Info: &GpuLiveTuple{UUID: "GPU-0000"}}}},
+				}
+				if tc.otherMps {
+					otherGroup.ConfigState.MpsControlDaemonID = "other-claim-uid-abcde"
+				}
+				checkpoint = &Checkpoint{V3: &CheckpointV3{PreparedClaims: PreparedClaimsByUID{
+					"other-claim-uid": {
+						CheckpointState: ClaimCheckpointStatePrepareCompleted,
+						PreparedDevices: PreparedDevices{otherGroup},
+					},
+				}}}
+			}
+
+			if tc.failFirstSMI {
+				require.Error(t, state.unpreparePartiallyPreparedClaim(context.Background(), claimUID, pc, checkpoint))
+				require.DirExists(t, daemon.rootDir)
+				smi = newFakeSMI(t, 0)
+				nvdevlib.nvidiaSMIPath = smi.path
+			}
+
+			require.NoError(t, state.unpreparePartiallyPreparedClaim(context.Background(), claimUID, pc, checkpoint))
+
+			if daemon != nil {
+				_, err := clientset.AppsV1().Deployments(daemon.namespace).Get(context.Background(), daemon.name, metav1.GetOptions{})
+				require.True(t, apierrors.IsNotFound(err), "MPS control daemon deployment should be deleted, got err=%v", err)
+				require.NoDirExists(t, daemon.rootDir)
+			}
+			require.Len(t, smi.invocations(t), tc.wantSMICalls)
+			if tc.wantSMICalls > 0 {
+				require.Contains(t, smi.invocations(t)[0], "-i GPU-0000 -c DEFAULT")
 			}
 		})
 	}

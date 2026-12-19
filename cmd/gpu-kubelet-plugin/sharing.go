@@ -428,7 +428,8 @@ func (m *MpsControlDaemon) GetCDIContainerEdits() *cdiapi.ContainerEdits {
 	}
 }
 
-func (m *MpsControlDaemon) Stop(ctx context.Context) error {
+// Stop tears down the daemon and resets the compute mode of the GPUs in resetUUIDs.
+func (m *MpsControlDaemon) Stop(ctx context.Context, resetUUIDs []string) error {
 	_, err := os.Stat(m.rootDir)
 	if os.IsNotExist(err) {
 		return nil
@@ -449,7 +450,7 @@ func (m *MpsControlDaemon) Stop(ctx context.Context) error {
 	// Start() sets the compute mode of these GPUs to EXCLUSIVE_PROCESS as
 	// required by MPS. Reset it back to DEFAULT here so the GPUs are not left
 	// stuck in EXCLUSIVE_PROCESS after teardown.
-	if err := m.manager.nvdevlib.setComputeMode(m.devices.GpuUUIDs(), "DEFAULT"); err != nil {
+	if err := m.manager.nvdevlib.setComputeMode(resetUUIDs, "DEFAULT"); err != nil {
 		return fmt.Errorf("error resetting compute mode to DEFAULT: %w", err)
 	}
 
