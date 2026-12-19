@@ -87,19 +87,24 @@ func setFabricManagerPartitioningForTest(t *testing.T, enabled bool) {
 
 func TestDetectNodeLocalFabric(t *testing.T) {
 	for name, tc := range map[string]struct {
-		enabled   bool
-		fabric    bool
-		broken    bool
-		wantLocal bool
+		enabled      bool
+		partitioning bool
+		fabric       bool
+		broken       bool
+		wantLocal    bool
+		wantFabric   bool
 	}{
-		"gate disabled":   {fabric: true},
-		"no fabric":       {enabled: true},
-		"NVSwitch fabric": {enabled: true, fabric: true, wantLocal: true},
-		"detection error": {enabled: true, broken: true},
+		"gate disabled":                        {fabric: true},
+		"no fabric":                            {enabled: true},
+		"NVSwitch fabric":                      {enabled: true, fabric: true, wantLocal: true, wantFabric: true},
+		"detection error":                      {enabled: true, broken: true},
+		"partitioning with NVSwitch fabric":    {partitioning: true, fabric: true, wantFabric: true},
+		"partitioning with detection error":    {partitioning: true, broken: true},
+		"partitioning and node-local IPC fail": {enabled: true, partitioning: true, broken: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			setNodeLocalFabricIPCForTest(t, tc.enabled)
-			setFabricManagerPartitioningForTest(t, false)
+			setFabricManagerPartitioningForTest(t, tc.partitioning)
 			hostRoot := t.TempDir()
 			devicesDir := filepath.Join(hostRoot, "proc", "driver", "nvidia-nvswitch", "devices")
 			if tc.fabric {
@@ -111,6 +116,7 @@ func TestDetectNodeLocalFabric(t *testing.T) {
 			l := deviceLib{Interface: noCliqueDevices{}, nvmllib: nodeLocalNVML{}, devRoot: hostRoot}
 			require.NoError(t, l.detectFabricManagerFabric())
 			assert.Equal(t, tc.wantLocal, l.nodeLocalFabricIPCEnabled)
+			assert.Equal(t, tc.wantFabric, l.isSingleNodeNVLinkSystem)
 			cliqueID, err := l.getCliqueID()
 			assert.Empty(t, cliqueID)
 			require.NoError(t, err)

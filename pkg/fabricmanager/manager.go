@@ -21,6 +21,9 @@ import (
 	"os"
 
 	"k8s.io/klog/v2"
+
+	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/common"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/lookup/root"
 )
 
 // Fabric Manager connection environment variables and their defaults.
@@ -104,6 +107,43 @@ func OpenFabricManager(libPath string) (*Manager, error) {
 
 	klog.Infof("Fabric Manager connection established; FM partition attributes enabled")
 	return m, nil
+}
+
+// NewFabricManagerIfAvailable opens a Fabric Manager connection when this node has an
+// NVSwitch/NVLink fabric. It returns nil when Fabric Manager is not applicable
+// (mock NVML in use, or no fabric detected) or cannot be used, and callers must
+// then behave as if FabricManagerPartitioning were disabled. The gate is
+// cluster-wide, so it also reaches nodes without NVSwitches, nodes where Fabric
+// Manager is not running, and nodes that run Fabric Manager without shared
+// NVSwitch partitioning (FABRIC_MODE=1); failing to use Fabric Manager must not
+// prevent a plugin from serving those nodes.
+func NewFabricManagerIfAvailable(hostRoot string, driver *root.Driver) *Manager {
+	if common.UsingAltProcDevices() {
+		klog.Infof("Mock NVML proc is in use; skipping Fabric Manager")
+		return nil
+	}
+
+	hasFabric, err := HasFabricManagerFabric(hostRoot)
+	if err != nil {
+		klog.Warningf("Fabric Manager partitioning disabled on this node: fabric detection failed: %v", err)
+		return nil
+	}
+	if !hasFabric {
+		klog.Infof("FabricManagerPartitioning enabled but no NVSwitch/NVLink5 fabric detected on this node; skipping Fabric Manager")
+		return nil
+	}
+
+	libPath, err := driver.LibraryPath("libnvfm.so")
+	if err != nil {
+		klog.Warningf("Fabric Manager partitioning disabled on this node: fabric manager library not found: %v", err)
+		return nil
+	}
+	m, err := OpenFabricManager(libPath)
+	if err != nil {
+		klog.Warningf("Fabric Manager partitioning disabled on this node: Fabric Manager could not be opened: %v", err)
+		return nil
+	}
+	return m
 }
 
 // Close tears down the Manager's FM library session. It is expected to be

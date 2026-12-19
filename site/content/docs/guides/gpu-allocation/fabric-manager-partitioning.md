@@ -82,8 +82,17 @@ Before enabling the feature:
 - Ensure the target GPUs are visible to NVML when the GPU kubelet plugin
   starts, so that the driver can resolve their `gpuModuleID` values.
 
-The driver verifies that it can find the Fabric Manager client library,
-connect to Fabric Manager, and read the reported topology.
+When the GPU kubelet plugin starts, it verifies that it can find the Fabric
+Manager client library, connect to Fabric Manager, read the reported topology,
+and match every GPU against that topology.
+If any of these checks fails, the plugin logs a warning that starts with
+`Fabric Manager partitioning disabled on this node` and continues as if the
+gate were disabled: it publishes no `gpuModuleID` or `partitionN` attributes
+and activates no partitions.
+For example, this happens on nodes where Fabric Manager is not running or runs
+without `FABRIC_MODE=1`.
+The plugin checks Fabric Manager only at startup; restart the GPU kubelet
+plugin after fixing the Fabric Manager configuration.
 The driver cannot verify that the platform is in the supported-product list or
 identify how Fabric Manager was started.
 Verify the platform support and the environment variables configuration before
@@ -165,8 +174,8 @@ identity across the entire topology, the driver uses the documented H100-and-lat
 mapping where FM physical IDs equal NVML module IDs. An all-zero PCI address
 with an empty UUID is treated as unavailable. Numeric matching never overrides
 conflicting identity information. The driver builds UUID and PCI lookup indexes
-at startup and rejects malformed or inconsistent FM identities before serving
-claims.
+at startup; if FM reports malformed or inconsistent identities, the driver
+disables Fabric Manager partitioning on the node before serving claims.
 See the [FM API data structures](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html#data-structures).
 `partitionN` is the ID of the reported N-GPU partition containing that device.
 The driver publishes a `partitionN` attribute only when Fabric Manager reports
@@ -304,13 +313,14 @@ kubectl logs -n dra-driver-nvidia-gpu \
 
 | Error or symptom | Action |
 |---|---|
-| `fabric manager library not found` | Verify that `libnvfm.so` is installed under `nvidiaDriverRoot` in a standard library directory. |
-| `Fabric Manager could not be opened` | Verify that Fabric Manager is running with `FABRIC_MODE=1` and that its socket or configured address is reachable from the plugin. |
+| Warning `Fabric Manager partitioning disabled on this node: fabric manager library not found` | Verify that `libnvfm.so` is installed under `nvidiaDriverRoot` in a standard library directory, then restart the GPU kubelet plugin. |
+| Warning `Fabric Manager partitioning disabled on this node: Fabric Manager could not be opened` | Verify that Fabric Manager is running with `FABRIC_MODE=1` and that its socket or configured address is reachable from the plugin, then restart the GPU kubelet plugin. |
+| Warning `Fabric Manager partitioning disabled on this node: attaching partitions for GPU` | Compare the GPU UUID and PCI address with the members returned by FM. A conflicting or malformed identity disables partitioning on the node. |
 | `GPU physical ID set [...] does not match any FM partition` | Compare the allocated devices with their `partitionN` attributes. Use one claim with the correct `count: N` and `matchAttribute`. |
 | `partitionN matchAttribute constraint must apply to every full-GPU and VFIO request` | Apply the `partitionN` constraint to all full-GPU and VFIO requests in the claim, or move the other requests to a separate claim. |
 | Pod runs but GPUs have no NVLink connectivity | Confirm that the claim has a `matchAttribute: gpu.nvidia.com/partitionN` constraint. Claims without it do not activate a partition. |
-| `no member for GPU` or missing FM attributes | Compare the GPU UUID and PCI address with the members returned by FM, or the NVML module ID when FM omits identities. GPUs missing from the FM topology have no partition attributes; conflicting identities are rejected. |
-| No FM attributes on the node | Confirm that the gate is not set to `false` and that the driver detects an NVSwitch or NVLink 5 switch-managed fabric on the node. |
+| `no member for GPU` or missing FM attributes | Compare the GPU UUID and PCI address with the members returned by FM, or the NVML module ID when FM omits identities. GPUs missing from the FM topology have no partition attributes. |
+| No FM attributes on the node | Confirm that the gate is enabled, that the driver detects an NVSwitch or NVLink 5 switch-managed fabric on the node, and that the GPU kubelet-plugin log has no `Fabric Manager partitioning disabled on this node` warning. |
 
 If a VFIO workload remains in `ContainerCreating` after its partition is
 selected, continue with the VFIO-specific
