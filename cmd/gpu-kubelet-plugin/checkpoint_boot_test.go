@@ -28,11 +28,14 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/checksum"
 	"k8s.io/mount-utils"
 
+	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flags"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flock"
 )
@@ -206,6 +209,7 @@ func TestReconcileDeviceCheckpointCleansUpNodeMpsDeploymentsOnReboot(t *testing.
 	}
 
 	t.Run("cleans up node MPS deployments and mps directory on reboot", func(t *testing.T) {
+		setVfioTestFeatureGate(t, featuregates.MPSSupport, true)
 		ctx := context.Background()
 		state, clientset, dir := setup(t, "previous-boot")
 
@@ -239,5 +243,20 @@ func TestReconcileDeviceCheckpointCleansUpNodeMpsDeploymentsOnReboot(t *testing.
 
 		_, err = os.Stat(filepath.Join(dir, MpsControlFilesDirName, "claim-a", "shm"))
 		require.NoError(t, err, "expected same-boot mps directory to remain")
+	})
+
+	t.Run("starts after reboot when MPSSupport is off", func(t *testing.T) {
+		setVfioTestFeatureGate(t, featuregates.MPSSupport, false)
+		state, clientset, _ := setup(t, "previous-boot")
+		// Without MPSSupport the chart grants no access to Deployments.
+		clientset.PrependReactor("list", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(appsv1.Resource("deployments"), "", nil)
+		})
+
+		for range 2 {
+			cp, err := state.reconcileDeviceCheckpoint(context.Background(), []string{DriverPluginCheckpointFileBasename}, currentBootID)
+			require.NoError(t, err)
+			require.Equal(t, currentBootID, cp.GetNodeBootID())
+		}
 	})
 }

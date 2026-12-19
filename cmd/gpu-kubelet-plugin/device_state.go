@@ -894,7 +894,7 @@ func (s *DeviceState) cleanupNodeMpsStateOnReboot(ctx context.Context) error {
 		return nil
 	}
 
-	if s.config.clientsets.Core != nil && s.config.flags != nil && s.config.flags.nodeName != "" {
+	if featuregates.Enabled(featuregates.MPSSupport) && s.config.clientsets.Core != nil && s.config.flags != nil && s.config.flags.nodeName != "" {
 		deploymentsClient := s.config.clientsets.Core.AppsV1().Deployments(s.config.flags.namespace)
 		deployments, err := deploymentsClient.List(ctx, metav1.ListOptions{})
 		if err != nil {
