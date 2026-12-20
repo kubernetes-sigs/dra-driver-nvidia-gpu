@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
@@ -258,5 +259,43 @@ func TestReconcileDeviceCheckpointCleansUpNodeMpsDeploymentsOnReboot(t *testing.
 			require.NoError(t, err)
 			require.Equal(t, currentBootID, cp.GetNodeBootID())
 		}
+	})
+
+	t.Run("waits for a deployment that is still being deleted", func(t *testing.T) {
+		setVfioTestFeatureGate(t, featuregates.MPSSupport, true)
+		state, clientset, dir := setup(t, "previous-boot")
+		gets := 0
+		clientset.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+			gets++
+			if gets <= 3 {
+				return true, makeDeployment("mps-control-daemon-claim-a", nodeName), nil
+			}
+			return false, nil, nil
+		})
+
+		_, err := state.reconcileDeviceCheckpoint(context.Background(), []string{DriverPluginCheckpointFileBasename}, currentBootID)
+		require.NoError(t, err)
+		require.Greater(t, gets, 3)
+		_, err = os.Stat(filepath.Join(dir, MpsControlFilesDirName))
+		require.True(t, os.IsNotExist(err), "expected stale mps directory to be removed, got err=%v", err)
+	})
+
+	t.Run("keeps the old boot ID when the deployment is not gone in time", func(t *testing.T) {
+		setVfioTestFeatureGate(t, featuregates.MPSSupport, true)
+		state, clientset, dir := setup(t, "previous-boot")
+		clientset.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, makeDeployment("mps-control-daemon-claim-a", nodeName), nil
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+
+		_, err := state.reconcileDeviceCheckpoint(ctx, []string{DriverPluginCheckpointFileBasename}, currentBootID)
+		require.Error(t, err)
+		// The next start must run the cleanup again.
+		cp, err := state.getDeviceCheckpointForBoot(context.Background(), currentBootID)
+		require.NoError(t, err)
+		require.Equal(t, "previous-boot", cp.GetNodeBootID())
+		_, err = os.Stat(filepath.Join(dir, MpsControlFilesDirName))
+		require.NoError(t, err, "expected mps directory to remain until the deployment is gone")
 	})
 }
