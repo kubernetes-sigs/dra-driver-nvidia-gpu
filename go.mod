@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/Masterminds/semver/v3 v3.5.0
 	github.com/NVIDIA/go-nvfm v0.1.0
-	github.com/NVIDIA/go-nvlib v0.13.0
+	github.com/NVIDIA/go-nvlib v0.14.0
 	github.com/NVIDIA/go-nvml v0.13.5-0
 	github.com/NVIDIA/nvidia-container-toolkit v1.20.3
 	github.com/google/uuid v1.6.0
@@ -17,7 +17,7 @@ require (
 	github.com/spf13/pflag v1.0.10
 	github.com/stretchr/testify v1.12.1
 	github.com/urfave/cli/v2 v2.27.7
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	golang.org/x/time v0.16.0
 	google.golang.org/grpc v1.85.1
 	k8s.io/api v0.37.0
