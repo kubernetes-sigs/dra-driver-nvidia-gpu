@@ -65,11 +65,47 @@ func (d *GpuInfo) GetSharedCounterSetName() string {
 	return toRFC1123Compliant(fmt.Sprintf("%s-counter-set", d.CanonicalName()))
 }
 
+// The CounterSet name for the vGPU
+// partitioning scheme (`vgpu-<minor>-counter-set`). Distinct from the MIG
+// scheme's per-GPU name so the vGPU budget is self-identifying in the
+// slices and does not share a name if a GPU ever shows both schemes.
+func (d *GpuInfo) VgpuSharedCounterSetName() string {
+	return toRFC1123Compliant(fmt.Sprintf("vgpu-%d-counter-set", d.minor))
+}
+
+// vgpuSharedCounters builds the counters of this GPU's CounterSet for the
+// vGPU partitioning scheme to represent the GPU's framebuffer budget. Returns nil when the GPU's
+// framebuffer is unknown — a CounterSet with an empty Counters map is
+// rejected by the API, and framebuffer-less partitions cannot be scheduled
+// meaningfully anyway.
+func (d *GpuInfo) vgpuSharedCounters() map[string]resourceapi.Counter {
+	if d.memoryBytes == nil {
+		return nil
+	}
+	return map[string]resourceapi.Counter{
+		vgpuFramebufferCounterName: {Value: *resource.NewQuantity(int64(*d.memoryBytes), resource.BinarySI)},
+	}
+}
+
 // KEP 4815 device announcement: for now, define exactly one CounterSet per full
 // GPU device. Individual partitions consume from that. In that CounterSet,
 // define one counter per device capacity dimension, and add one counter
 // (capacity 1) per memory slice.
 func (d *GpuInfo) PartSharedCounterSets() []resourceapi.CounterSet {
+	// Both feature gates may be enabled. Discovery gives host-vGPU GPUs
+	// their vGPU inventory before considering DynamicMIG; other GPUs may
+	// use MIG. MIG-backed vGPU partitions are not currently supported.
+	if len(d.vgpuProfiles) > 0 {
+		counters := d.vgpuSharedCounters()
+		if counters == nil {
+			return nil
+		}
+		return []resourceapi.CounterSet{{
+			Name:     d.VgpuSharedCounterSetName(),
+			Counters: counters,
+		}}
+	}
+
 	// Returns nil when no MIG profile data has been collected for this GPU
 	// (e.g. on Ampere with MIG disabled, or for vGPU guests). Such GPUs have
 	// no partitions, so a per-GPU CounterSet has no consumers and the
@@ -307,6 +343,8 @@ func (d *AllocatableDevice) PartGetDevice(config *Config) resourceapi.Device {
 	case MigDynamicDeviceType:
 		dev = d.MigDynamic.PartGetDevice()
 		applyConsumableShares(&dev, config)
+	case VgpuDeviceType:
+		dev = d.Vgpu.PartGetDevice()
 	case VfioDeviceType:
 		dev = d.Vfio.PartGetDevice()
 	default:

@@ -184,6 +184,34 @@ func TestCheckpointedSliceTaints(t *testing.T) {
 	}
 }
 
+func TestGenerateVgpuOnlySlice(t *testing.T) {
+	setVfioTestFeatureGate(t, featuregates.VGPUSupport, true)
+	setVfioTestFeatureGate(t, featuregates.PassthroughSupport, true)
+	profile := newVgpuTestProfile("GRID A100-4C", 468, 4<<30, 10)
+	parent := newVgpuTestGpu(profile)
+	vgpu := &AllocatableDevice{Vgpu: &VgpuPartitionInfo{Parent: parent, Profile: profile}}
+	stored := map[string]resourceslice.Slice{parent.pciBusID: {Devices: []resourceapi.Device{{Name: "gpu-0"}}}}
+	for _, empty := range []bool{false, true} {
+		t.Run(fmt.Sprintf("empty=%t", empty), func(t *testing.T) {
+			devices := AllocatableDevices{}
+			if !empty {
+				devices[vgpu.CanonicalName()] = vgpu
+			}
+			state := &DeviceState{perGPUAllocatable: &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{parent.pciBusID: devices}}}
+			slice := state.generateSliceForGPU(stored, parent.pciBusID)
+			if empty {
+				require.Empty(t, slice.Devices)
+				require.Empty(t, slice.SharedCounters)
+				return
+			}
+			require.Equal(t, []resourceapi.Device{vgpu.PartGetDevice(nil)}, slice.Devices)
+			require.NotEmpty(t, slice.SharedCounters)
+			require.Equal(t, parent.PartSharedCounterSets(), slice.SharedCounters)
+			require.Equal(t, slice.SharedCounters[0].Name, slice.Devices[0].ConsumesCounters[0].CounterSet)
+		})
+	}
+}
+
 type checkpointTestHealthMonitor struct{}
 
 func (checkpointTestHealthMonitor) Suspend() error { return nvml.ERROR_UNKNOWN }
