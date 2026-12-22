@@ -198,6 +198,8 @@ spec:
 | `status.nodes[].cliqueID` | string | NVLink clique identifier for the node. |
 | `status.nodes[].index` | integer | Deterministic index for the node within its clique. Used to map IPs to DNS names. |
 | `status.nodes[].status` | string | Per-node daemon readiness: `Ready` or `NotReady`. |
+| `status.nodes[].peerStatus` | string | Whether the node's IMEX daemon can talk to every peer in its IMEX domain: `Connected`, or `PeersDisabled` when it has disabled communication with at least one peer (for example on a driver version mismatch). Unset until the daemon has queried its domain once. Does not affect `status`. |
+| `status.nodes[].peerStatusMessage` | string | For `PeersDisabled`, the disabled peers and why. |
 
 {{% alert title="Note" %}}
 Do not gate workload startup on `status.status`. The status field is informational. IMEX daemons start as soon as their local node joins without waiting for all peers.
@@ -225,6 +227,8 @@ Requires [`ComputeDomainCliques`](feature-gates.md) (Beta, default: true), which
 | `daemons[].cliqueID` | string | NVLink clique identifier. |
 | `daemons[].index` | integer | Deterministic index for the node within its clique. Maps to a DNS name. |
 | `daemons[].status` | string | Daemon readiness: `Ready` or `NotReady`. Defaults to `NotReady`. |
+| `daemons[].peerStatus` | string | IMEX peer connectivity: `Connected` or `PeersDisabled`. See `status.nodes[].peerStatus` above. |
+| `daemons[].peerStatusMessage` | string | For `PeersDisabled`, the disabled peers and why. |
 
 
 ### ComputeDomainDaemonSet

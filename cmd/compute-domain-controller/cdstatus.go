@@ -245,11 +245,13 @@ func (m *ComputeDomainStatusManager) buildNodesFromCliques(cliques []*nvapi.Comp
 	for _, clique := range cliques {
 		for _, daemon := range clique.Daemons {
 			result = append(result, &nvapi.ComputeDomainNode{
-				Name:      daemon.NodeName,
-				IPAddress: daemon.IPAddress,
-				CliqueID:  daemon.CliqueID,
-				Index:     daemon.Index,
-				Status:    daemon.Status,
+				Name:              daemon.NodeName,
+				IPAddress:         daemon.IPAddress,
+				CliqueID:          daemon.CliqueID,
+				Index:             daemon.Index,
+				Status:            daemon.Status,
+				PeerStatus:        daemon.PeerStatus,
+				PeerStatusMessage: daemon.PeerStatusMessage,
 			})
 		}
 	}
