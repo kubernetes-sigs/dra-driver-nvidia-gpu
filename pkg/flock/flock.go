@@ -87,6 +87,10 @@ func (l *Flock) Acquire(ctx context.Context, opts ...AcquireOption) (func(), err
 	}
 
 	t0 := time.Now()
+	var timeout <-chan time.Time
+	if cfg.timeout > 0 {
+		timeout = time.After(cfg.timeout)
+	}
 	ticker := time.NewTicker(cfg.pollPeriod)
 	defer ticker.Stop()
 
@@ -126,21 +130,19 @@ func (l *Flock) Acquire(ctx context.Context, opts ...AcquireOption) (func(), err
 			return nil, fmt.Errorf("error acquiring lock (%s): %w", l.path, flerr)
 		}
 
-		// Lock is currently held by other entity. Check for exit criteria;
-		// otherwise retry lock acquisition upon next tick.
-
-		if cfg.timeout > 0 && time.Since(t0) > cfg.timeout {
+		// Lock is held by another entity. Give up once the deadline has
+		// passed; the attempt above was the last one.
+		if cfg.timeout > 0 && time.Since(t0) >= cfg.timeout {
 			f.Close()
 			return nil, fmt.Errorf("timeout acquiring lock (%s)", l.path)
 		}
 
+		// Wake at the deadline even when the next poll is later.
 		select {
 		case <-ctx.Done():
-			f.Close()
-			return nil, fmt.Errorf("error acquiring lock (%s): %w", l.path, ctx.Err())
+			// The check at the top of the loop returns the context error.
+		case <-timeout:
 		case <-ticker.C:
-			// Retry flock().
-			continue
 		}
 	}
 }
