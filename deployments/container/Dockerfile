@@ -137,6 +137,7 @@ LABEL org.opencontainers.image.source="https://github.com/kubernetes-sigs/dra-dr
 COPY LICENSE /
 
 COPY --from=bash    /bin/bash-static                          /bin/bash
+COPY --from=bash    /sbin/ldconfig                            /sbin/ldconfig
 
 COPY --from=toolkit /artifacts/rpm/usr/bin/nvidia-cdi-hook    /usr/bin/nvidia-cdi-hook
 COPY --from=build   /artifacts/compute-domain-controller      /usr/bin/compute-domain-controller
@@ -157,3 +158,4 @@ USER root:root
 # Smoke-test executables (provide early build feedback).
 RUN ["/usr/bin/compute-domain-kubelet-plugin", "--version"]
 RUN ["/bin/bash", "--version"]
+RUN ["/sbin/ldconfig", "--version"]

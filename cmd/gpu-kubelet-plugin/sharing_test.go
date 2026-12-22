@@ -17,81 +17,12 @@
 package main
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	corev1 "k8s.io/api/core/v1"
 )
-
-// mockFileChecker implements fileChecker for tests.
-// existingPath is the single path Stat should report as existing; empty means nothing exists.
-type mockFileChecker struct {
-	existingPath string
-}
-
-func (m *mockFileChecker) Stat(path string) error {
-	if path == m.existingPath {
-		return nil
-	}
-	return errors.New("not found")
-}
-
-func TestSetMpsShmMountPath(t *testing.T) {
-	testCases := map[string]struct {
-		existingPath      string
-		expectedMountPath string
-	}{
-		// /dev/shm exists under the driver root → daemon uses chroot → shm at <driverRootMountDir>/dev/shm.
-		"dev/shm exists under driver root": {
-			existingPath:      filepath.Join(driverRootMountDir, "dev", "shm"),
-			expectedMountPath: filepath.Join(driverRootMountDir, "dev", "shm"),
-		},
-		// /dev/shm not present under driver root (e.g. GKE COS) → daemon runs directly
-		// in the container namespace → shm at /dev/shm.
-		"dev/shm does not exist under driver root — case for GKE COS": {
-			existingPath:      "",
-			expectedMountPath: MpsDefaultShmMountPath,
-		},
-	}
-
-	for name, tc := range testCases {
-		t.Run(name, func(t *testing.T) {
-			checker := &mockFileChecker{existingPath: tc.existingPath}
-			require.Equal(t, tc.expectedMountPath, setMpsShmMountPath(checker))
-		})
-	}
-}
-
-func TestRenderMpsControlDaemonDeploymentImagePullSettings(t *testing.T) {
-	deployment, err := renderMpsControlDaemonDeployment(
-		filepath.Join("..", "..", "templates", "mps-control-daemon.tmpl.yaml"),
-		MpsControlDaemonTemplateData{
-			NodeName:                  "node-a",
-			MpsControlDaemonNamespace: "dra-driver-nvidia-gpu",
-			MpsControlDaemonName:      "mps-control-daemon-test",
-			CUDA_VISIBLE_DEVICES:      "GPU-0",
-			NvidiaDriverRoot:          "/",
-			MpsShmDirectory:           "/var/lib/kubelet/plugins/gpu.nvidia.com/mps/test/shm",
-			MpsPipeDirectory:          "/var/lib/kubelet/plugins/gpu.nvidia.com/mps/test/pipe",
-			MpsLogDirectory:           "/var/lib/kubelet/plugins/gpu.nvidia.com/mps/test/log",
-			MpsImageName:              "registry.example.com/dra-driver:dev",
-			MpsImagePullPolicy:        "Always",
-			MpsImagePullSecretNames:   []string{"regcred", "mirrorcred"},
-			MpsShmMountPath:           MpsDefaultShmMountPath,
-		},
-	)
-	require.NoError(t, err)
-
-	require.Equal(t, []corev1.LocalObjectReference{
-		{Name: "regcred"},
-		{Name: "mirrorcred"},
-	}, deployment.Spec.Template.Spec.ImagePullSecrets)
-	require.Len(t, deployment.Spec.Template.Spec.Containers, 1)
-	require.Equal(t, corev1.PullAlways, deployment.Spec.Template.Spec.Containers[0].ImagePullPolicy)
-}
 
 func TestGetDefaultShmSize(t *testing.T) {
 	const fallbackSize = "65536k"
