@@ -19,6 +19,7 @@ package v1beta1
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -197,11 +198,21 @@ func (m MpsPerDevicePinnedMemoryLimit) Normalize(uuids []string, defaultPinnedDe
 	}
 
 	devices := newUUIDSet(uuids)
+	// Keys are visited in random map order, so two keys that select the same
+	// device (e.g. an index and a UUID, or "0" and "00") would otherwise
+	// resolve to whichever one happens to be visited last.
+	keyForID := make(map[string]string)
 	for k, v := range m {
 		id, err := devices.Normalize(k)
 		if err != nil {
 			return nil, err
 		}
+		if other, ok := keyForID[id]; ok {
+			keys := []string{other, k}
+			slices.Sort(keys)
+			return nil, fmt.Errorf("%w: keys %q and %q both select device %s", ErrInvalidDeviceSelector, keys[0], keys[1], id)
+		}
+		keyForID[id] = k
 		megabyte, valid := (limit)(v).Megabyte()
 		if !valid {
 			return nil, fmt.Errorf("%w: value for device %s is too low: %s", ErrInvalidLimit, k, v.String())
