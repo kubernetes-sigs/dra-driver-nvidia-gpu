@@ -116,6 +116,65 @@ func TestMpsPerDevicePinnedMemoryLimitNormalize(t *testing.T) {
 			expectedError: configapi.ErrInvalidDeviceSelector,
 		},
 		{
+			description: "uuids, index and uuid select the same device",
+			uuids:       []string{"UUID0"},
+			perDeviceMemoryLimit: configapi.MpsPerDevicePinnedMemoryLimit{
+				"0":     resource.MustParse("1Gi"),
+				"UUID0": resource.MustParse("2Gi"),
+			},
+			expectedError: configapi.ErrInvalidDeviceSelector,
+		},
+		{
+			description: "uuids, index and uuid select the same device with equal limits",
+			uuids:       []string{"UUID0"},
+			perDeviceMemoryLimit: configapi.MpsPerDevicePinnedMemoryLimit{
+				"0":     resource.MustParse("1Gi"),
+				"UUID0": resource.MustParse("1Gi"),
+			},
+			expectedError: configapi.ErrInvalidDeviceSelector,
+		},
+		{
+			description: "uuids, two spellings of the same index",
+			uuids:       []string{"UUID0"},
+			perDeviceMemoryLimit: configapi.MpsPerDevicePinnedMemoryLimit{
+				"0":  resource.MustParse("1Gi"),
+				"00": resource.MustParse("2Gi"),
+			},
+			expectedError: configapi.ErrInvalidDeviceSelector,
+		},
+		{
+			description: "uuids, signed spelling of the same index",
+			uuids:       []string{"UUID0"},
+			perDeviceMemoryLimit: configapi.MpsPerDevicePinnedMemoryLimit{
+				"0":  resource.MustParse("1Gi"),
+				"+0": resource.MustParse("2Gi"),
+			},
+			expectedError: configapi.ErrInvalidDeviceSelector,
+		},
+		{
+			description: "multiple uuids, index and uuid select the same device",
+			uuids:       []string{"UUID0", "UUID1"},
+			perDeviceMemoryLimit: configapi.MpsPerDevicePinnedMemoryLimit{
+				"0":     resource.MustParse("5Gi"),
+				"1":     resource.MustParse("1Gi"),
+				"UUID1": resource.MustParse("2Gi"),
+			},
+			expectedError: configapi.ErrInvalidDeviceSelector,
+		},
+		{
+			description: "multiple uuids, index and uuid select different devices",
+			uuids:       []string{"UUID0", "UUID1"},
+			memoryLimit: ptr(resource.MustParse("4Gi")),
+			perDeviceMemoryLimit: configapi.MpsPerDevicePinnedMemoryLimit{
+				"0":     resource.MustParse("1Gi"),
+				"UUID1": resource.MustParse("2Gi"),
+			},
+			expectedLimits: map[string]string{
+				"UUID0": "1024M",
+				"UUID1": "2048M",
+			},
+		},
+		{
 			description: "unit conversion Mi to M",
 			uuids:       []string{"UUID0"},
 			memoryLimit: ptr(resource.MustParse("10Mi")),
@@ -151,10 +210,13 @@ func TestMpsPerDevicePinnedMemoryLimitNormalize(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.description, func(t *testing.T) {
-
-			limits, err := tc.perDeviceMemoryLimit.Normalize(tc.uuids, tc.memoryLimit)
-			require.ErrorIs(t, err, tc.expectedError)
-			require.EqualValues(t, tc.expectedLimits, limits)
+			// Normalize ranges over a map, so repeat it to catch results that
+			// depend on the randomised iteration order.
+			for range 50 {
+				limits, err := tc.perDeviceMemoryLimit.Normalize(tc.uuids, tc.memoryLimit)
+				require.ErrorIs(t, err, tc.expectedError)
+				require.EqualValues(t, tc.expectedLimits, limits)
+			}
 		})
 	}
 }
