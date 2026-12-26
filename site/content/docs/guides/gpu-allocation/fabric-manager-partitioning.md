@@ -25,6 +25,10 @@ Choose a base resource type first:
 For all other feature-gate dependencies and incompatibilities, refer to
 [Feature gate constraints](../../reference/feature-gates.md#constraints).
 
+MPS sharing is not supported on nodes where Fabric Manager partitioning is active.
+The GPU kubelet plugin rejects claims that use the MPS sharing strategy during Prepare, so their pods do not start.
+Time-slicing and exclusive full-GPU claims are not affected.
+
 ## How partition matching works
 
 Fabric Manager reports the valid groups of physical GPUs that it can manage as

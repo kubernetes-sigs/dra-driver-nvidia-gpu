@@ -505,7 +505,12 @@ func TestValidateMpsClaim(t *testing.T) {
 			},
 		},
 	}
-	state := &DeviceState{perGPUAllocatable: perGPU}
+	fmManager, err := fabricmanager.Open(&testFMClient{
+		partitions: []fabricmanager.Partition{
+			{ID: 1, GPUs: []fabricmanager.PartitionGPU{{PhysicalID: 1, UUID: "GPU-0000"}}},
+		},
+	})
+	require.NoError(t, err)
 
 	sharing := func(kind, strategy string, requests ...string) resourceapi.DeviceAllocationConfiguration {
 		return resourceapi.DeviceAllocationConfiguration{
@@ -544,6 +549,8 @@ func TestValidateMpsClaim(t *testing.T) {
 	tests := map[string]struct {
 		configs       []resourceapi.DeviceAllocationConfiguration
 		results       []resourceapi.DeviceRequestAllocationResult
+		fmGate        bool
+		fmManager     bool
 		expectedError string
 	}{
 		"MIG devices without MPS": {
@@ -664,10 +671,54 @@ func TestValidateMpsClaim(t *testing.T) {
 			},
 			expectedError: "a claim with MIG devices can use at most one MPS sharing config (MPS requests: [mig-a mig-b])",
 		},
+		"MPS on full GPU with Fabric Manager partitioning": {
+			configs:       []resourceapi.DeviceAllocationConfiguration{gpuMps("gpu")},
+			results:       []resourceapi.DeviceRequestAllocationResult{result("gpu", "gpu-0")},
+			fmGate:        true,
+			fmManager:     true,
+			expectedError: "MPS sharing is not supported when Fabric Manager partitioning is enabled (MPS requests: [gpu])",
+		},
+		"MPS on static MIG device with Fabric Manager partitioning": {
+			configs:       []resourceapi.DeviceAllocationConfiguration{migMps("mig")},
+			results:       []resourceapi.DeviceRequestAllocationResult{result("mig", "gpu-3-mig-static-0")},
+			fmGate:        true,
+			fmManager:     true,
+			expectedError: "MPS sharing is not supported when Fabric Manager partitioning is enabled (MPS requests: [mig])",
+		},
+		"Time-slicing on full GPU with Fabric Manager partitioning": {
+			configs:   []resourceapi.DeviceAllocationConfiguration{gpuTimeSlicing("ts")},
+			results:   []resourceapi.DeviceRequestAllocationResult{result("ts", "gpu-0")},
+			fmGate:    true,
+			fmManager: true,
+		},
+		"MPS on full GPU with Fabric Manager partitioning gate but no fabric on node": {
+			configs: []resourceapi.DeviceAllocationConfiguration{gpuMps("gpu")},
+			results: []resourceapi.DeviceRequestAllocationResult{result("gpu", "gpu-0")},
+			fmGate:  true,
+		},
+		"MPS on full GPU with Fabric Manager but partitioning gate disabled": {
+			configs:   []resourceapi.DeviceAllocationConfiguration{gpuMps("gpu")},
+			results:   []resourceapi.DeviceRequestAllocationResult{result("gpu", "gpu-0")},
+			fmManager: true,
+		},
 	}
+
+	previousFMGate := featuregates.Enabled(featuregates.FabricManagerPartitioning)
+	t.Cleanup(func() {
+		require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{
+			string(featuregates.FabricManagerPartitioning): previousFMGate,
+		}))
+	})
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
+			require.NoError(t, featuregates.FeatureGates().SetFromMap(map[string]bool{
+				string(featuregates.FabricManagerPartitioning): tc.fmGate,
+			}))
+			state := &DeviceState{perGPUAllocatable: perGPU}
+			if tc.fmManager {
+				state.fmManager = fmManager
+			}
 			claim := &resourceapi.ResourceClaim{
 				Status: resourceapi.ResourceClaimStatus{
 					Allocation: &resourceapi.AllocationResult{
