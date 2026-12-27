@@ -53,8 +53,9 @@ Inspect the full detail of a slice, including per-device attributes and capacity
 kubectl get resourceslice -o yaml
 ```
 
-This returns a `List` whose `items` are `ResourceSlice` objects — one pool per
-node. Each slice wraps the node's allocatable devices under `spec.devices`:
+This returns a `List` of `ResourceSlice` objects.
+The driver publishes one pool per node, and a pool can span multiple slices.
+The `spec.devices` field lists the devices in that slice:
 
 ```yaml
 apiVersion: v1
@@ -89,17 +90,37 @@ and capacity field means, refer to
 
 ## List only NVIDIA GPU devices
 
-All GPU, MIG, and VFIO devices are published by the same driver,
-`gpu.nvidia.com`. To list just those devices with their attributes and capacity:
+The `gpu.nvidia.com` driver publishes GPU, MIG, and VFIO devices, as well as
+admin devices for admin-access claims.
+To list the GPU, MIG, and VFIO devices without the admin devices, use the
+highest generation of each pool and check that all of its slices are present:
 
 ```bash
-kubectl get resourceslice -o json \
-  | jq -r '.items[]
-    | select(.spec.driver == "gpu.nvidia.com")
-    | .spec.devices[]
-    | {name: .name, type: .attributes.type.string,
-       attributes: .attributes, capacity: .capacity}'
+snapshot=$(kubectl get resourceslice -o json) &&
+  printf '%s\n' "$snapshot" \
+  | jq -n 'input.items
+    | map(select(.spec.driver == "gpu.nvidia.com"))
+    | group_by(.spec.pool.name)
+    | map(
+        (map(.spec.pool.generation) | max) as $generation
+        | map(select(.spec.pool.generation == $generation))
+        | . as $slices
+        | if all(.[]; .spec.pool.resourceSliceCount == ($slices | length)) then
+            .[] | .spec as $spec | .spec.devices[]?
+            | .attributes.type.string as $type
+            | select($type == "gpu" or $type == "mig" or $type == "vfio")
+            | {pool: $spec.pool.name, name, type: $type, attributes, capacity}
+          else
+            error("Incomplete ResourceSlice pool: \(.[0].spec.pool.name)")
+          end
+      )
+    | .[]'
 ```
+
+If the command reports an incomplete pool, rerun it after the driver finishes
+publishing the pool.
+This lists allocatable resources, not physical inventory: a single GPU can back
+multiple advertised devices, and some dynamic MIG devices do not exist yet.
 
 ComputeDomain IMEX channels are published separately under the
 `compute-domain.nvidia.com` driver. Refer to
@@ -127,16 +148,14 @@ worker-gpu-01   worker-gpu-01   1        1
 worker-gpu-02   worker-gpu-02   1        1
 ```
 
-- `SLICES` (`spec.pool.resourceSliceCount`) is how many ResourceSlices make up
-  the pool. This is `1` for most nodes; a node with many devices can be split
-  across several slices. The scheduler only allocates from a pool once it sees
-  all of its slices at the same generation.
-- `GENERATION` (`spec.pool.generation`) increases each time the driver
-  republishes the pool — for example after devices change or the GPU kubelet
-  plugin restarts. All slices in a pool share the current generation.
+- `SLICES` (`spec.pool.resourceSliceCount`) is the expected number of
+  ResourceSlices in that pool, not the number of GPU nodes in the cluster.
+- `GENERATION` (`spec.pool.generation`) identifies the pool update.
+  During an update, you might see rows from multiple generations for one pool.
+  Compare the number of rows at the highest generation with `SLICES` to check
+  whether that pool is complete.
 
-If a node with GPUs has no pool, or its slice count is lower than the number of
-GPU nodes you expect, the GPU kubelet plugin on that node may not be running.
+If the node has no pool, check whether the GPU kubelet plugin is running on it.
 
 ## What's next
 
