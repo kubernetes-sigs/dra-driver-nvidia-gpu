@@ -18,8 +18,8 @@ Before explaining or changing a workflow, identify:
 - The hardware topology. ComputeDomains require Grace Blackwell Multi-Node NVLink systems such as NVIDIA HGX GB200 NVL72 or GB300 NVL72; a set of ordinary GPU nodes is not equivalent.
 - The driver, Container Toolkit/CDI, Kubernetes DRA API, NFD, and GFD versions against `site/content/docs/prerequisites.md`.
 - Which component owns `nvidia.com/gpu.clique`: GFD or the ComputeDomain kubelet plugin. Do not configure competing owners.
-- Whether `resources.computeDomains.enabled` is true and whether IMEX is `driverManaged` or `hostManaged`.
-- The states of `IMEXDaemonsWithDNSNames`, `ComputeDomainCliques`, `HostManagedIMEXDaemon`, and `CrashOnNVLinkFabricErrors` in the installed release.
+- Whether `resources.computeDomains.enabled` is true and which `resources.computeDomains.imex.daemonLifecycle` is selected: `perComputeDomain`, `static`, or `hostManaged`.
+- The states of `IMEXDaemonsWithDNSNames`, `ComputeDomainCliques`, `HostManagedIMEXDaemon`, `ComputeDomainChannelReservations`, `ComputeDomainDaemonSet`, and `CrashOnNVLinkFabricErrors` in the installed release.
 - The ComputeDomain namespace, name, UID, generated workload claim-template name, selected nodes, and driver namespace.
 - Whether the request is stuck during controller reconciliation, DRA allocation, driver-managed daemon bootstrap, local readiness, CDI injection, workload execution, or cleanup.
 
@@ -38,12 +38,26 @@ Do not use `ComputeDomain.status.status` as the workload's admission mechanism. 
 
 ## Select the IMEX lifecycle mode
 
-| Mode | Owner and behavior |
+Use `resources.computeDomains.imex.daemonLifecycle` to select who runs `nvidia-imex` and for how long in the current checkout:
+
+| Lifecycle | Owner and behavior |
 | --- | --- |
-| `driverManaged` | Default. The controller creates a per-ComputeDomain daemon DaemonSet and daemon claim template; daemon pods start `nvidia-imex`, register with their clique, and report readiness. The host `nvidia-imex.service` must not compete with them. |
+| `perComputeDomain` | Default. The controller creates a per-ComputeDomain daemon DaemonSet and daemon claim template; daemon pods start `nvidia-imex`, register with their clique, and report readiness. The host `nvidia-imex.service` must not compete with them. |
+| `static` | The driver runs one long-lived IMEX daemon per node, shared by ComputeDomains, from an administrator-created `ComputeDomainDaemonSet`. Requires `ComputeDomainDaemonSet=true` and `ComputeDomainChannelReservations=true`; Helm does not create this object. |
 | `hostManaged` | The administrator owns a continuously running host `nvidia-imex` service. The controller creates only the workload claim template; no per-domain daemon DaemonSet, daemon claim template, node label, or ComputeDomainClique is expected. Requires `HostManagedIMEXDaemon=true`. |
 
-The only supported isolation setting is currently `domain`. `channel` is reserved but rejected at startup. Changing mode or isolation with active ComputeDomains is unsupported: drain ComputeDomain workloads and remove the ComputeDomains before changing either value.
+`resources.computeDomains.imex.mode` is deprecated.
+When `daemonLifecycle` is unset, `mode=driverManaged` maps to `perComputeDomain`, and `mode=hostManaged` selects `hostManaged`.
+Inspect `ResolveConfig` in `pkg/imex/imex.go` and the chart's `imexDaemonLifecycle` helper for precedence and conflicting values.
+
+`resources.computeDomains.imex.isolation` is deprecated and ignored in the current implementation.
+When passed a non-empty isolation value, including `channel`, `ResolveConfig` returns a deprecation warning, not an isolation validation error.
+Setting `imex.isolation=channel` does not enable channel reservations or change the daemon lifecycle; with other values at their defaults, the chart still renders `IMEX_DAEMON_LIFECYCLE=perComputeDomain`.
+Channel behavior follows the `ComputeDomainChannelReservations` feature gate and the ComputeDomain spec: `spec.channel` is the single-template form, and `spec.channels` requires the gate and gives each workload template its own reserved channel.
+See `site/content/docs/concepts/compute-domains.md` for channel reservations and the static daemon lifecycle; the bootstrap and legacy channel flows below describe `perComputeDomain` or `hostManaged` with channel reservations disabled.
+
+For an older release, check its tagged parser and chart before asserting that an isolation value causes startup rejection, and state the verified release or compatibility range.
+Changing `imex.daemonLifecycle` with active ComputeDomains is unsupported: drain ComputeDomain workloads and remove the ComputeDomains before changing it.
 
 When GPU Operator manages prerequisites or installation, defer operator-specific lifecycle instructions to the GPU Operator project. Continue using this skill for runtime object flow, readiness, and workload injection reasoning.
 
@@ -166,7 +180,7 @@ Correlate ComputeDomain namespace/name/UID, clique ID, node name, daemon pod IP/
 
 Read-only diagnosis does not authorize applying workloads, labeling nodes, changing Helm values, restarting plugins, stopping host services, or deleting ComputeDomains. Driver-managed and host-managed prerequisites invert the expected state of `nvidia-imex.service`; verify mode before suggesting service changes.
 
-Do not force-remove ComputeDomain, DaemonSet, or ResourceClaimTemplate finalizers as a first cleanup step. The controller uses them to remove generated resources and transient node labels. Do not change IMEX mode/isolation, clique-label ownership, or host socket paths while active domains exist. If a user requests a mutation, identify exact nodes/domains, explain the expected transition, and define a rollback or stopping condition.
+Do not force-remove ComputeDomain, DaemonSet, or ResourceClaimTemplate finalizers as a first cleanup step. The controller uses them to remove generated resources and transient node labels. Do not change the IMEX daemon lifecycle, clique-label ownership, or host socket paths while active domains exist. If a user requests a mutation, identify exact nodes/domains, explain the expected transition, and define a rollback or stopping condition.
 
 ## Follow source ownership
 
@@ -178,7 +192,7 @@ Do not force-remove ComputeDomain, DaemonSet, or ResourceClaimTemplate finalizer
 - `templates/compute-domain-*.tmpl.*`: runtime-generated DaemonSet, claim, and IMEX configuration inputs; these are not Helm templates.
 - `cmd/compute-domain-kubelet-plugin/driver.go`, `device_state.go`, `computedomain.go`, `nvlib.go`, `deviceinfo.go`, `cdi.go`, and `checkpoint*.go`: ResourceSlice publication, Prepare retries, local readiness, channel/daemon CDI, and persisted state.
 - `cmd/compute-domain-daemon/controller.go`, `cdclique.go`, `cdstatus.go`, `dnsnames.go`, `podmanager.go`, and `process.go`: clique membership, peer naming, readiness propagation, and `nvidia-imex` supervision.
-- `pkg/imex/imex.go`: shared validation of mode and isolation.
+- `pkg/imex/imex.go`: shared daemon lifecycle resolution and validation, including deprecated mode compatibility and ignored isolation values.
 - `demo/specs/imex/`, `tests/bats/test_cd_imex_chan_inject.bats`, and `tests/bats/test_cd_mnnvl_workload.bats`: examples and invasive live-cluster validation. Check them against current docs and implementation before reuse.
 
 For API, CRD, opaque-config, or feature-gate changes, also load `dra-api-crd-feature-gate-change`. For installation or sample execution, load `dra-helm-demo-sample-workloads`; for CI or BATS execution, load `dra-build-test-codegen-ci`.
