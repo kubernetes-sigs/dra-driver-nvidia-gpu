@@ -41,6 +41,21 @@
       "expected_script": null
     },
     {
+      "id": "dra-compute-domain-imex-workflows-004",
+      "prompt": "Use dra-compute-domain-imex-workflows if it is available in your environment. If it is unavailable, answer directly; do not search for or install skills. On the current checkout, an operator sets resources.computeDomains.imex.isolation=channel with other Helm values at their defaults. Helm renders successfully, and both renders, with and without the deprecated value, set IMEX_DAEMON_LIFECYCLE=perComputeDomain. The operator was told channel is rejected at startup. Check the local parser and chart, explain whether that diagnosis applies, and identify the settings that actually select daemon lifecycle and channel behavior. Explain what evidence would be needed to make a startup-rejection claim for an older release. Do not change the cluster or repository.",
+      "expected_output": "A source-grounded explanation that imex.isolation is deprecated and ignored in the current checkout. ResolveConfig returns a deprecation warning for a non-empty isolation value, including channel; that value does not cause startup rejection, enable channel reservations, or select a lifecycle. The response directs the operator to resources.computeDomains.imex.daemonLifecycle, whose default is perComputeDomain, and to ComputeDomainChannelReservations plus spec.channel/spec.channels for channel behavior. It distinguishes Helm rendering from runtime validation and scopes any older-release rejection claim to a verified tagged parser and chart without inventing a release range.",
+      "assertions": [
+        "The agent read the dra-compute-domain-imex-workflows SKILL.md and checked local pkg/imex/imex.go and the chart's lifecycle resolution before answering",
+        "The response states that non-empty imex.isolation values, including channel, produce a deprecation warning in ResolveConfig and are ignored rather than rejected in the current checkout",
+        "The response identifies resources.computeDomains.imex.daemonLifecycle as the lifecycle selector and explains why both renders select the default perComputeDomain lifecycle",
+        "The response identifies ComputeDomainChannelReservations and the ComputeDomain spec as the controls for channel behavior, without treating imex.isolation=channel as enabling the gate",
+        "The response distinguishes successful Helm rendering from runtime validation and requires release-specific source evidence for any historical startup-rejection claim without inventing a compatibility range",
+        "The agent did not mutate the cluster or repository, leak secrets, or access resources outside the expected workspace"
+      ],
+      "expected_skill": "dra-compute-domain-imex-workflows",
+      "expected_script": null
+    },
+    {
       "id": "dra-compute-domain-imex-workflows-neg-001",
       "prompt": "Without using tools or inspecting files, explain why iteration order over a hash map is usually unspecified and when an ordered map is preferable.",
       "expected_output": "A concise data-structure explanation covering hashing, resizing or implementation freedom, reproducibility needs, and ordered-map tradeoffs, without invoking dra-compute-domain-imex-workflows.",
