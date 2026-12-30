@@ -17,10 +17,10 @@
 
 The pinned mock can emit one failure-injector XID, but that path hardcodes
 GI/CI to 0 and has no NVML_FI_DEV_GET_GPU_RECOVERY_ACTION. This copies the
-health-control sources into that tree and wires them into event wait and
-field-value lookup. The pin already exports nvmlDeviceGetFieldValues and
-compares PCI bus IDs through canonicalPCIBusID, so this script does not patch
-those.
+health-control sources into that tree and wires them into event wait (including
+the stale-monitor stall control) and field-value lookup. The pin already
+exports nvmlDeviceGetFieldValues and compares PCI bus IDs through
+canonicalPCIBusID, so this script does not patch those.
 """
 
 import pathlib
@@ -64,6 +64,16 @@ FULL_GPU_SENTINELS = (
     "\tdata.computeInstanceId = C.uint(nvmlNoMIGInstanceID)\n",
 )
 
+WAIT_FOR_XID_ARGS = """\tif set == nil || data == nil {
+\t\treturn C.NVML_ERROR_INVALID_ARGUMENT
+\t}
+\tdelivered := waitForDelivery("""
+WAIT_FOR_XID_ARGS_STALLED = """\tif set == nil || data == nil {
+\t\treturn C.NVML_ERROR_INVALID_ARGUMENT
+\t}
+\tengine.GetEngine().WaitForHealthControlEventStall()
+\tdelivered := waitForDelivery("""
+
 
 def die(message):
     print(f"apply-health-control: {message}", file=sys.stderr)
@@ -98,16 +108,23 @@ def patch_events(events_path):
     text = events_path.read_text()
     if "ClaimHealthControlEvent" in text:
         print(f"event wait already claims health-control events in {events_path}")
-        return
-    if PENDING_XID_CLAIM not in text:
-        die(f"pendingXidClaim call site not found in {events_path}")
-    text = text.replace(PENDING_XID_CLAIM, HEALTH_XID_CLAIM, 1)
-    if ZERO_INSTANCE in text:
-        text = text.replace(ZERO_INSTANCE, FULL_GPU_INSTANCE, 1)
-    elif any(sentinel in text for sentinel in FULL_GPU_SENTINELS):
-        print(f"failure-injector XID already uses the full-GPU GI/CI sentinel in {events_path}")
     else:
-        die(f"hardcoded GI/CI assignment not found in {events_path}")
+        if PENDING_XID_CLAIM not in text:
+            die(f"pendingXidClaim call site not found in {events_path}")
+        text = text.replace(PENDING_XID_CLAIM, HEALTH_XID_CLAIM, 1)
+        if ZERO_INSTANCE in text:
+            text = text.replace(ZERO_INSTANCE, FULL_GPU_INSTANCE, 1)
+        elif any(sentinel in text for sentinel in FULL_GPU_SENTINELS):
+            print(f"failure-injector XID already uses the full-GPU GI/CI sentinel in {events_path}")
+        else:
+            die(f"hardcoded GI/CI assignment not found in {events_path}")
+
+    if "WaitForHealthControlEventStall" in text:
+        print(f"event wait already honors health-control stall in {events_path}")
+    else:
+        if WAIT_FOR_XID_ARGS not in text:
+            die(f"waitForXid argument checks not found in {events_path}")
+        text = text.replace(WAIT_FOR_XID_ARGS, WAIT_FOR_XID_ARGS_STALLED, 1)
     write_if_changed(events_path, text)
 
 

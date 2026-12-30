@@ -44,6 +44,19 @@ func TestParseHealthControlKeepsExplicitInstanceIDs(t *testing.T) {
 	require.Equal(t, uint32(0), doc.Events[0].ComputeInstanceID)
 }
 
+func TestParseHealthControlEventWaitStallSeconds(t *testing.T) {
+	doc, err := ParseHealthControl([]byte(`{"eventWaitStallSeconds":45}`))
+	require.NoError(t, err)
+	require.Equal(t, 45, doc.EventWaitStallSeconds)
+
+	doc, err = ParseHealthControl([]byte(`{"eventWaitStallSeconds":0}`))
+	require.NoError(t, err)
+	require.Zero(t, doc.EventWaitStallSeconds)
+
+	_, err = ParseHealthControl([]byte(`{"eventWaitStallSeconds":-1}`))
+	require.ErrorContains(t, err, "eventWaitStallSeconds must be >= 0")
+}
+
 func TestParseRecoveryActionNames(t *testing.T) {
 	// The padded lowercase input is a value, not a map key: gocritic's mapKey
 	// check treats leading or trailing whitespace in a key as accidental.
@@ -131,6 +144,25 @@ func TestHealthStoreKeepsLastValidDocument(t *testing.T) {
 
 	writeHealthControl(t, path, `{"recoveryActions":[{"gpu":0,"action":"nope"}]}`)
 	require.Equal(t, RecoveryActionGPUReset, store.RecoveryAction(0))
+}
+
+func TestHealthStoreEventWaitStallTransition(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "health-control.json")
+	store := NewHealthStore(path)
+
+	require.Zero(t, store.EventWaitStallSeconds())
+
+	writeHealthControl(t, path, `{"eventWaitStallSeconds":45}`)
+	require.Equal(t, 45, store.EventWaitStallSeconds())
+
+	writeHealthControl(t, path, `{"eventWaitStallSeconds":0}`)
+	require.Zero(t, store.EventWaitStallSeconds())
+
+	writeHealthControl(t, path, `{"eventWaitStallSeconds":15}`)
+	require.Equal(t, 15, store.EventWaitStallSeconds())
+
+	writeHealthControl(t, path, `{"eventWaitStallSeconds":-1}`)
+	require.Equal(t, 15, store.EventWaitStallSeconds())
 }
 
 func TestHealthControlPath(t *testing.T) {

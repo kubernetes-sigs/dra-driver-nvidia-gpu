@@ -15,13 +15,16 @@ limitations under the License.
 */
 
 // Package healthcontrol parses the mock NVML health-control file used to
-// simulate XID events and GPU recovery actions in CPU-only e2e tests.
+// simulate XID events, GPU recovery actions, and stalled event waits in
+// CPU-only e2e tests.
 //
 // The file is re-read on every claim so a test can change the recovery action
 // after an event has already been delivered. Delivered event IDs are remembered
 // for the life of the process, matching NVML's once-per-occurrence event
 // semantics. Recovery actions are not sticky: the next read returns whatever
 // the file currently says, which is how a test transitions a GPU back to NONE.
+// eventWaitStallSeconds blocks the mock event wait so tests can stop the
+// driver's monitor heartbeat while health watcher reports continue.
 package healthcontrol
 
 import (
@@ -71,9 +74,10 @@ type HealthEvent struct {
 
 // HealthDocument is the on-disk health-control document.
 type HealthDocument struct {
-	Events          []HealthEvent    `json:"events,omitempty"`
-	RecoveryActions []recoveryAction `json:"recoveryActions,omitempty"`
-	recoveryByGPU   map[int]uint32
+	Events                []HealthEvent    `json:"events,omitempty"`
+	RecoveryActions       []recoveryAction `json:"recoveryActions,omitempty"`
+	EventWaitStallSeconds int              `json:"eventWaitStallSeconds,omitempty"`
+	recoveryByGPU         map[int]uint32
 }
 
 type recoveryAction struct {
@@ -90,8 +94,9 @@ type healthEventJSON struct {
 }
 
 type healthDocumentJSON struct {
-	Events          []healthEventJSON `json:"events,omitempty"`
-	RecoveryActions []recoveryAction  `json:"recoveryActions,omitempty"`
+	Events                []healthEventJSON `json:"events,omitempty"`
+	RecoveryActions       []recoveryAction  `json:"recoveryActions,omitempty"`
+	EventWaitStallSeconds int               `json:"eventWaitStallSeconds,omitempty"`
 }
 
 var recoveryActionByName = map[string]uint32{
@@ -121,11 +126,15 @@ func ParseHealthControl(data []byte) (HealthDocument, error) {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return HealthDocument{}, fmt.Errorf("parse health-control file: %w", err)
 	}
+	if raw.EventWaitStallSeconds < 0 {
+		return HealthDocument{}, fmt.Errorf("parse health-control file: eventWaitStallSeconds must be >= 0")
+	}
 
 	doc := HealthDocument{
-		Events:          make([]HealthEvent, 0, len(raw.Events)),
-		RecoveryActions: raw.RecoveryActions,
-		recoveryByGPU:   make(map[int]uint32, len(raw.RecoveryActions)),
+		Events:                make([]HealthEvent, 0, len(raw.Events)),
+		RecoveryActions:       raw.RecoveryActions,
+		EventWaitStallSeconds: raw.EventWaitStallSeconds,
+		recoveryByGPU:         make(map[int]uint32, len(raw.RecoveryActions)),
 	}
 	for i, rawEvent := range raw.Events {
 		if rawEvent.GPU < 0 {
@@ -243,6 +252,16 @@ func (s *HealthStore) RecoveryAction(gpu int) uint32 {
 
 	s.refreshLocked()
 	return s.doc.RecoveryAction(gpu)
+}
+
+// EventWaitStallSeconds returns how long the mock event wait should block, in
+// seconds. Zero leaves the wait unchanged.
+func (s *HealthStore) EventWaitStallSeconds() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.refreshLocked()
+	return s.doc.EventWaitStallSeconds
 }
 
 func (s *HealthStore) refreshLocked() {
