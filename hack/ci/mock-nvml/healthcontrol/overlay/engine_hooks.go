@@ -19,6 +19,7 @@ limitations under the License.
 package engine
 
 import (
+	"time"
 	"unsafe"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -41,6 +42,21 @@ func (e *Engine) ClaimHealthControlEvent() (unsafe.Pointer, uint64, uint32, uint
 		return nil, 0, 0, 0, false
 	}
 	return handle, event.XID, event.GPUInstanceID, event.ComputeInstanceID, true
+}
+
+// WaitForHealthControlEventStall blocks for up to the configured
+// eventWaitStallSeconds, re-reading the control file so clearing it releases
+// the wait early. This simulates a wedged NVML event wait and stops the
+// driver's health monitor heartbeat while health watcher reports continue.
+func (e *Engine) WaitForHealthControlEventStall() {
+	stallSeconds := DefaultHealthStore().EventWaitStallSeconds()
+	if stallSeconds <= 0 {
+		return
+	}
+	deadline := time.Now().Add(time.Duration(stallSeconds) * time.Second)
+	for time.Now().Before(deadline) && DefaultHealthStore().EventWaitStallSeconds() > 0 {
+		time.Sleep(time.Second)
+	}
 }
 
 // healthRecoveryField reports NVML_FI_DEV_GET_GPU_RECOVERY_ACTION for this GPU.
