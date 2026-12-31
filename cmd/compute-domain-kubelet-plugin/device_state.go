@@ -629,6 +629,7 @@ func (s *DeviceState) applyPreparePlan(ctx context.Context, claim *resourceapi.R
 				PoolName:     result.Pool,
 				DeviceName:   result.Device,
 				CDIDeviceIDs: cdiDevices,
+				ShareID:      result.ShareID,
 			}
 
 			var preparedDevice PreparedDevice

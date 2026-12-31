@@ -2118,6 +2118,44 @@ func TestCheckpointedClaimThatCannotBeAccountedFor(t *testing.T) {
 	})
 }
 
+// The kubelet reports the share ID to monitoring agents, so each prepared share
+// of a device must carry the ID that the scheduler gave it.
+func TestPrepareDevicesReturnsShareID(t *testing.T) {
+	setVfioTestFeatureGate(t, featuregates.PassthroughSupport, false)
+	state := &DeviceState{
+		perGPUAllocatable: &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{
+			"0000:01:00.0": {"gpu-0": {Gpu: &GpuInfo{UUID: "GPU-0000"}}},
+		}},
+	}
+	result := func(request string, shareID *types.UID) resourceapi.DeviceRequestAllocationResult {
+		return resourceapi.DeviceRequestAllocationResult{
+			Driver: DriverName, Request: request, Pool: "node-a", Device: "gpu-0", ShareID: shareID,
+		}
+	}
+	claim := &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{UID: "uid"},
+		Status: resourceapi.ResourceClaimStatus{Allocation: allocation(
+			result("first", ptr.To(types.UID("share-1"))),
+			result("second", ptr.To(types.UID("share-2"))),
+			result("exclusive", nil),
+		)},
+	}
+
+	prepared, err := state.prepareDevices(context.Background(), claim, &Checkpoint{})
+	require.NoError(t, err)
+
+	got := map[string]*types.UID{}
+	for _, device := range prepared.GetDevices() {
+		require.Len(t, device.Requests, 1)
+		got[device.Requests[0]] = device.ShareID
+	}
+	require.Equal(t, map[string]*types.UID{
+		"first":     ptr.To(types.UID("share-1")),
+		"second":    ptr.To(types.UID("share-2")),
+		"exclusive": nil,
+	}, got)
+}
+
 func TestUnprepareDevicesTimeSliceReset(t *testing.T) {
 	gates := map[string]bool{
 		string(featuregates.TimeSlicingSettings): true,
