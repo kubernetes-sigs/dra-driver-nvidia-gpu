@@ -23,6 +23,7 @@ import (
 
 	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
 	draclient "k8s.io/dynamic-resource-allocation/client"
@@ -397,6 +398,35 @@ func TestPrepareDevicesRecordsChannel(t *testing.T) {
 	assert.Equal(t, 1, channel.Info.ID)
 	assert.Equal(t, imex.ChannelDeviceName, channel.Device.DeviceName)
 	assert.Equal(t, sharedChannelID, state.allocatable[imex.ChannelDeviceName].Channel.ID, "the shared device is not changed")
+}
+
+// TestPrepareDevicesReturnsShareID checks that the kubelet gets the share ID
+// that the scheduler gave the claim, as claims share the channel device.
+func TestPrepareDevicesReturnsShareID(t *testing.T) {
+	setChannelReservationsGate(t, true)
+	state := reservationTestState(t, driverManagedConfig(), checkpointWithClaims(map[string]PreparedClaim{
+		"first-uid": preparedChannelClaim("cd-a", 0),
+	}))
+	state.cdi.vendor = "k8s.compute-domain.nvidia.com"
+	state.cdi.claimClass = "claim"
+	shareID := types.UID("share-1")
+	result := allocationResult("channel", DriverName, imex.ChannelDeviceName, nil)
+	result.ShareID = &shareID
+	claim := claimWithResults("claim-uid", result)
+	claim.Status.Allocation.Devices.Config = []resourceapi.DeviceAllocationConfiguration{
+		opaqueConfig(t, resourceapi.AllocationConfigSourceClaim, DriverName, []string{"channel"}, channelConfig("cd-a")),
+	}
+	admitChannel(t, claim, result, 1)
+	claim.Status.Devices[0].ShareID = ptr.To(string(shareID))
+
+	plan, err := state.buildPreparePlan(claim)
+	require.NoError(t, err)
+	prepared, err := state.applyPreparePlan(context.Background(), claim, plan)
+
+	require.NoError(t, err)
+	devices := prepared.GetDevices()
+	require.Len(t, devices, 1)
+	assert.Equal(t, &shareID, devices[0].ShareID)
 }
 
 func TestIsComputeDomainPreparedOnNode(t *testing.T) {
