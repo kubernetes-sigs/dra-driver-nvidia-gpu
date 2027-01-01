@@ -264,9 +264,10 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 		state.tsManager = NewTimeSlicingManager(nvdevlib)
 	}
 
-	if featuregates.Enabled(featuregates.MPSSupport) {
-		state.mpsManager = NewMpsManager(config, nvdevlib, hostDriverRoot, MpsControlDaemonTemplatePath)
-	}
+	// The MPS manager is built regardless of the MPSSupport gate: a claim
+	// prepared with MPS before the gate was turned off still has a control
+	// daemon to tear down on unprepare.
+	state.mpsManager = NewMpsManager(config, nvdevlib, hostDriverRoot, MpsControlDaemonTemplatePath)
 
 	if featuregates.Enabled(featuregates.PassthroughSupport) && nvdevlib.IsVfioEnabled() {
 		state.vfioPciManager = NewVfioPciManager(driver.Root, hostDriverRoot, nvdevlib, true /* nvidiaEnabled */)
@@ -1429,7 +1430,10 @@ func (s *DeviceState) unprepareDeviceGroups(ctx context.Context, claimUID string
 		}
 
 		// Stop any MPS control daemons started for each group of prepared devices.
-		if featuregates.Enabled(featuregates.MPSSupport) {
+		// A daemon recorded in the checkpoint is stopped even when MPSSupport has
+		// since been disabled, so its deployment, shm mount and the GPUs'
+		// EXCLUSIVE_PROCESS compute mode are not left behind.
+		if featuregates.Enabled(featuregates.MPSSupport) || group.ConfigState.MpsControlDaemonID != "" {
 			mpsControlDaemon := s.mpsManager.NewMpsControlDaemon(claimUID, group)
 			if err := mpsControlDaemon.Stop(ctx); err != nil {
 				return false, fmt.Errorf("error stopping MPS control daemon: %w", err)
