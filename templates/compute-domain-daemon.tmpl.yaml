@@ -38,6 +38,7 @@ spec:
       # Run the compute domain daemon
       - name: compute-domain-daemon
         image: {{ .ImageName }}
+        imagePullPolicy: {{ .ImagePullPolicy }}
         command: ["compute-domain-daemon", "-v", "$(LOG_VERBOSITY)", "run"]
         env:
         # Use native DNS resolver to read the /etc/hosts file first for IP lookups.

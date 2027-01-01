@@ -96,6 +96,8 @@ spec:
               fieldPath: metadata.namespace
         - name: IMAGE_NAME
           value: {{ include "dra-driver-nvidia-gpu.fullimage" . }}
+        - name: CD_DAEMON_IMAGE_PULL_POLICY
+          value: {{ .Values.image.pullPolicy | quote }}
         {{- if .Values.imagePullSecrets }}
         # Comma-separated secret names (from chart imagePullSecrets) for
         # compute-domain-daemon DaemonSet pod specs.
