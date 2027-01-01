@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 
+	corev1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/klog/v2"
 
@@ -41,6 +42,9 @@ type ManagerConfig struct {
 
 	// imageName is the full image name to use when rendering templates
 	imageName string
+
+	// cdDaemonImagePullPolicy is applied when creating per-ComputeDomain daemons.
+	cdDaemonImagePullPolicy corev1.PullPolicy
 
 	// maxNodesPerIMEXDomain is the maximum number of nodes per IMEX domain to allocate
 	maxNodesPerIMEXDomain int
@@ -110,6 +114,7 @@ func (c *Controller) Run(ctx context.Context) error {
 		driverNamespace:           c.config.flags.namespace,
 		additionalNamespaces:      c.config.flags.additionalNamespaces.Value(),
 		imageName:                 c.config.flags.imageName,
+		cdDaemonImagePullPolicy:   corev1.PullPolicy(c.config.flags.cdDaemonImagePullPolicy),
 		maxNodesPerIMEXDomain:     c.config.flags.maxNodesPerIMEXDomain,
 		imexConfig:                c.config.imexConfig,
 		imexConfigOverrides:       c.config.imexConfigOverrides,

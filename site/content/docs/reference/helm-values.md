@@ -83,6 +83,10 @@ Drain ComputeDomain workload pods and delete existing `ComputeDomain` resources 
 | `image.pullPolicy` | `IfNotPresent` | Image pull policy for all driver containers and per-claim MPS daemon containers. |
 | `imagePullSecrets` | `[]` | Secrets for pulling images for driver pods and per-claim MPS daemon pods from private registries. |
 
+For the `perComputeDomain` IMEX daemon lifecycle, `image.pullPolicy` applies when the controller creates a daemon DaemonSet.
+Changing this value does not update existing per-ComputeDomain daemon DaemonSets.
+Stop their workloads and recreate the ComputeDomains to apply the new policy.
+
 ## Feature gates
 
 | Value | Default | Description |

@@ -31,6 +31,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/urfave/cli/v2"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
@@ -81,6 +82,7 @@ type Flags struct {
 
 	additionalNamespaces      cli.StringSlice
 	imagePullSecretsCSV       string
+	cdDaemonImagePullPolicy   string
 	cdDaemonPriorityClassName string
 	klogVerbosity             int
 }
@@ -129,6 +131,21 @@ func newApp() *cli.App {
 			Required:    true,
 			Destination: &flags.imageName,
 			EnvVars:     []string{"IMAGE_NAME"},
+		},
+		&cli.StringFlag{
+			Name:        "cd-daemon-image-pull-policy",
+			Usage:       "Image pull policy for newly created per-ComputeDomain daemon containers: Always, IfNotPresent, or Never.",
+			Value:       string(corev1.PullIfNotPresent),
+			Destination: &flags.cdDaemonImagePullPolicy,
+			EnvVars:     []string{"CD_DAEMON_IMAGE_PULL_POLICY"},
+			Action: func(_ *cli.Context, value string) error {
+				switch corev1.PullPolicy(value) {
+				case corev1.PullAlways, corev1.PullIfNotPresent, corev1.PullNever:
+					return nil
+				default:
+					return fmt.Errorf("invalid cd-daemon-image-pull-policy %q: must be Always, IfNotPresent, or Never", value)
+				}
+			},
 		},
 		&cli.StringFlag{
 			Name:        "cd-daemon-image-pull-secret-names",

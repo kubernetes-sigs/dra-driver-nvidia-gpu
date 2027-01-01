@@ -23,7 +23,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/yaml"
 )
 
 func baseDaemonSetTemplateData() DaemonSetTemplateData {
@@ -35,8 +38,30 @@ func baseDaemonSetTemplateData() DaemonSetTemplateData {
 		ComputeDomainLabelValue:   types.UID("cd-uid"),
 		ResourceClaimTemplateName: "computedomain-daemon-test",
 		ImageName:                 "example.com/dra-driver-nvidia-gpu:test",
+		ImagePullPolicy:           corev1.PullIfNotPresent,
 		MaxNodesPerIMEXDomain:     18,
 		LogVerbosity:              4,
+	}
+}
+
+func TestDaemonSetTemplateRendersImagePullPolicy(t *testing.T) {
+	for _, policy := range []corev1.PullPolicy{corev1.PullAlways, corev1.PullIfNotPresent, corev1.PullNever} {
+		t.Run(string(policy), func(t *testing.T) {
+			tmpl, err := template.ParseFiles("../../templates/compute-domain-daemon.tmpl.yaml")
+			require.NoError(t, err)
+			data := baseDaemonSetTemplateData()
+			data.ImagePullPolicy = policy
+			data.ImagePullSecretNames = []string{"registry-secret"}
+
+			var out bytes.Buffer
+			require.NoError(t, tmpl.Execute(&out, data))
+			var ds appsv1.DaemonSet
+			require.NoError(t, yaml.Unmarshal(out.Bytes(), &ds))
+			require.Len(t, ds.Spec.Template.Spec.Containers, 1)
+			require.Equal(t, policy, ds.Spec.Template.Spec.Containers[0].ImagePullPolicy)
+			require.Equal(t, data.ImageName, ds.Spec.Template.Spec.Containers[0].Image)
+			require.Equal(t, []corev1.LocalObjectReference{{Name: "registry-secret"}}, ds.Spec.Template.Spec.ImagePullSecrets)
+		})
 	}
 }
 

@@ -24,6 +24,7 @@ import (
 	"text/template"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -50,6 +51,7 @@ type DaemonSetTemplateData struct {
 	ComputeDomainLabelValue   types.UID
 	ResourceClaimTemplateName string
 	ImageName                 string
+	ImagePullPolicy           corev1.PullPolicy
 	MaxNodesPerIMEXDomain     int
 	IMEXConfigOverrides       map[string]string
 	FeatureGates              map[string]bool
@@ -212,6 +214,7 @@ func (m *DaemonSetManager) Create(ctx context.Context, cd *nvapi.ComputeDomain) 
 		ComputeDomainLabelValue:   cd.UID,
 		ResourceClaimTemplateName: rct.Name,
 		ImageName:                 m.config.imageName,
+		ImagePullPolicy:           m.config.cdDaemonImagePullPolicy,
 		MaxNodesPerIMEXDomain:     m.config.maxNodesPerIMEXDomain,
 		IMEXConfigOverrides:       m.config.imexConfigOverrides,
 		FeatureGates:              featuregates.ToMap(),
